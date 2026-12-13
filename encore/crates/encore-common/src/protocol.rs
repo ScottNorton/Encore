@@ -1011,8 +1011,9 @@ impl EncoreConfig {
                 default_mode: self.debug_mode.clone(),
                 overrides: existing.debug.overrides.clone(),
             },
-            // Sense is not dashboard-editable; preserve whatever is on disk.
+            // Sense and Sendspin are not dashboard-editable; preserve whatever is on disk.
             sense: existing.sense.clone(),
+            sendspin: existing.sendspin.clone(),
         }
     }
 }
@@ -1729,6 +1730,7 @@ mod tests {
                 ..Default::default()
             },
             sense: crate::config::SenseConfig::default(),
+            sendspin: crate::config::SendspinConfig::default(),
         };
 
         let proto = EncoreConfig::from_file(&file_cfg);
@@ -2301,6 +2303,12 @@ mod tests {
                 overrides: [("audio".to_string(), "trace".to_string())].into(),
                 ..Default::default()
             },
+            sendspin: SendspinConfig {
+                enabled: false,
+                port: 8999,
+                unpaired_access: false,
+                output_delay_ms: 120,
+            },
             ..Default::default()
         };
         // The dashboard config does not touch these fields.
@@ -2324,6 +2332,8 @@ mod tests {
             merged.debug.overrides.get("audio").map(|s| s.as_str()),
             Some("trace")
         );
+        // Sendspin settings are preserved from existing.
+        assert_eq!(merged.sendspin, existing.sendspin);
     }
 
     #[test]

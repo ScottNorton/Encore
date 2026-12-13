@@ -34,6 +34,8 @@ pub struct EncoreConfigFile {
     pub debug: DebugConfig,
     #[serde(default)]
     pub sense: SenseConfig,
+    #[serde(default)]
+    pub sendspin: SendspinConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -487,6 +489,38 @@ fn default_debug_mode() -> String {
     "production".into()
 }
 
+/// Sendspin (Music Assistant) synchronized audio player configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SendspinConfig {
+    /// Enable the Sendspin player subsystem and `_sendspin._tcp` mDNS advertisement.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// TCP port for the server-initiated Sendspin WebSocket listener (spec default: 8928).
+    #[serde(default = "default_sendspin_port")]
+    pub port: u16,
+    /// Admit Music Assistant servers without pairing (guest / unpaired access).
+    #[serde(default = "default_true")]
+    pub unpaired_access: bool,
+    /// Persisted output delay in milliseconds (0-5000, adjustable via `set_output_delay`).
+    #[serde(default)]
+    pub output_delay_ms: u16,
+}
+
+fn default_sendspin_port() -> u16 {
+    8928
+}
+
+impl Default for SendspinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: default_sendspin_port(),
+            unpaired_access: true,
+            output_delay_ms: 0,
+        }
+    }
+}
+
 impl Default for EncoreConfigFile {
     fn default() -> Self {
         Self {
@@ -517,6 +551,7 @@ impl Default for EncoreConfigFile {
                 ..Default::default()
             },
             sense: SenseConfig::default(),
+            sendspin: SendspinConfig::default(),
         }
     }
 }
@@ -771,6 +806,12 @@ mqtt_port = 1883
                 overrides: [("audio".to_string(), "hold".to_string())].into(),
             },
             sense: SenseConfig::default(),
+            sendspin: SendspinConfig {
+                enabled: true,
+                port: 8929,
+                unpaired_access: false,
+                output_delay_ms: 45,
+            },
         };
 
         let toml_str = toml::to_string_pretty(&original).unwrap();

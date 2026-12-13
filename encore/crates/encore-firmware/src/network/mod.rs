@@ -942,24 +942,38 @@ impl Subsystem for NetworkSubsystem {
                         }
                         Some(NetworkCmd::SetDeviceName(name)) => {
                             let new_hostname = sanitize_hostname(&name);
-                            if new_hostname != self.hostname {
-                                info!("Network: hostname changed {} -> {}", self.hostname, new_hostname);
-                                self.hostname = new_hostname;
+                            let mut sendspin_renamed = false;
+                            for svc in &mut self.mdns_services {
+                                if svc.service_type == "_sendspin._tcp" && svc.instance_name != name {
+                                    svc.instance_name = name.clone();
+                                    svc.txt.retain(|t| !t.starts_with("name="));
+                                    svc.txt.push(format!("name={name}"));
+                                    sendspin_renamed = true;
+                                }
+                            }
+                            if new_hostname != self.hostname || sendspin_renamed {
+                                let hostname_changed = new_hostname != self.hostname;
+                                if hostname_changed {
+                                    info!("Network: hostname changed {} -> {}", self.hostname, new_hostname);
+                                    self.hostname = new_hostname;
+                                }
                                 // Re-register mDNS with new name
                                 self.unregister_mdns();
                                 if matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. }) {
                                     self.register_mdns();
                                 }
-                                // Renew DHCP lease with new hostname
-                                let hn = dhcp_name(&self.hostname);
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = std::process::Command::new("dhcpcd")
-                                        .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
-                                        .status();
-                                });
-                                // Broadcast updated state (hostname appears in NetworkState)
-                                let proto = self.to_protocol_state(&state);
-                                self.broadcast_state(&proto);
+                                if hostname_changed {
+                                    // Renew DHCP lease with new hostname
+                                    let hn = dhcp_name(&self.hostname);
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = std::process::Command::new("dhcpcd")
+                                            .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
+                                            .status();
+                                    });
+                                    // Broadcast updated state (hostname appears in NetworkState)
+                                    let proto = self.to_protocol_state(&state);
+                                    self.broadcast_state(&proto);
+                                }
                             }
                         }
                         Some(NetworkCmd::SetSpotifyZone { advertise, name }) => {

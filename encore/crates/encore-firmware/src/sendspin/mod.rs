@@ -33,16 +33,16 @@ use clock::{
     BURST_INTERVAL_STEADY,
 };
 use encore_common::config::SendspinConfig;
-use encore_common::protocol::{ServerMsg, SubsystemState};
+use encore_common::protocol::{SendspinAction, SendspinStatus, ServerMsg, SubsystemState};
 use noise::{complete_responder_handshake, perform_handshake, send_encrypted_json, Identity};
 use player::{PlayoutEngine, BUFFER_CAPACITY_BYTES, MIN_BUFFER_MS, REQUIRED_LEAD_TIME_MS};
 use protocol::{
     activity_rank, admit_activation, is_valid_base64url_id, parse_audio_chunk, parse_incoming_json,
     truncate_utf8, ActivationReject, Activity, ClientCommand, ClientGoodbye, ClientHello,
     ClientState, ClientTime, ControllerCommand, DeviceInfo, GoodbyeReason, IncomingMessage,
-    NoiseHandshake, OutgoingMessage, PairAbort, PlaybackState, PlayerState, PlayerV1Support,
-    SupportedPairMethods, UnpairedAccess, BIN_TYPE_AUDIO, BIN_TYPE_JSON, ROLE_CONTROLLER_V1,
-    ROLE_METADATA_V1, ROLE_PLAYER_V1,
+    MetadataState, NoiseHandshake, OutgoingMessage, PairAbort, PlaybackState, PlayerState,
+    PlayerStreamConfig, PlayerV1Support, SupportedPairMethods, UnpairedAccess, BIN_TYPE_AUDIO,
+    BIN_TYPE_JSON, ROLE_CONTROLLER_V1, ROLE_METADATA_V1, ROLE_PLAYER_V1,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -75,6 +75,15 @@ pub enum SendspinCmd {
     PlayPause,
     /// Device friendly name changed via dashboard.
     SetDeviceName(String),
+    /// Dashboard WebSocket control action (playback, volume, mute, delay, status).
+    Control(SendspinAction),
+    /// Live configuration update from `SaveConfig`.
+    UpdateConfig {
+        enabled: bool,
+        port: u16,
+        unpaired_access: bool,
+        output_delay_ms: u16,
+    },
 }
 
 /// Active admitted connection metadata used for multi-server arbitration (§6.1.1).
@@ -89,13 +98,16 @@ struct ActiveSession {
 struct SharedState {
     identity: Identity,
     device_name: Mutex<String>,
-    unpaired_access: bool,
+    enabled: AtomicBool,
+    unpaired_access: AtomicBool,
     output_delay_ms: AtomicU64,
     volume: AtomicU8,
     muted: AtomicBool,
     suspended: AtomicBool,
     slot: Arc<MixerSlot>,
     vol_tx: Option<mpsc::Sender<u8>>,
+    ws_tx: Option<broadcast::Sender<String>>,
+    status: Mutex<SendspinStatus>,
     active: Mutex<Option<ActiveSession>>,
     last_playback_server: Mutex<Option<String>>,
     next_conn_id: AtomicU64,
@@ -112,7 +124,12 @@ struct SharedState {
 enum SessionCtrl {
     VolumeFromDevice(u8),
     PlayPause,
+    ControllerAction(SendspinAction),
+    SetMute(bool),
+    SetOutputDelay(u16),
+    RequestStatus,
     SuspendChanged(bool),
+    Disable,
     Shutdown,
 }
 
@@ -122,6 +139,52 @@ impl SharedState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "Encore".into())
+    }
+
+    fn broadcast_status(&self) {
+        let Some(ref tx) = self.ws_tx else {
+            return;
+        };
+        let snapshot = match self.status.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        if let Ok(json) = serde_json::to_string(&ServerMsg::SendspinStatus(snapshot)) {
+            let _ = tx.send(json);
+        }
+    }
+
+    fn update_status(&self, f: impl FnOnce(&mut SendspinStatus)) {
+        if let Ok(mut g) = self.status.lock() {
+            f(&mut g);
+        }
+        self.broadcast_status();
+    }
+
+    fn clear_session_status(&self) {
+        self.update_status(|st| {
+            st.enabled = self.enabled.load(Ordering::Acquire);
+            st.connected = false;
+            st.server_name.clear();
+            st.group_name.clear();
+            st.is_playing = false;
+            st.volume = self.volume.load(Ordering::Acquire).min(100);
+            st.muted = self.muted.load(Ordering::Acquire);
+            st.output_delay_ms = self.output_delay_ms.load(Ordering::Acquire).min(5000) as u16;
+            st.title.clear();
+            st.artist.clear();
+            st.album.clear();
+            st.artwork_url.clear();
+            st.position_ms = 0;
+            st.duration_ms = 0;
+            st.playback_speed = 0;
+            st.repeat = "off".into();
+            st.shuffle = false;
+            st.supported_commands.clear();
+            st.clock_synced = false;
+            st.clock_offset_us = 0;
+            st.format.clear();
+        });
     }
 
     fn record_last_playback_server(&self, server_id: &str) {
@@ -146,16 +209,37 @@ impl SharedState {
     }
 
     fn persist_output_delay(&self, delay_ms: u32) {
+        let clamped = delay_ms.min(5000) as u16;
         self.output_delay_ms
-            .store(delay_ms as u64, Ordering::Release);
+            .store(clamped as u64, Ordering::Release);
+        self.update_status(|st| {
+            st.output_delay_ms = clamped;
+        });
         let Some(ref path) = self.config_path else {
             return;
         };
         let mut cfg = encore_common::config::EncoreConfigFile::load(path).unwrap_or_default();
-        cfg.sendspin.output_delay_ms = delay_ms.min(5000) as u16;
+        cfg.sendspin.output_delay_ms = clamped;
         if let Err(e) = cfg.save(path) {
             warn!("Sendspin: failed to persist output_delay_ms: {e}");
         }
+    }
+
+    fn persist_enabled(&self, enabled: bool) {
+        let Some(ref path) = self.config_path else {
+            return;
+        };
+        let mut cfg = encore_common::config::EncoreConfigFile::load(path).unwrap_or_default();
+        if cfg.sendspin.enabled != enabled {
+            cfg.sendspin.enabled = enabled;
+            if let Err(e) = cfg.save(path) {
+                warn!("Sendspin: failed to persist enabled state: {e}");
+            }
+        }
+    }
+
+    fn has_active_session(&self) -> bool {
+        self.active.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
     /// Arbitrate whether `conn_id` (`server_id`, `new_activities`) wins admission
@@ -234,11 +318,19 @@ impl SharedState {
     }
 
     fn release_if_owner(&self, conn_id: u64) {
-        if let Ok(mut guard) = self.active.lock() {
+        let released = if let Ok(mut guard) = self.active.lock() {
             if guard.as_ref().map(|a| a.conn_id) == Some(conn_id) {
                 guard.take();
                 self.playing.store(false, Ordering::Release);
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if released {
+            self.clear_session_status();
         }
     }
 }
@@ -282,7 +374,7 @@ impl SendspinSubsystem {
         self.vol_tx = Some(tx);
     }
 
-    /// Subscribe to Encore's WebSocket broadcast channel to observe local volume changes.
+    /// Subscribe to and publish on Encore's WebSocket broadcast channel.
     pub fn set_ws_tx(&mut self, tx: broadcast::Sender<String>) {
         self.ws_tx = Some(tx);
     }
@@ -295,6 +387,51 @@ impl SendspinSubsystem {
     /// Shared flag indicating whether Sendspin is currently playing audio.
     pub fn playing_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.playing_flag)
+    }
+}
+
+struct ListenerHandle {
+    stop_tx: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_listener(port: u16, shared: Arc<SharedState>) -> Result<ListenerHandle> {
+    let effective_port = if port == 0 { DEFAULT_PORT } else { port };
+    let socket = tokio::net::TcpSocket::new_v4().context("create Sendspin TCP socket")?;
+    socket.set_reuseaddr(true).ok();
+    socket
+        .bind(std::net::SocketAddr::from(([0, 0, 0, 0], effective_port)))
+        .with_context(|| format!("bind Sendspin listener on :{effective_port}"))?;
+    let listener = socket.listen(16).context("listen Sendspin TCP")?;
+
+    info!(
+        "Sendspin: listening on ws://0.0.0.0:{}{} (client_id={}, unpaired_access={})",
+        effective_port,
+        WS_PATH,
+        shared.identity.client_id(),
+        shared.unpaired_access.load(Ordering::Acquire)
+    );
+
+    let app = build_router(shared);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let result = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        if let Err(e) = result {
+            warn!("Sendspin: HTTP server error: {e}");
+        }
+    });
+
+    Ok(ListenerHandle { stop_tx, task })
+}
+
+async fn stop_listener(handle: &mut Option<ListenerHandle>) {
+    if let Some(h) = handle.take() {
+        let _ = h.stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), h.task).await;
     }
 }
 
@@ -318,17 +455,29 @@ impl Subsystem for SendspinSubsystem {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let initial_delay = self.config.output_delay_ms.min(5000);
+        let initial_status = SendspinStatus {
+            enabled: self.config.enabled,
+            volume: self.initial_volume,
+            output_delay_ms: initial_delay,
+            repeat: "off".into(),
+            ..Default::default()
+        };
+
         let (ctrl_tx, _) = broadcast::channel::<SessionCtrl>(32);
         let shared = Arc::new(SharedState {
             identity,
             device_name: Mutex::new(self.device_name.clone()),
-            unpaired_access: self.config.unpaired_access,
-            output_delay_ms: AtomicU64::new(self.config.output_delay_ms.min(5000) as u64),
+            enabled: AtomicBool::new(self.config.enabled),
+            unpaired_access: AtomicBool::new(self.config.unpaired_access),
+            output_delay_ms: AtomicU64::new(initial_delay as u64),
             volume: AtomicU8::new(self.initial_volume),
             muted: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             slot: Arc::clone(&self.slot),
             vol_tx: self.vol_tx.clone(),
+            ws_tx: self.ws_tx.clone(),
+            status: Mutex::new(initial_status),
             active: Mutex::new(None),
             last_playback_server: Mutex::new(last_server),
             next_conn_id: AtomicU64::new(1),
@@ -338,40 +487,22 @@ impl Subsystem for SendspinSubsystem {
             last_server_path: Some(PathBuf::from(LAST_SERVER_PATH)),
         });
 
-        let port = if self.config.port == 0 {
+        let mut configured_port = if self.config.port == 0 {
             DEFAULT_PORT
         } else {
             self.config.port
         };
 
-        let socket = tokio::net::TcpSocket::new_v4().context("create Sendspin TCP socket")?;
-        socket.set_reuseaddr(true).ok();
-        socket
-            .bind(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
-            .with_context(|| format!("bind Sendspin listener on :{port}"))?;
-        let listener = socket.listen(16).context("listen Sendspin TCP")?;
-
-        info!(
-            "Sendspin: listening on ws://0.0.0.0:{}{} (client_id={}, unpaired_access={})",
-            port,
-            WS_PATH,
-            shared.identity.client_id(),
-            shared.unpaired_access
-        );
-        ctx.health.set_state(SubsystemState::Running);
-
-        let app = build_router(Arc::clone(&shared));
-        let (server_stop_tx, server_stop_rx) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            let result = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = server_stop_rx.await;
-                })
-                .await;
-            if let Err(e) = result {
-                warn!("Sendspin: HTTP server error: {e}");
-            }
-        });
+        let mut listener_handle: Option<ListenerHandle> = if self.config.enabled {
+            let h = spawn_listener(configured_port, Arc::clone(&shared))?;
+            ctx.health.set_state(SubsystemState::Running);
+            Some(h)
+        } else {
+            info!("Sendspin: disabled in config, standing by");
+            ctx.health.set_state(SubsystemState::Stopped);
+            None
+        };
+        shared.broadcast_status();
 
         let mut cmd_rx = self.cmd_rx.take();
         let has_suspend = self.suspend_rx.is_some();
@@ -396,6 +527,120 @@ impl Subsystem for SendspinSubsystem {
                                 *guard = name;
                             }
                         }
+                        Some(SendspinCmd::UpdateConfig {
+                            enabled,
+                            port,
+                            unpaired_access,
+                            output_delay_ms,
+                        }) => {
+                            let new_port = if port == 0 { DEFAULT_PORT } else { port };
+                            let clamped_delay = output_delay_ms.min(5000);
+                            shared.unpaired_access.store(unpaired_access, Ordering::Release);
+                            let prev_delay = shared.output_delay_ms.swap(clamped_delay as u64, Ordering::AcqRel);
+                            if prev_delay != clamped_delay as u64 {
+                                let _ = ctrl_tx.send(SessionCtrl::SetOutputDelay(clamped_delay));
+                                shared.update_status(|st| {
+                                    st.output_delay_ms = clamped_delay;
+                                });
+                            }
+                            let was_enabled = shared.enabled.swap(enabled, Ordering::AcqRel);
+                            let port_changed = new_port != configured_port;
+                            configured_port = new_port;
+
+                            if !enabled {
+                                if was_enabled || listener_handle.is_some() {
+                                    info!("Sendspin: disabled via config");
+                                    let _ = ctrl_tx.send(SessionCtrl::Disable);
+                                    stop_listener(&mut listener_handle).await;
+                                    shared.slot.clear();
+                                    shared.slot.set_active(false);
+                                    shared.playing.store(false, Ordering::Release);
+                                    ctx.health.set_state(SubsystemState::Stopped);
+                                    shared.clear_session_status();
+                                }
+                            } else if !was_enabled || port_changed || listener_handle.is_none() {
+                                if port_changed && listener_handle.is_some() {
+                                    info!("Sendspin: port changed to {new_port}, restarting listener");
+                                    let _ = ctrl_tx.send(SessionCtrl::Disable);
+                                    stop_listener(&mut listener_handle).await;
+                                }
+                                match spawn_listener(configured_port, Arc::clone(&shared)) {
+                                    Ok(h) => {
+                                        listener_handle = Some(h);
+                                        ctx.health.set_state(SubsystemState::Running);
+                                        shared.update_status(|st| {
+                                            st.enabled = true;
+                                        });
+                                    }
+                                    Err(e) => {
+                                        warn!("Sendspin: failed to start listener on :{configured_port}: {e}");
+                                        ctx.health.set_state(SubsystemState::Degraded);
+                                    }
+                                }
+                            }
+                        }
+                        Some(SendspinCmd::Control(action)) => {
+                            match action {
+                                SendspinAction::RequestStatus => {
+                                    if shared.has_active_session() {
+                                        let _ = ctrl_tx.send(SessionCtrl::RequestStatus);
+                                    } else {
+                                        shared.broadcast_status();
+                                    }
+                                }
+                                SendspinAction::SetVolume { level } => {
+                                    let clamped = level.min(100);
+                                    if let Some(ref tx) = shared.vol_tx {
+                                        let _ = tx.try_send(clamped);
+                                    } else {
+                                        let prev = shared.volume.swap(clamped, Ordering::AcqRel);
+                                        if prev != clamped {
+                                            let _ = ctrl_tx.send(SessionCtrl::VolumeFromDevice(clamped));
+                                        }
+                                        shared.update_status(|st| st.volume = clamped);
+                                    }
+                                }
+                                SendspinAction::SetMute { muted } => {
+                                    shared.muted.store(muted, Ordering::Release);
+                                    let _ = ctrl_tx.send(SessionCtrl::SetMute(muted));
+                                    shared.update_status(|st| st.muted = muted);
+                                }
+                                SendspinAction::SetOutputDelay { delay_ms } => {
+                                    let clamped = delay_ms.min(5000);
+                                    shared.persist_output_delay(clamped as u32);
+                                    let _ = ctrl_tx.send(SessionCtrl::SetOutputDelay(clamped));
+                                }
+                                SendspinAction::SetEnabled { enabled } => {
+                                    shared.persist_enabled(enabled);
+                                    let was_enabled = shared.enabled.swap(enabled, Ordering::AcqRel);
+                                    if !enabled && (was_enabled || listener_handle.is_some()) {
+                                        info!("Sendspin: disabled via control action");
+                                        let _ = ctrl_tx.send(SessionCtrl::Disable);
+                                        stop_listener(&mut listener_handle).await;
+                                        shared.slot.clear();
+                                        shared.slot.set_active(false);
+                                        shared.playing.store(false, Ordering::Release);
+                                        ctx.health.set_state(SubsystemState::Stopped);
+                                        shared.clear_session_status();
+                                    } else if enabled && (!was_enabled || listener_handle.is_none()) {
+                                        match spawn_listener(configured_port, Arc::clone(&shared)) {
+                                            Ok(h) => {
+                                                listener_handle = Some(h);
+                                                ctx.health.set_state(SubsystemState::Running);
+                                                shared.update_status(|st| st.enabled = true);
+                                            }
+                                            Err(e) => {
+                                                warn!("Sendspin: failed to enable listener: {e}");
+                                                ctx.health.set_state(SubsystemState::Degraded);
+                                            }
+                                        }
+                                    }
+                                }
+                                other => {
+                                    let _ = ctrl_tx.send(SessionCtrl::ControllerAction(other));
+                                }
+                            }
+                        }
                         None => {
                             cmd_rx = None;
                         }
@@ -412,9 +657,11 @@ impl Subsystem for SendspinSubsystem {
                             if let Ok(ServerMsg::VolumeChanged { level, .. }) =
                                 serde_json::from_str::<ServerMsg>(&json)
                             {
-                                let prev = shared.volume.swap(level.min(100), Ordering::AcqRel);
-                                if prev != level.min(100) {
-                                    let _ = ctrl_tx.send(SessionCtrl::VolumeFromDevice(level.min(100)));
+                                let clamped = level.min(100);
+                                let prev = shared.volume.swap(clamped, Ordering::AcqRel);
+                                if prev != clamped {
+                                    let _ = ctrl_tx.send(SessionCtrl::VolumeFromDevice(clamped));
+                                    shared.update_status(|st| st.volume = clamped);
                                 }
                             }
                         }
@@ -438,13 +685,13 @@ impl Subsystem for SendspinSubsystem {
                 _ = ctx.shutdown.recv() => {
                     info!("Sendspin: shutdown requested");
                     let _ = ctrl_tx.send(SessionCtrl::Shutdown);
-                    let _ = server_stop_tx.send(());
+                    stop_listener(&mut listener_handle).await;
                     break;
                 }
             }
         }
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        stop_listener(&mut listener_handle).await;
         shared.slot.clear();
         shared.slot.set_active(false);
         shared.playing.store(false, Ordering::Release);
@@ -467,6 +714,9 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<SharedState>>,
 ) -> impl IntoResponse {
+    if !state.enabled.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if headers.contains_key(axum::http::header::ORIGIN) {
         warn!("Sendspin: rejecting WebSocket upgrade with Origin header (spec §6.1)");
         return StatusCode::FORBIDDEN.into_response();
@@ -512,7 +762,7 @@ fn build_client_hello(state: &SharedState) -> OutgoingMessage {
         }),
         supported_pair_methods: SupportedPairMethods::default(),
         unpaired_access: UnpairedAccess {
-            enabled: state.unpaired_access,
+            enabled: state.unpaired_access.load(Ordering::Acquire),
         },
     })
 }
@@ -584,6 +834,74 @@ async fn send_goodbye_and_close(
     let _ = socket.send(WsMessage::Close(None)).await;
 }
 
+/// Format a concise human-readable stream format string for the dashboard.
+fn format_stream_label(cfg: &PlayerStreamConfig) -> String {
+    let codec = cfg.codec.to_ascii_uppercase();
+    let rate = if cfg.sample_rate.is_multiple_of(1000) {
+        format!("{} kHz", cfg.sample_rate / 1000)
+    } else {
+        format!("{:.1} kHz", cfg.sample_rate as f64 / 1000.0)
+    };
+    let ch = match cfg.channels {
+        1 => "Mono",
+        2 => "Stereo",
+        _ => "Multi",
+    };
+    format!("{codec} {rate} · {}-bit · {ch}", cfg.bit_depth)
+}
+
+/// Spec §17.1.2: extrapolate current track position in ms from metadata timestamp + speed.
+fn extrapolate_position_ms(meta: &MetadataState, filter: &TimeFilter, now_client_us: i64) -> u32 {
+    let Some(ref prog) = meta.progress else {
+        return 0;
+    };
+    let server_now = filter
+        .compute_server_time(now_client_us)
+        .unwrap_or(meta.timestamp);
+    let delta_us = server_now.saturating_sub(meta.timestamp);
+    let calc =
+        prog.track_progress as f64 + (delta_us as f64) * (prog.playback_speed as f64) / 1_000_000.0;
+    let clamped = if prog.track_duration > 0 {
+        calc.clamp(0.0, prog.track_duration as f64)
+    } else {
+        calc.max(0.0)
+    };
+    clamped.min(u32::MAX as f64) as u32
+}
+
+/// Apply an active `MetadataState` snapshot onto `SharedState::status` and broadcast.
+fn apply_metadata_to_status(
+    state: &SharedState,
+    meta: &MetadataState,
+    filter: &TimeFilter,
+    now_client_us: i64,
+) {
+    let pos_ms = extrapolate_position_ms(meta, filter, now_client_us);
+    let (dur_ms, speed) = match meta.progress {
+        Some(ref p) => (
+            p.track_duration.clamp(0, u32::MAX as i64) as u32,
+            p.playback_speed,
+        ),
+        None => (0, 0),
+    };
+    let artist = meta
+        .artist
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| meta.album_artist.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or("")
+        .to_string();
+    state.update_status(|st| {
+        st.title = meta.title.clone().unwrap_or_default();
+        st.artist = artist;
+        st.album = meta.album.clone().unwrap_or_default();
+        st.artwork_url = meta.artwork_url.clone().unwrap_or_default();
+        st.position_ms = pos_ms;
+        st.duration_ms = dur_ms;
+        st.playback_speed = speed;
+    });
+}
+
 /// Full Sendspin RC1 lifecycle for one accepted WebSocket connection.
 async fn handle_connection(
     mut socket: WebSocket,
@@ -630,7 +948,7 @@ async fn handle_connection(
         None,
         first_activate,
         session.psk_category,
-        state.unpaired_access,
+        state.unpaired_access.load(Ordering::Acquire),
     ) {
         Ok(admitted) => {
             activities = admitted.activities;
@@ -664,18 +982,31 @@ async fn handle_connection(
 
     info!("Sendspin[#{conn_id}]: admitted (activities={activities:?}, roles={active_roles:?})");
 
+    state.update_status(|st| {
+        st.enabled = true;
+        st.connected = true;
+        st.server_name = server_hello.name.clone();
+        st.volume = state.volume.load(Ordering::Acquire).min(100);
+        st.muted = state.muted.load(Ordering::Acquire);
+        st.output_delay_ms = state.output_delay_ms.load(Ordering::Acquire).min(5000) as u16;
+    });
+
     let clock = MonotonicClock::new();
     let mut filter = TimeFilter::new();
     let mut burst = BurstTracker::new();
     let mut initial_state_sent = false;
     let mut playback_state = PlaybackState::Stopped;
     let mut controller_commands: Vec<String> = Vec::new();
+    let mut seek_max_ms: Option<u64> = None;
+    let mut current_metadata: Option<MetadataState> = None;
+    let mut pending_metadata: Option<MetadataState> = None;
 
     let mut playout = PlayoutEngine::new(state.output_delay_ms.load(Ordering::Acquire) as u32);
     playout.set_muted(state.muted.load(Ordering::Acquire));
 
     let player_role_active = |roles: &[String]| roles.iter().any(|r| r == ROLE_PLAYER_V1);
     let controller_role_active = |roles: &[String]| roles.iter().any(|r| r == ROLE_CONTROLLER_V1);
+    let metadata_role_active = |roles: &[String]| roles.iter().any(|r| r == ROLE_METADATA_V1);
 
     // Start initial clock-sync burst right away (spec §9: must complete >=1 valid burst
     // before sending initial client/state when player role is active).
@@ -784,12 +1115,25 @@ async fn handle_connection(
                                                 let was_synced = filter.has_sync();
                                                 if filter.update_from_exchange(
                                                     sample.t1, sample.t2, sample.t3, sample.t4
-                                                ) && !was_synced {
-                                                    info!(
-                                                        "Sendspin[#{conn_id}]: clock synced (offset={:.0}us, rtt={}us)",
-                                                        filter.offset_us(),
-                                                        filter.last_rtt_us().unwrap_or(0)
-                                                    );
+                                                ) {
+                                                    if !was_synced {
+                                                        info!(
+                                                            "Sendspin[#{conn_id}]: clock synced (offset={:.0}us, rtt={}us)",
+                                                            filter.offset_us(),
+                                                            filter.last_rtt_us().unwrap_or(0)
+                                                        );
+                                                    }
+                                                    let offset_us = filter.offset_us().round() as i64;
+                                                    let pos = current_metadata.as_ref().map(|m| {
+                                                        extrapolate_position_ms(m, &filter, clock.now_micros())
+                                                    });
+                                                    state.update_status(|s| {
+                                                        s.clock_synced = filter.has_sync();
+                                                        s.clock_offset_us = offset_us;
+                                                        if let Some(p) = pos {
+                                                            s.position_ms = p;
+                                                        }
+                                                    });
                                                 }
                                                 // Send initial client/state once time filter count >= 1 (spec §9).
                                                 if !initial_state_sent && filter.has_sync() && !active_roles.is_empty() {
@@ -817,11 +1161,12 @@ async fn handle_connection(
                                     IncomingMessage::ServerActivate(act) => {
                                         let had_player = player_role_active(&active_roles);
                                         let had_controller = controller_role_active(&active_roles);
+                                        let had_metadata = metadata_role_active(&active_roles);
                                         match admit_activation(
                                             Some(&active_roles),
                                             act,
                                             session.psk_category,
-                                            state.unpaired_access,
+                                            state.unpaired_access.load(Ordering::Acquire),
                                         ) {
                                             Ok(admitted) => {
                                                 if let Err(reason) = state.arbitrate_admission(
@@ -837,14 +1182,38 @@ async fn handle_connection(
                                                 active_roles = admitted.active_roles;
                                                 let has_player = player_role_active(&active_roles);
                                                 let has_controller = controller_role_active(&active_roles);
+                                                let has_metadata = metadata_role_active(&active_roles);
 
-                                                // Spec §10.7: removed player role stops immediately.
+                                                // Spec §10.7: removed roles discard state immediately.
                                                 if had_player && !has_player {
                                                     playout.stop_immediately(&state.slot);
                                                     state.playing.store(false, Ordering::Release);
+                                                    state.update_status(|s| {
+                                                        s.is_playing = false;
+                                                        s.format.clear();
+                                                    });
                                                 }
                                                 if had_controller && !has_controller {
                                                     controller_commands.clear();
+                                                    seek_max_ms = None;
+                                                    state.update_status(|s| {
+                                                        s.supported_commands.clear();
+                                                        s.repeat = "off".into();
+                                                        s.shuffle = false;
+                                                    });
+                                                }
+                                                if had_metadata && !has_metadata {
+                                                    current_metadata = None;
+                                                    pending_metadata = None;
+                                                    state.update_status(|s| {
+                                                        s.title.clear();
+                                                        s.artist.clear();
+                                                        s.album.clear();
+                                                        s.artwork_url.clear();
+                                                        s.position_ms = 0;
+                                                        s.duration_ms = 0;
+                                                        s.playback_speed = 0;
+                                                    });
                                                 }
                                                 // Spec §10.10: newly added player role sends client/state once synced.
                                                 if !had_player && has_player {
@@ -898,11 +1267,15 @@ async fn handle_connection(
                                             if player_role_active(&active_roles)
                                                 && activities.contains(&Activity::Playback)
                                             {
+                                                let fmt_label = format_stream_label(&p_cfg);
                                                 info!(
                                                     "Sendspin[#{conn_id}]: stream/start {} {}Hz {}ch {}bit",
                                                     p_cfg.codec, p_cfg.sample_rate, p_cfg.channels, p_cfg.bit_depth
                                                 );
                                                 playout.on_stream_start(p_cfg);
+                                                state.update_status(|s| {
+                                                    s.format = fmt_label;
+                                                });
                                             }
                                         }
                                     }
@@ -931,6 +1304,9 @@ async fn handle_connection(
                                         if targets_player && player_role_active(&active_roles) {
                                             info!("Sendspin[#{conn_id}]: stream/end");
                                             playout.on_stream_end();
+                                            state.update_status(|s| {
+                                                s.format.clear();
+                                            });
                                         }
                                     }
 
@@ -947,6 +1323,7 @@ async fn handle_connection(
                                                             if let Some(ref tx) = state.vol_tx {
                                                                 let _ = tx.try_send(level);
                                                             }
+                                                            state.update_status(|s| s.volume = level);
                                                             state_changed = true;
                                                         }
                                                     }
@@ -955,6 +1332,7 @@ async fn handle_connection(
                                                             info!("Sendspin[#{conn_id}]: server set mute -> {m}");
                                                             state.muted.store(m, Ordering::Release);
                                                             playout.set_muted(m);
+                                                            state.update_status(|s| s.muted = m);
                                                             state_changed = true;
                                                         }
                                                     }
@@ -988,16 +1366,42 @@ async fn handle_connection(
                                     IncomingMessage::ServerState(ss) => {
                                         if let Some(ctrl) = ss.controller {
                                             if controller_role_active(&active_roles) {
-                                                controller_commands = ctrl.supported_commands;
+                                                controller_commands = ctrl.supported_commands.clone();
+                                                seek_max_ms = ctrl.seek_max_ms;
+                                                let repeat = if ctrl.repeat.is_empty() {
+                                                    "off".to_string()
+                                                } else {
+                                                    ctrl.repeat
+                                                };
+                                                state.update_status(|s| {
+                                                    s.supported_commands = ctrl.supported_commands;
+                                                    s.repeat = repeat;
+                                                    s.shuffle = ctrl.shuffle;
+                                                });
                                             }
                                         }
                                         if let Some(meta) = ss.metadata {
-                                            if let Some(ref title) = meta.title {
-                                                info!(
-                                                    "Sendspin[#{conn_id}]: now playing '{}' - '{}'",
-                                                    meta.artist.as_deref().unwrap_or(""),
-                                                    title
-                                                );
+                                            if metadata_role_active(&active_roles) {
+                                                let now_us = clock.now_micros();
+                                                let is_future = filter
+                                                    .compute_server_time(now_us)
+                                                    .map(|srv_now| meta.timestamp > srv_now + 50_000)
+                                                    .unwrap_or(false);
+                                                if is_future {
+                                                    // Spec §17.1.1: scheduled future update replaces any pending one.
+                                                    pending_metadata = Some(meta);
+                                                } else {
+                                                    if let Some(ref title) = meta.title {
+                                                        info!(
+                                                            "Sendspin[#{conn_id}]: now playing '{}' - '{}'",
+                                                            meta.artist.as_deref().unwrap_or(""),
+                                                            title
+                                                        );
+                                                    }
+                                                    pending_metadata = None;
+                                                    apply_metadata_to_status(&state, &meta, &filter, now_us);
+                                                    current_metadata = Some(meta);
+                                                }
                                             }
                                         }
                                     }
@@ -1010,10 +1414,19 @@ async fn handle_connection(
                                             ));
                                         }
                                         playback_state = gu.playback_state;
-                                        state.playing.store(
-                                            playback_state == PlaybackState::Playing,
-                                            Ordering::Release,
-                                        );
+                                        let is_playing = playback_state == PlaybackState::Playing;
+                                        state.playing.store(is_playing, Ordering::Release);
+                                        let group_name = gu.group_name.clone();
+                                        let pos = current_metadata.as_ref().map(|m| {
+                                            extrapolate_position_ms(m, &filter, clock.now_micros())
+                                        });
+                                        state.update_status(|s| {
+                                            s.is_playing = is_playing;
+                                            s.group_name = group_name;
+                                            if let Some(p) = pos {
+                                                s.position_ms = p;
+                                            }
+                                        });
                                         debug!(
                                             "Sendspin[#{conn_id}]: group '{}' state={:?}",
                                             gu.group_name, gu.playback_state
@@ -1076,6 +1489,17 @@ async fn handle_connection(
             }
 
             _ = sync_ticker.tick() => {
+                // Promote scheduled metadata once its server timestamp is reached (spec §17.1.1).
+                if let Some(ref pend) = pending_metadata {
+                    let now_us = clock.now_micros();
+                    if let Some(srv_now) = filter.compute_server_time(now_us) {
+                        if srv_now >= pend.timestamp {
+                            let promoted = pending_metadata.take().unwrap();
+                            apply_metadata_to_status(&state, &promoted, &filter, now_us);
+                            current_metadata = Some(promoted);
+                        }
+                    }
+                }
                 if burst.check_timeout() {
                     debug!("Sendspin[#{conn_id}]: time sync burst timed out, will retry");
                 }
@@ -1110,6 +1534,28 @@ async fn handle_connection(
                             debug!("Sendspin[#{conn_id}]: synced local volume {level} to server");
                         }
                     }
+                    Ok(SessionCtrl::SetMute(muted)) => {
+                        playout.set_muted(muted);
+                        if initial_state_sent && player_role_active(&active_roles) {
+                            let cs = build_client_state(&state, true, &playout);
+                            let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cs).await;
+                        }
+                    }
+                    Ok(SessionCtrl::SetOutputDelay(delay_ms)) => {
+                        playout.set_output_delay_ms(delay_ms as u32);
+                        if initial_state_sent && player_role_active(&active_roles) {
+                            let cs = build_client_state(&state, true, &playout);
+                            let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cs).await;
+                        }
+                    }
+                    Ok(SessionCtrl::RequestStatus) => {
+                        if let Some(ref meta) = current_metadata {
+                            let pos = extrapolate_position_ms(meta, &filter, clock.now_micros());
+                            state.update_status(|s| s.position_ms = pos);
+                        } else {
+                            state.broadcast_status();
+                        }
+                    }
                     Ok(SessionCtrl::PlayPause) => {
                         if controller_role_active(&active_roles) {
                             let cmd_name = if playback_state == PlaybackState::Playing {
@@ -1122,11 +1568,59 @@ async fn handle_connection(
                             {
                                 info!("Sendspin[#{conn_id}]: forwarding touch button -> {cmd_name}");
                                 let cc = OutgoingMessage::ClientCommand(ClientCommand {
-                                    controller: Some(ControllerCommand {
-                                        command: cmd_name.into(),
-                                    }),
+                                    controller: Some(ControllerCommand::simple(cmd_name)),
                                 });
                                 let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cc).await;
+                            }
+                        }
+                    }
+                    Ok(SessionCtrl::ControllerAction(action)) => {
+                        if controller_role_active(&active_roles) {
+                            let maybe_cmd = match action {
+                                SendspinAction::Play => Some(ControllerCommand::simple("play")),
+                                SendspinAction::Pause => Some(ControllerCommand::simple("pause")),
+                                SendspinAction::Stop => Some(ControllerCommand::simple("stop")),
+                                SendspinAction::Next => Some(ControllerCommand::simple("next")),
+                                SendspinAction::Previous => Some(ControllerCommand::simple("previous")),
+                                SendspinAction::Shuffle { enabled } => Some(ControllerCommand::simple(
+                                    if enabled { "shuffle" } else { "unshuffle" },
+                                )),
+                                SendspinAction::Repeat { mode } => {
+                                    let cmd = match mode.as_str() {
+                                        "one" => "repeat_one",
+                                        "all" => "repeat_all",
+                                        _ => "repeat_off",
+                                    };
+                                    Some(ControllerCommand::simple(cmd))
+                                }
+                                SendspinAction::Seek { position_ms } => {
+                                    let pos = if let Some(max) = seek_max_ms {
+                                        (position_ms as u64).min(max)
+                                    } else {
+                                        position_ms as u64
+                                    };
+                                    Some(ControllerCommand::seek(pos))
+                                }
+                                _ => None,
+                            };
+                            if let Some(cmd) = maybe_cmd {
+                                let allowed = if controller_commands.is_empty() {
+                                    matches!(cmd.command.as_str(), "play" | "pause")
+                                } else {
+                                    controller_commands.iter().any(|c| c == &cmd.command)
+                                };
+                                if allowed {
+                                    info!("Sendspin[#{conn_id}]: dashboard controller -> {}", cmd.command);
+                                    let cc = OutgoingMessage::ClientCommand(ClientCommand {
+                                        controller: Some(cmd),
+                                    });
+                                    let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cc).await;
+                                } else {
+                                    debug!(
+                                        "Sendspin[#{conn_id}]: command '{}' not in server supported_commands",
+                                        cmd.command
+                                    );
+                                }
                             }
                         }
                     }
@@ -1143,6 +1637,14 @@ async fn handle_connection(
                             );
                             let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cs).await;
                         }
+                    }
+                    Ok(SessionCtrl::Disable) => {
+                        send_goodbye_and_close(
+                            &mut socket,
+                            &mut session.encryptor,
+                            GoodbyeReason::UserRequest,
+                        ).await;
+                        break Ok(());
                     }
                     Ok(SessionCtrl::Shutdown) => {
                         send_goodbye_and_close(
@@ -1252,13 +1754,16 @@ mod tests {
         let state = Arc::new(SharedState {
             identity: client_identity.clone(),
             device_name: Mutex::new("Test Invoke".into()),
-            unpaired_access: true,
+            enabled: AtomicBool::new(true),
+            unpaired_access: AtomicBool::new(true),
             output_delay_ms: AtomicU64::new(0),
             volume: AtomicU8::new(50),
             muted: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             slot: Arc::clone(&slot),
             vol_tx: Some(vol_tx),
+            ws_tx: None,
+            status: Mutex::new(SendspinStatus::default()),
             active: Mutex::new(None),
             last_playback_server: Mutex::new(None),
             next_conn_id: AtomicU64::new(1),

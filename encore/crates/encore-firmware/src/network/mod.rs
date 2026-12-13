@@ -45,6 +45,12 @@ pub enum NetworkCmd {
     /// removes the `_spotify-connect._tcp` advert entirely (follower disappears
     /// from the picker); `advertise=true` (re)advertises it under `name`.
     SetSpotifyZone { advertise: bool, name: String },
+    /// Enable, disable, or update the `_sendspin._tcp` mDNS service live.
+    SetSendspinService {
+        advertise: bool,
+        name: String,
+        port: u16,
+    },
 }
 
 /// Internal state machine states.
@@ -1002,6 +1008,50 @@ impl Subsystem for NetworkSubsystem {
                                 }
                                 self.unregister_mdns();
                                 if matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. }) {
+                                    self.register_mdns();
+                                }
+                            }
+                        }
+                        Some(NetworkCmd::SetSendspinService {
+                            advertise,
+                            name,
+                            port,
+                        }) => {
+                            let svc_type = "_sendspin._tcp";
+                            let effective_port = if port == 0 {
+                                crate::sendspin::DEFAULT_PORT
+                            } else {
+                                port
+                            };
+                            let current = self
+                                .mdns_services
+                                .iter()
+                                .find(|s| s.service_type == svc_type)
+                                .map(|s| (s.instance_name.clone(), s.port));
+                            let desired = if advertise {
+                                Some((name.clone(), effective_port))
+                            } else {
+                                None
+                            };
+                            if current != desired {
+                                info!("Network: sendspin mDNS {:?} -> {:?}", current, desired);
+                                self.mdns_services.retain(|s| s.service_type != svc_type);
+                                if let Some((n, p)) = desired {
+                                    self.mdns_services.push(mdns::MdnsService {
+                                        service_type: svc_type.into(),
+                                        instance_name: n.clone(),
+                                        port: p,
+                                        txt: vec![
+                                            format!("path={}", crate::sendspin::WS_PATH),
+                                            format!("name={n}"),
+                                        ],
+                                    });
+                                }
+                                self.unregister_mdns();
+                                if matches!(
+                                    state,
+                                    NetState::ApConnected { .. } | NetState::WifiOnly { .. }
+                                ) {
                                     self.register_mdns();
                                 }
                             }

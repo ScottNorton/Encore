@@ -16,6 +16,7 @@ use std::cell::Cell;
 /// values; `glyph` is the small source icon painted in the row above the bar.
 pub const STATIONS: &[(&str, &str, &str)] = &[
     ("spotify", "Spotify", "\u{266B}"),     // ♫ note
+    ("sendspin", "Sendspin", "\u{25CE}"),   // ◎ sync ring
     ("bluetooth", "Bluetooth", "\u{0192}"), // ƒ (Bluetooth-ish rune)
     ("voice", "Voice", "\u{1F3A4}"),        // 🎤 mic
 ];
@@ -137,15 +138,49 @@ pub fn render(container: &web_sys::Element) {
     glide_to(active_idx);
 }
 
-/// Navigate to a source's controls. No source-switch message exists; the Tuner
-/// is navigation only (design v2 resolution).
+/// Update the Tuner needle and active station styling from live playback state.
+pub fn update() {
+    let active = crate::state::with(crate::state::active_source);
+    let active_idx = station_index(active);
+    glide_to(active_idx);
+}
+
+/// Navigate to a source's controls. Tapping Spotify or Sendspin focuses that
+/// source card on Stage when idle; Bluetooth and Voice navigate to their settings.
 fn navigate_to_source(id: &str) {
-    let hash = match id {
-        "bluetooth" => "#settings/devices", // Bluetooth lives on the Devices page
-        "voice" => "#settings/integrations", // voice/assistant lives under Integrations
-        _ => "#home",                       // Spotify controls live on Stage
-    };
-    crate::dom::window().location().set_hash(hash).ok();
+    match id {
+        "spotify" => {
+            crate::state::with_mut(|s| s.stage_source_override = Some("spotify"));
+            if crate::state::with(|s| s.active_page == "home") {
+                crate::pages::home::update();
+            } else {
+                crate::dom::window().location().set_hash("#home").ok();
+            }
+        }
+        "sendspin" => {
+            crate::state::with_mut(|s| s.stage_source_override = Some("sendspin"));
+            if crate::state::with(|s| s.active_page == "home") {
+                crate::pages::home::update();
+            } else {
+                crate::dom::window().location().set_hash("#home").ok();
+            }
+        }
+        "bluetooth" => {
+            crate::dom::window()
+                .location()
+                .set_hash("#settings/devices")
+                .ok();
+        }
+        "voice" => {
+            crate::dom::window()
+                .location()
+                .set_hash("#settings/integrations")
+                .ok();
+        }
+        _ => {
+            crate::dom::window().location().set_hash("#home").ok();
+        }
+    }
 }
 
 /// Glide the needle to `target_idx` over a short ease (or jump under reduced
@@ -156,19 +191,33 @@ fn glide_to(target_idx: usize) {
     set_needle(target_idx);
 }
 
-/// Position the needle div over `target_idx` and recolor the icon row.
+/// Position the needle div over `target_idx` and recolor the icon & station rows.
 fn set_needle(target_idx: usize) {
     use crate::dom;
     if let Some(needle) = dom::get_el("tuner-needle") {
         dom::set_style(&needle, "left", &format!("{:.4}%", needle_pct(target_idx)));
     }
     for (i, (id, _label, _glyph)) in STATIONS.iter().enumerate() {
+        let is_active = i == target_idx;
         if let Some(icon) = dom::get_el(&format!("tuner-icon-{}", id)) {
-            if i == target_idx {
+            if is_active {
                 dom::add_class(&icon, "active");
             } else {
                 dom::remove_class(&icon, "active");
             }
+        }
+        if let Some(btn) = dom::get_el(&format!("tuner-station-{}", id)) {
+            if is_active {
+                dom::add_class(&btn, "active");
+            } else {
+                dom::remove_class(&btn, "active");
+            }
+            dom::set_attr(
+                &btn,
+                "aria-checked",
+                if is_active { "true" } else { "false" },
+            );
+            dom::set_attr(&btn, "tabindex", if is_active { "0" } else { "-1" });
         }
     }
 }
@@ -187,20 +236,22 @@ mod tests {
     #[test]
     fn index_matches_ids() {
         assert_eq!(station_index("spotify"), 0);
-        assert_eq!(station_index("bluetooth"), 1);
-        assert_eq!(station_index("voice"), 2);
+        assert_eq!(station_index("sendspin"), 1);
+        assert_eq!(station_index("bluetooth"), 2);
+        assert_eq!(station_index("voice"), 3);
         assert_eq!(station_index("nonsense"), 0);
     }
 
     #[test]
     fn x_partitions_into_bands() {
-        // 3 stations -> [0,1/3) spotify, [1/3,2/3) bluetooth, [2/3,1) voice.
+        // 4 stations -> [0,0.25) spotify, [0.25,0.5) sendspin, [0.5,0.75) bluetooth, [0.75,1) voice.
         assert_eq!(station_from_x(0.0), 0);
-        assert_eq!(station_from_x(0.32), 0);
-        assert_eq!(station_from_x(0.34), 1);
-        assert_eq!(station_from_x(0.5), 1);
-        assert_eq!(station_from_x(0.67), 2);
-        assert_eq!(station_from_x(1.0), 2); // clamped, never out of range
+        assert_eq!(station_from_x(0.24), 0);
+        assert_eq!(station_from_x(0.26), 1);
+        assert_eq!(station_from_x(0.49), 1);
+        assert_eq!(station_from_x(0.51), 2);
+        assert_eq!(station_from_x(0.76), 3);
+        assert_eq!(station_from_x(1.0), 3); // clamped, never out of range
     }
 
     #[test]
@@ -215,10 +266,11 @@ mod tests {
 
     #[test]
     fn needle_centers_each_band() {
-        // 3 stations -> centers at 1/6, 1/2, 5/6 of the bar width.
-        assert!((needle_pct(0) - 100.0 / 6.0).abs() < 1e-9);
-        assert!((needle_pct(1) - 50.0).abs() < 1e-9);
-        assert!((needle_pct(2) - 500.0 / 6.0).abs() < 1e-9);
+        // 4 stations -> centers at 12.5%, 37.5%, 62.5%, 87.5%.
+        assert!((needle_pct(0) - 12.5).abs() < 1e-9);
+        assert!((needle_pct(1) - 37.5).abs() < 1e-9);
+        assert!((needle_pct(2) - 62.5).abs() < 1e-9);
+        assert!((needle_pct(3) - 87.5).abs() < 1e-9);
     }
 
     #[test]

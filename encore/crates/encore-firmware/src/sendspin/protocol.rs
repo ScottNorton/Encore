@@ -391,6 +391,36 @@ pub struct ClientCommand {
 #[derive(Debug, Clone, Serialize)]
 pub struct ControllerCommand {
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mute: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset_ms: Option<i64>,
+}
+
+impl ControllerCommand {
+    pub fn simple(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            volume: None,
+            mute: None,
+            position_ms: None,
+            offset_ms: None,
+        }
+    }
+
+    pub fn seek(position_ms: u64) -> Self {
+        Self {
+            command: "seek".into(),
+            volume: None,
+            mute: None,
+            position_ms: Some(position_ms),
+            offset_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -413,6 +443,8 @@ pub struct ControllerState {
     pub repeat: String,
     #[serde(default)]
     pub shuffle: bool,
+    #[serde(default)]
+    pub seek_max_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

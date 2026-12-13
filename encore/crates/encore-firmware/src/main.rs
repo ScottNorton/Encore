@@ -628,45 +628,40 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── Sendspin (Music Assistant synchronized audio player) ──
-        let (sendspin_cmd_tx, sendspin_cmd_rx) = mpsc::channel::<sendspin::SendspinCmd>(8);
+        // Always spawn the subsystem so toggling Sendspin on/off in the dashboard
+        // takes effect live without a reboot (idles cleanly when disabled).
+        let (sendspin_cmd_tx, sendspin_cmd_rx) = mpsc::channel::<sendspin::SendspinCmd>(16);
         let sendspin_playing = {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
             ))
             .unwrap_or_default();
-            if cfg.sendspin.enabled {
-                let mut ss_sub = sendspin::SendspinSubsystem::new(
-                    cfg.sendspin,
-                    cfg.device.name.clone(),
-                    cfg.audio.master_volume,
-                    sendspin_slot,
-                    Some(sendspin_cmd_rx),
-                );
-                let playing_flag = ss_sub.playing_flag();
-                ss_sub.set_ws_tx(ws_tx.clone());
-                ss_sub.set_suspend_rx(sendspin_suspend_rx);
-                // Forward Sendspin server/command volume updates to Encore's volume authority.
-                let (ss_vol_tx, mut ss_vol_rx) = mpsc::channel::<u8>(8);
-                let led_tx_ss = led_tx.clone();
-                let audio_tx_ss = audio_cmd_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(level) = ss_vol_rx.recv().await {
-                        if let Some(ref ltx) = led_tx_ss {
-                            let _ = ltx.try_send(led::LedCmd::SetVolume(level));
-                        } else {
-                            let _ =
-                                audio_tx_ss.try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                        }
+            let mut ss_sub = sendspin::SendspinSubsystem::new(
+                cfg.sendspin,
+                cfg.device.name.clone(),
+                cfg.audio.master_volume,
+                sendspin_slot,
+                Some(sendspin_cmd_rx),
+            );
+            let playing_flag = ss_sub.playing_flag();
+            ss_sub.set_ws_tx(ws_tx.clone());
+            ss_sub.set_suspend_rx(sendspin_suspend_rx);
+            // Forward Sendspin server/command volume updates to Encore's volume authority.
+            let (ss_vol_tx, mut ss_vol_rx) = mpsc::channel::<u8>(8);
+            let led_tx_ss = led_tx.clone();
+            let audio_tx_ss = audio_cmd_tx.clone();
+            tokio::spawn(async move {
+                while let Some(level) = ss_vol_rx.recv().await {
+                    if let Some(ref ltx) = led_tx_ss {
+                        let _ = ltx.try_send(led::LedCmd::SetVolume(level));
+                    } else {
+                        let _ = audio_tx_ss.try_send(audio::subsystem::AudioCmd::SetVolume(level));
                     }
-                });
-                ss_sub.set_vol_tx(ss_vol_tx);
-                mgr.start(Box::new(ss_sub));
-                playing_flag
-            } else {
-                info!("Sendspin: disabled in config, skipping");
-                let _ = (sendspin_slot, sendspin_cmd_rx, sendspin_suspend_rx);
-                Arc::new(std::sync::atomic::AtomicBool::new(false))
-            }
+                }
+            });
+            ss_sub.set_vol_tx(ss_vol_tx);
+            mgr.start(Box::new(ss_sub));
+            playing_flag
         };
 
         // ── LED ring ──
@@ -955,6 +950,14 @@ async fn main() -> anyhow::Result<()> {
                                         encore_common::protocol::SpotifyAction::SetVolume { level },
                                     );
                                 }
+                                encore_common::protocol::SourceId::Sendspin => {
+                                    let _ =
+                                        sendspin_cmd_tx.try_send(sendspin::SendspinCmd::Control(
+                                            encore_common::protocol::SendspinAction::SetVolume {
+                                                level,
+                                            },
+                                        ));
+                                }
                                 _ => {
                                     // BT/Wyoming/System: no per-source volume yet
                                     info!(
@@ -978,6 +981,7 @@ async fn main() -> anyhow::Result<()> {
                                     .unwrap_or_default();
                             let old_spotify_enabled = existing.spotify.enabled;
                             let old_mesh_enabled = existing.bluetooth.mesh_enabled;
+                            let old_sendspin = existing.sendspin.clone();
                             let mesh_enabled = config.bluetooth_mesh_enabled;
                             let cfg = config.to_file_merge(&existing);
                             if let Err(e) = cfg.save(config_path) {
@@ -992,8 +996,27 @@ async fn main() -> anyhow::Result<()> {
                                 let _ = sendspin_cmd_tx.try_send(
                                     sendspin::SendspinCmd::SetDeviceName(device_name.clone()),
                                 );
-                                let _ = network_cmd_tx
-                                    .try_send(network::NetworkCmd::SetDeviceName(device_name));
+                                let _ = network_cmd_tx.try_send(
+                                    network::NetworkCmd::SetDeviceName(device_name.clone()),
+                                );
+                                // Apply Sendspin config changes live (enable/disable, port, unpaired, delay)
+                                if cfg.sendspin != old_sendspin {
+                                    let _ = sendspin_cmd_tx.try_send(
+                                        sendspin::SendspinCmd::UpdateConfig {
+                                            enabled: cfg.sendspin.enabled,
+                                            port: cfg.sendspin.port,
+                                            unpaired_access: cfg.sendspin.unpaired_access,
+                                            output_delay_ms: cfg.sendspin.output_delay_ms,
+                                        },
+                                    );
+                                    let _ = network_cmd_tx.try_send(
+                                        network::NetworkCmd::SetSendspinService {
+                                            advertise: cfg.sendspin.enabled,
+                                            name: device_name,
+                                            port: cfg.sendspin.port,
+                                        },
+                                    );
+                                }
                                 // Notify Spotify subsystem if enabled state changed
                                 if spotify_enabled != old_spotify_enabled {
                                     let _ = spotify_cmd_tx.try_send(
@@ -1017,6 +1040,25 @@ async fn main() -> anyhow::Result<()> {
                         ClientMsg::SpotifyControl(action) => {
                             info!("ClientMsg: SpotifyControl({:?})", action);
                             let _ = spotify_cmd_tx.try_send(action);
+                        }
+                        ClientMsg::SendspinControl(action) => {
+                            tracing::debug!("ClientMsg: SendspinControl({:?})", action);
+                            if let encore_common::protocol::SendspinAction::SetEnabled { enabled } =
+                                action
+                            {
+                                let cur =
+                                    encore_common::config::EncoreConfigFile::load(config_path)
+                                        .unwrap_or_default();
+                                let _ = network_cmd_tx.try_send(
+                                    network::NetworkCmd::SetSendspinService {
+                                        advertise: enabled,
+                                        name: cur.device.name,
+                                        port: cur.sendspin.port,
+                                    },
+                                );
+                            }
+                            let _ =
+                                sendspin_cmd_tx.try_send(sendspin::SendspinCmd::Control(action));
                         }
                         ClientMsg::BluetoothControl(action) => {
                             info!("ClientMsg: BluetoothControl({:?})", action);

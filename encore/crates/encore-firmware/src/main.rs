@@ -1255,6 +1255,33 @@ fn mic_compute_levels(samples: &[i16]) -> (f32, f32) {
 fn load_ha_config() -> Option<(String, Option<u16>, Option<String>, Option<String>)> {
     let content = std::fs::read_to_string("/lsync/encore/config.toml").ok()?;
     let table: toml::Table = content.parse().ok()?;
+
+    if let Some(ha) = table.get("homeassistant").and_then(|v| v.as_table()) {
+        if ha.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let host = ha
+                .get("mqtt_host")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let port = ha
+                .get("mqtt_port")
+                .and_then(|v| v.as_integer())
+                .map(|v| v as u16);
+            let user = ha
+                .get("mqtt_user")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let password = ha
+                .get("mqtt_password")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            return Some((host, port, user, password));
+        }
+    }
+
+    // Legacy fallback: top-level [mqtt] table
     let mqtt = table.get("mqtt")?.as_table()?;
     let host = mqtt.get("host")?.as_str()?.to_string();
     let port = mqtt

@@ -21,9 +21,9 @@ hardware underneath is still good: three drivers, a 7-microphone array, a SHARC 
 dual-core ARM SoC.
 
 Encore replaces the stock software with a single open-source Rust binary. It adds Spotify
-Connect, Bluetooth with aptX HD, multi-room playback, Home Assistant integration, optional
-WireGuard remote access, and a web dashboard served from the speaker itself. All of it runs
-on the speaker; there is no companion cloud service.
+Connect, Music Assistant (Sendspin), Bluetooth with aptX HD, multi-room playback, Home
+Assistant integration, optional WireGuard remote access, and a web dashboard served from
+the speaker itself. All of it runs on the speaker; there is no companion cloud service.
 
 > By flashing this firmware you accept the risks and terms described in [LEGAL.md](LEGAL.md),
 > which also covers trademarks, reverse engineering disclosures, and your rights as a device owner.
@@ -39,7 +39,7 @@ the device works and pick up where the current work stops.
 
 | Area | Status |
 |------|--------|
-| Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware |
+| Spotify Connect, Music Assistant (Sendspin), Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware |
 | Multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
 | Home Assistant (MQTT) | Proof of concept: tested against a live Home Assistant instance with a single speaker. Group entities untested |
 | Wyoming voice satellite | Implemented, **not yet validated end-to-end against a live instance** |
@@ -71,6 +71,14 @@ The Invoke appears as a Spotify Connect device on your network, built on
 [librespot](https://github.com/librespot-org/librespot). Open Spotify on any device, pick
 the speaker, and play.
 
+### Music Assistant (Sendspin)
+
+Native [Sendspin](https://www.sendspin-audio.com/) RC1 player for
+[Music Assistant](https://www.music-assistant.io/) (2.10+). Auto-discovered over mDNS
+(`_sendspin._tcp`), with Noise `KKpsk2` encryption, 2D Kalman clock synchronization,
+48 kHz / 44.1 kHz PCM playback, track metadata/artwork, bidirectional volume/mute sync,
+and full transport controls on the web dashboard. See [docs/sendspin.md](docs/sendspin.md).
+
 ### Bluetooth A2DP
 
 Stream from any Bluetooth device. Encore supports aptX HD, aptX, and SBC. The Bluetooth stack
@@ -80,7 +88,7 @@ talks to the kernel directly over raw HCI/L2CAP sockets, with no BlueZ daemon on
 
 A single-page app compiled to WebAssembly, embedded in the firmware binary, and served from
 the speaker. Setup wizard, network configuration, Bluetooth pairing, EQ, LED animation editor,
-Spotify controls, speaker grouping, logs, and OTA updates all live here. It also installs as
+Spotify and Sendspin controls, speaker grouping, logs, and OTA updates all live here. It also installs as
 a PWA on a phone or desktop, and it comes in dark and light themes or follows your device.
 
 <p align="center">
@@ -185,6 +193,7 @@ about 20% across both cores.
 | Web | HTTPS server, REST API, WebSocket, embedded WASM dashboard | Yes |
 | Watchdog | SoC hardware watchdog, 10 s pet interval (the MCU has no watchdog of its own) | Yes |
 | Spotify | Spotify Connect via librespot | |
+| Sendspin | Music Assistant Sendspin RC1 audio player (port 8928, Noise `KKpsk2`, clock sync) | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
 | Wyoming | Voice satellite (TCP port 10700), mic streaming | |
 | Home Assistant | MQTT bridge with auto-discovery | |
@@ -194,7 +203,7 @@ about 20% across both cores.
 | Wake Word | Detection framework (stub detector, needs an engine) | |
 
 Subsystems marked auto-restart recover from crashes automatically. The audio mixer is
-lock-free (ring buffers, no mutexes on the real-time path) and mixes four sources with
+lock-free (ring buffers, no mutexes on the real-time path) and mixes five sources with
 automatic ducking during voice playback.
 
 ```
@@ -296,6 +305,7 @@ Guides for using and building Encore:
 | [Flashing](docs/flashing.md) | USB boot, OTA updates, recovery |
 | [USB Access](docs/usb-access.md) | Reach the speaker over USB at `10.55.55.1` (dashboard, SSH, recovery) |
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
+| [Music Assistant (Sendspin)](docs/sendspin.md) | Sendspin RC1 setup, dashboard controls, sync delay |
 | [Home Assistant](docs/home-assistant.md) | MQTT setup, entities, example automations |
 | [Groups](docs/groups.md) | Multi-speaker playback setup |
 | [Desktop & Mobile App](docs/app.md) | App usage and builds |

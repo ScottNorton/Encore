@@ -84,8 +84,8 @@ pub const CODEC_VENDOR: u8 = 0xFF;
 
 // ── SEP endpoint definitions ──
 
-/// SBC capabilities: all freqs (16/32/44.1/48 kHz), all modes, bitpool 2-53.
-pub const SBC_CAPS: [u8; 4] = [0xFF, 0xFF, 2, 53];
+/// SBC capabilities: all freqs (16/32/44.1/48 kHz), all modes, bitpool 2-76 (supports SBC-XQ).
+pub const SBC_CAPS: [u8; 4] = [0xFF, 0xFF, 2, 76];
 /// aptX HD: Qualcomm vendor 0x00D7, codec 0x0024, 44.1/48kHz stereo + 4 RFA bytes (11 bytes per spec).
 pub const APTX_HD_CAPS: [u8; 11] = [
     0xD7, 0x00, 0x00, 0x00, 0x24, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00,

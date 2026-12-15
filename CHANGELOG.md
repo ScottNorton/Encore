@@ -12,6 +12,25 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.3` — 2026-12-15
+
+### Added
+- **Bluetooth AVRCP Volume Sync, Track Metadata, Hardware Play/Pause, & SBC-XQ** (`fix/bluetooth-avrcp-volume-metadata`):
+  - Added the missing **AVRCP Controller** SDP record (`0x110E` / `0x110F`) alongside **AVRCP Target** (`0x110C`) and bumped AVRCP profile version to `1.6`.
+  - Added a 1.5 s outbound AVCTP (PSM 23) fallback connector after `DeviceConnected` so volume sync and track metadata connect reliably even when the phone expects the sink to initiate AVRCP.
+  - Wired the Invoke's hardware **Play/Pause** top-ring tap to toggle Bluetooth AVRCP `pause`/`play` when streaming Bluetooth.
+  - Registered `EVENT_PLAYBACK_STATUS_CHANGED` to refresh track metadata and playback progress when playback starts after connection.
+  - Raised advertised max SBC bitpool from `53` to `76` to enable **SBC-XQ** on supporting sources.
+
+### Fixed
+- **SDP Pattern Bounds & AVRCP Volume Sync Stability**:
+  - Bounded `parse_pattern_uuids` in `encore-common/src/sdp.rs` to the declared Data Element Sequence length so trailing `ServiceSearchAttributeRequest` PDU bytes never pollute UUID searches.
+  - Kept `avrcp_cur_vol` synced with local master volume and suppressed echoing `EVENT_VOLUME_CHANGED` back for the controller's own `SetAbsoluteVolume` (per AVRCP §6.13.3).
+  - Used distinct AVCTP transaction labels (`6` / `7`) with a 20 ms press/release gap for passthrough commands.
+  - Reset the aptX / aptX HD ADPCM decoder state after >400 ms pause/resume gaps (`AVDTP_SUSPEND` → `AVDTP_START`) to prevent audio corruption on resume.
+
+---
+
 ## `0.1.0-cf.2` — 2026-12-14
 
 ### Added

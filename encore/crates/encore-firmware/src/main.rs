@@ -787,18 +787,22 @@ async fn main() -> anyhow::Result<()> {
         // ── Button routing task ──
         if let Some(mut button_rx) = button_rx {
             let spotify_tx_btn = spotify_cmd_tx.clone();
+            let bt_tx_btn = bt_cmd_tx.clone();
             let audio_tx_btn = audio_cmd_tx.clone();
             let led_tx_btn = led_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
             let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
-                use encore_common::protocol::SpotifyAction;
+                use encore_common::protocol::{BtAction, SpotifyAction};
                 while let Some(action) = button_rx.recv().await {
                     match action {
                         led::ButtonAction::PlayPause => {
                             info!("Button: play/pause");
                             let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
+                            let _ = bt_tx_btn.try_send(BtAction::Transport {
+                                key: "play_pause".into(),
+                            });
                             let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
                                 action: "play".into(),
                             });

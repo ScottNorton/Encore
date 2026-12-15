@@ -605,6 +605,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── Bluetooth A2DP sink ──
+        let bt_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
@@ -617,6 +618,7 @@ async fn main() -> anyhow::Result<()> {
                     Some(bt_cmd_rx),
                     Some(ws_tx.clone()),
                 );
+                bt_sub.set_connected_flag(bt_connected.clone());
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
                 bt_sub.set_suspend_rx(bt_suspend_rx);
                 bt_sub.set_group_tx(group_cmd_tx.clone());
@@ -870,6 +872,7 @@ async fn main() -> anyhow::Result<()> {
             let sendspin_tx_btn = sendspin_cmd_tx.clone();
             let sendspin_playing_btn = sendspin_playing.clone();
             let bt_tx_btn = bt_cmd_tx.clone();
+            let bt_connected_btn = bt_connected.clone();
             let audio_tx_btn = audio_cmd_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
@@ -885,13 +888,15 @@ async fn main() -> anyhow::Result<()> {
                             if sendspin_playing_btn.load(std::sync::atomic::Ordering::Acquire) {
                                 info!("Button: play/pause (Sendspin)");
                                 let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);
+                            } else if bt_connected_btn.load(std::sync::atomic::Ordering::Acquire) {
+                                info!("Button: play/pause (Bluetooth)");
+                                let _ = bt_tx_btn.try_send(BtAction::Transport {
+                                    key: "play_pause".into(),
+                                });
                             } else {
                                 info!("Button: play/pause");
                                 let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);
                                 let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
-                                let _ = bt_tx_btn.try_send(BtAction::Transport {
-                                    key: "play_pause".into(),
-                                });
                                 let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
                                     action: "play".into(),
                                 });

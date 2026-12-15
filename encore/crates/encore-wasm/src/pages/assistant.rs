@@ -7,10 +7,12 @@ use encore_common::protocol::ClientMsg;
 use wasm_bindgen::JsCast;
 
 pub fn render(container: &web_sys::Element) {
-    // Request latest config
+    // Request latest config and live voice satellite status
     crate::ws::send_msg(&ClientMsg::RequestConfig);
+    crate::ws::send_msg(&ClientMsg::RequestVoiceStatus);
 
-    let cfg = crate::state::with(|s| s.config.clone().unwrap_or_default());
+    let (cfg, voice_status) =
+        crate::state::with(|s| (s.config.clone().unwrap_or_default(), s.voice_status.clone()));
 
     dom::append(container, &section_header("Voice and home"));
 
@@ -23,10 +25,24 @@ pub fn render(container: &web_sys::Element) {
     let wy_desc = dom::el(
         "div",
         "text-muted text-sm",
-        Some("Connect to a Wyoming voice server for wake word detection and voice commands."),
+        Some(
+            "Hands-free voice assistant for Home Assistant Assist. Auto-discovered via mDNS \
+             (_wyoming._tcp) — configure your wake word in Home Assistant.",
+        ),
     );
-    dom::set_style(&wy_desc, "margin-bottom", "12px");
+    dom::set_style(&wy_desc, "margin-bottom", "10px");
     dom::append(&wy_card, &wy_desc);
+
+    // Live status line
+    let status_text = format_voice_status(voice_status.as_ref(), &cfg);
+    let wy_status = dom::el("div", "text-sm", Some(&status_text));
+    wy_status.set_id("ast-wy-status");
+    dom::set_style(&wy_status, "margin-bottom", "12px");
+    dom::set_style(&wy_status, "padding", "8px 10px");
+    dom::set_style(&wy_status, "border-radius", "6px");
+    dom::set_style(&wy_status, "background", "var(--surface)");
+    dom::set_style(&wy_status, "border", "1px solid var(--border)");
+    dom::append(&wy_card, &wy_status);
 
     dom::append(
         &wy_card,
@@ -34,26 +50,47 @@ pub fn render(container: &web_sys::Element) {
     );
     dom::append(
         &wy_card,
-        &TextField::create(
-            "ast-wy-host",
-            "Server Host",
-            cfg.wyoming_host.as_deref().unwrap_or(""),
-            "homeassistant.local",
+        &field_toggle(
+            "ast-wy-cortana",
+            "Cortana LED Animations (voice-reactive ring)",
+            cfg.wyoming_led_style != "stock",
+        ),
+    );
+    dom::append(
+        &wy_card,
+        &field_toggle(
+            "ast-wy-vad",
+            "Local VAD Gate (reduce LAN traffic)",
+            cfg.wyoming_local_vad,
         ),
     );
     dom::append(
         &wy_card,
         &TextField::create(
             "ast-wy-port",
-            "Server Port",
+            "Listen Port",
             &cfg.wyoming_port.map(|p| p.to_string()).unwrap_or_default(),
-            "10300",
+            "10700",
         ),
     );
 
-    let wy_save = dom::el("button", "btn btn-primary w-full mt-12", Some("Save"));
+    let wy_actions = dom::create_div();
+    dom::set_class(&wy_actions, "flex gap-8 mt-12");
+
+    let wy_ptt = dom::el("button", "btn", Some("Push to Talk"));
+    dom::set_style(&wy_ptt, "flex", "1");
+    dom::on_click(&wy_ptt, || {
+        crate::ws::send_msg(&ClientMsg::VoiceTrigger);
+        crate::components::toast::info("Listening...");
+    });
+    dom::append(&wy_actions, &wy_ptt);
+
+    let wy_save = dom::el("button", "btn btn-primary", Some("Save"));
+    dom::set_style(&wy_save, "flex", "1");
     dom::on_click(&wy_save, save_assistant_config);
-    dom::append(&wy_card, &wy_save);
+    dom::append(&wy_actions, &wy_save);
+
+    dom::append(&wy_card, &wy_actions);
 
     dom::append(container, &wy_card);
 
@@ -121,13 +158,18 @@ pub fn render(container: &web_sys::Element) {
 
 pub fn update() {
     crate::state::with(|s| {
+        let cfg = s.config.clone().unwrap_or_default();
+        if let Some(el) = dom::get_el("ast-wy-status") {
+            dom::set_text(&el, &format_voice_status(s.voice_status.as_ref(), &cfg));
+        }
         if let Some(ref cfg) = s.config {
-            populate_field("ast-wy-host", cfg.wyoming_host.as_deref().unwrap_or(""));
             populate_field(
                 "ast-wy-port",
                 &cfg.wyoming_port.map(|p| p.to_string()).unwrap_or_default(),
             );
             set_checkbox("ast-wy-en", cfg.wyoming_enabled);
+            set_checkbox("ast-wy-cortana", cfg.wyoming_led_style != "stock");
+            set_checkbox("ast-wy-vad", cfg.wyoming_local_vad);
             populate_field("ast-mqtt-host", cfg.mqtt_host.as_deref().unwrap_or(""));
             populate_field(
                 "ast-mqtt-port",
@@ -138,6 +180,47 @@ pub fn update() {
             set_checkbox("ast-ha-en", cfg.homeassistant_enabled);
         }
     });
+}
+
+fn format_voice_status(
+    status: Option<&encore_common::protocol::VoiceStatus>,
+    cfg: &encore_common::protocol::EncoreConfig,
+) -> String {
+    let Some(st) = status else {
+        return if cfg.wyoming_enabled {
+            format!(
+                "Listening on port {} — waiting for Home Assistant",
+                cfg.wyoming_port.unwrap_or(10700)
+            )
+        } else {
+            "Disabled".to_string()
+        };
+    };
+
+    if !st.enabled {
+        return "Disabled".to_string();
+    }
+    if !st.connected {
+        return format!("Waiting for Home Assistant (TCP port {})", st.port);
+    }
+
+    let phase = match st.state.as_str() {
+        "listening" => "Listening",
+        "thinking" => "Thinking...",
+        "speaking" => "Speaking",
+        "timer" => "Timer Alert",
+        "error" => "Voice Error",
+        _ => "Connected (Ready for wake word)",
+    };
+
+    let mut line = format!("{} · Port {}", phase, st.port);
+    if !st.wake_word.is_empty() && st.state == "listening" {
+        line.push_str(&format!(" · Wake: {}", st.wake_word));
+    }
+    if !st.last_transcript.is_empty() {
+        line.push_str(&format!(" · Last: \"{}\"", st.last_transcript));
+    }
+    line
 }
 
 fn field_toggle(id: &str, label: &str, checked: bool) -> web_sys::Element {
@@ -214,8 +297,13 @@ fn save_assistant_config() {
     let config = crate::state::with(|s| {
         let mut cfg = s.config.clone().unwrap_or_default();
         cfg.wyoming_enabled = get_checkbox("ast-wy-en");
-        cfg.wyoming_host = opt_input("ast-wy-host");
         cfg.wyoming_port = get_input_value("ast-wy-port").parse().ok();
+        cfg.wyoming_led_style = if get_checkbox("ast-wy-cortana") {
+            "cortana".into()
+        } else {
+            "stock".into()
+        };
+        cfg.wyoming_local_vad = get_checkbox("ast-wy-vad");
         cfg.homeassistant_enabled = get_checkbox("ast-ha-en");
         cfg.mqtt_host = opt_input("ast-mqtt-host");
         cfg.mqtt_port = get_input_value("ast-mqtt-port").parse().ok();

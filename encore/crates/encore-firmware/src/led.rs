@@ -216,11 +216,22 @@ impl Subsystem for LedSubsystem {
         let mut is_first_frame: bool = true;
         let mut bin_playback: Option<BinPlayer> = None;
         let mut mic_muted: bool = false;
+        let mut cortana_touch_guard_until: Option<std::time::Instant> = None;
         let mut ticker = interval(FRAME_INTERVAL);
 
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
+                    if matches!(
+                        animation,
+                        LedAnimation::CortanaListening
+                            | LedAnimation::CortanaThinking
+                            | LedAnimation::CortanaSpeaking { .. }
+                            | LedAnimation::CortanaError
+                    ) {
+                        cortana_touch_guard_until =
+                            Some(std::time::Instant::now() + Duration::from_secs(5));
+                    }
                     // Poll MCU events FIRST so volume changes affect this tick's frame.
                     if let Ok(mut mcu) = self.mcu.lock() {
                         match mcu.read_event() {
@@ -252,10 +263,26 @@ impl Subsystem for LedSubsystem {
                                 info!("Volume: {} (-{})", self.volume, steps);
                             }
                             Ok(Some(McuEvent::TouchShortPress)) => {
-                                let _ = self.button_tx.try_send(ButtonAction::PlayPause);
+                                if cortana_touch_guard_until
+                                    .is_some_and(|u| std::time::Instant::now() < u)
+                                {
+                                    debug!(
+                                        "MCU: ignoring TouchShortPress during Cortana LED thermal guard"
+                                    );
+                                } else {
+                                    let _ = self.button_tx.try_send(ButtonAction::PlayPause);
+                                }
                             }
                             Ok(Some(McuEvent::TouchLongPress)) => {
-                                let _ = self.button_tx.try_send(ButtonAction::VoiceTrigger);
+                                if cortana_touch_guard_until
+                                    .is_some_and(|u| std::time::Instant::now() < u)
+                                {
+                                    debug!(
+                                        "MCU: ignoring TouchLongPress during Cortana LED thermal guard"
+                                    );
+                                } else {
+                                    let _ = self.button_tx.try_send(ButtonAction::VoiceTrigger);
+                                }
                             }
                             Ok(Some(McuEvent::BluetoothShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::BluetoothToggle);
@@ -739,25 +766,28 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
 
         LedAnimation::CortanaListening => {
             // Iconic Cortana electric cyan/azure breathing halo + bright pulsing center.
+            // Scaled to 45% PWM to avoid thermal drift on the Invoke's capacitive dome.
+            let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let breath = ((t_ms / 1800.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
             let wave_phase = (t_ms / 2400.0) * std::f32::consts::TAU;
             for i in 0..12usize {
                 let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
                 let shimmer = (angle - wave_phase).sin() * 0.12 + 0.88;
-                let intensity = scale * (0.48 + 0.52 * breath) * shimmer;
+                let intensity = cscale * (0.48 + 0.52 * breath) * shimmer;
                 frame[i * 3] = scale_byte(12, intensity);
                 frame[i * 3 + 1] = scale_byte(195, intensity);
                 frame[i * 3 + 2] = scale_byte(255, intensity);
             }
             let c_breath = ((t_ms / 1200.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            frame[12 * 3] = scale_byte((50.0 + 90.0 * c_breath) as u8, scale);
-            frame[12 * 3 + 1] = scale_byte((205.0 + 45.0 * c_breath) as u8, scale);
-            frame[12 * 3 + 2] = scale_byte(255, scale);
+            frame[12 * 3] = scale_byte((50.0 + 90.0 * c_breath) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((205.0 + 45.0 * c_breath) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte(255, cscale);
         }
 
         LedAnimation::CortanaThinking => {
-            // Signature Cortana dual-arc orbital spin in cyan/cobalt.
+            // Signature Cortana dual-arc orbital spin in cyan/cobalt (45% PWM cap).
+            let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let pos = (t_ms / 800.0 * 12.0) % 12.0;
             let opp = (pos + 6.0) % 12.0;
@@ -774,18 +804,19 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
                 let d = d1.min(d2);
                 let arc = (1.0 - d / 2.8).max(0.0);
                 let intensity = 0.16 + 0.84 * arc * arc;
-                frame[i * 3] = scale_byte((8.0 + 42.0 * arc) as u8, scale);
-                frame[i * 3 + 1] = scale_byte((40.0 + 185.0 * intensity) as u8, scale);
-                frame[i * 3 + 2] = scale_byte((145.0 + 110.0 * intensity) as u8, scale);
+                frame[i * 3] = scale_byte((8.0 + 42.0 * arc) as u8, cscale);
+                frame[i * 3 + 1] = scale_byte((40.0 + 185.0 * intensity) as u8, cscale);
+                frame[i * 3 + 2] = scale_byte((145.0 + 110.0 * intensity) as u8, cscale);
             }
             let core = ((t_ms / 900.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-            frame[12 * 3] = scale_byte((10.0 + 35.0 * core) as u8, scale);
-            frame[12 * 3 + 1] = scale_byte((110.0 + 110.0 * core) as u8, scale);
-            frame[12 * 3 + 2] = scale_byte((200.0 + 55.0 * core) as u8, scale);
+            frame[12 * 3] = scale_byte((10.0 + 35.0 * core) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((110.0 + 110.0 * core) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte((200.0 + 55.0 * core) as u8, cscale);
         }
 
         LedAnimation::CortanaSpeaking { level } => {
-            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level.
+            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level (45% PWM cap).
+            let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let env = (*level as f32 / 100.0).clamp(0.0, 1.0);
             let idle_wave = ((t_ms / 750.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
@@ -795,17 +826,18 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
                 let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
                 let lobe = (2.0 * angle + spin).sin() * 0.18 + 0.82;
                 let v = (energy * lobe).clamp(0.0, 1.0);
-                frame[i * 3] = scale_byte((20.0 + 140.0 * v * v) as u8, scale);
-                frame[i * 3 + 1] = scale_byte((130.0 + 120.0 * v) as u8, scale);
-                frame[i * 3 + 2] = scale_byte(255, scale);
+                frame[i * 3] = scale_byte((20.0 + 140.0 * v * v) as u8, cscale);
+                frame[i * 3 + 1] = scale_byte((130.0 + 120.0 * v) as u8, cscale);
+                frame[i * 3 + 2] = scale_byte(255, cscale);
             }
-            frame[12 * 3] = scale_byte((80.0 + 165.0 * energy) as u8, scale);
-            frame[12 * 3 + 1] = scale_byte((215.0 + 40.0 * energy) as u8, scale);
-            frame[12 * 3 + 2] = scale_byte(255, scale);
+            frame[12 * 3] = scale_byte((80.0 + 165.0 * energy) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((215.0 + 40.0 * energy) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte(255, cscale);
         }
 
         LedAnimation::CortanaError => {
-            // Warm coral/violet double pulse over 900ms.
+            // Warm coral/violet double pulse over 900ms (45% PWM cap).
+            let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let phase = (t_ms % 900.0) / 900.0;
             let pulse = if phase < 0.22 {
@@ -815,7 +847,7 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             } else {
                 0.08
             };
-            let s = scale * pulse;
+            let s = cscale * pulse;
             for i in 0..12usize {
                 frame[i * 3] = scale_byte(255, s);
                 frame[i * 3 + 1] = scale_byte(70, s);

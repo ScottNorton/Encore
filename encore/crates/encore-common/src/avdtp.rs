@@ -28,6 +28,34 @@ impl std::fmt::Display for A2dpCodec {
     }
 }
 
+/// Negotiated A2DP stream parameters (codec + sample rate in Hz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct A2dpStreamConfig {
+    pub codec: A2dpCodec,
+    pub sample_rate: u32,
+}
+
+impl A2dpStreamConfig {
+    /// Human-readable label for the dashboard (e.g. `"aptX HD · 48 kHz"`).
+    pub fn format_label(&self) -> String {
+        let rate = if self.sample_rate.is_multiple_of(1000) {
+            format!("{} kHz", self.sample_rate / 1000)
+        } else {
+            format!("{:.1} kHz", self.sample_rate as f64 / 1000.0)
+        };
+        format!("{} \u{00B7} {}", self.codec, rate)
+    }
+}
+
+impl std::fmt::Display for A2dpStreamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}Hz", self.codec, self.sample_rate)
+    }
+}
+
+/// Default fallback sample rate when a peer omits capability bytes.
+pub const DEFAULT_A2DP_SAMPLE_RATE: u32 = 44100;
+
 // ── AVDTP signal IDs ──
 pub const AVDTP_DISCOVER: u8 = 0x01;
 pub const AVDTP_GET_CAPABILITIES: u8 = 0x02;
@@ -56,12 +84,31 @@ pub const CODEC_VENDOR: u8 = 0xFF;
 
 // ── SEP endpoint definitions ──
 
-/// SBC capabilities: all freqs, all modes, bitpool 2-53.
+/// SBC capabilities: all freqs (16/32/44.1/48 kHz), all modes, bitpool 2-53.
 pub const SBC_CAPS: [u8; 4] = [0xFF, 0xFF, 2, 53];
-/// aptX HD: Qualcomm vendor 0x00D7, codec 0x0024, 44.1/48kHz stereo.
-pub const APTX_HD_CAPS: [u8; 7] = [0xD7, 0x00, 0x00, 0x00, 0x24, 0x00, 0x32];
-/// aptX: Qualcomm vendor 0x004F, codec 0x0001, 44.1/48kHz stereo.
+/// aptX HD: Qualcomm vendor 0x00D7, codec 0x0024, 44.1/48kHz stereo + 4 RFA bytes (11 bytes per spec).
+pub const APTX_HD_CAPS: [u8; 11] = [
+    0xD7, 0x00, 0x00, 0x00, 0x24, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00,
+];
+/// aptX: Qualcomm vendor 0x004F, codec 0x0001, 44.1/48kHz stereo (7 bytes per spec).
 pub const APTX_CAPS: [u8; 7] = [0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32];
+
+/// Decode the A2DP sample-rate bitmask in the high nibble (bits 7..4), shared by
+/// SBC (octet 0) and aptX / aptX HD (octet 6):
+/// `0x10` = 48 kHz, `0x20` = 44.1 kHz, `0x40` = 32 kHz, `0x80` = 16 kHz.
+pub fn decode_sample_rate_bits(byte: u8) -> Option<u32> {
+    if byte & 0x10 != 0 {
+        Some(48000)
+    } else if byte & 0x20 != 0 {
+        Some(44100)
+    } else if byte & 0x40 != 0 {
+        Some(32000)
+    } else if byte & 0x80 != 0 {
+        Some(16000)
+    } else {
+        None
+    }
+}
 
 /// Build an accept response.
 pub fn build_accept(txn_label: u8, signal_id: u8, payload: &[u8]) -> Vec<u8> {
@@ -126,9 +173,22 @@ pub fn build_codec_caps(codec_type: u8, codec_caps: &[u8]) -> Vec<u8> {
     caps
 }
 
-/// Handle SET_CONFIGURATION: parse codec, return accept.
-/// Returns (response_bytes, detected_codec, acp_seid).
-pub fn handle_set_configuration(txn_label: u8, payload: &[u8]) -> (Vec<u8>, Option<A2dpCodec>, u8) {
+fn codec_for_seid(seid: u8) -> Option<A2dpCodec> {
+    match seid {
+        1 => Some(A2dpCodec::AptxHd),
+        2 => Some(A2dpCodec::Aptx),
+        3 => Some(A2dpCodec::Sbc),
+        _ => None,
+    }
+}
+
+/// Handle SET_CONFIGURATION: parse codec + negotiated sample rate, return accept.
+/// Payload format: `[ACP_SEID<<2, INT_SEID<<2, service_capabilities...]`.
+/// Returns `(response_bytes, detected_stream_config, acp_seid)`.
+pub fn handle_set_configuration(
+    txn_label: u8,
+    payload: &[u8],
+) -> (Vec<u8>, Option<A2dpStreamConfig>, u8) {
     if payload.len() < 2 {
         return (
             build_reject(txn_label, AVDTP_SET_CONFIGURATION, 0x01),
@@ -138,20 +198,22 @@ pub fn handle_set_configuration(txn_label: u8, payload: &[u8]) -> (Vec<u8>, Opti
     }
 
     let acp_seid = (payload[0] >> 2) & 0x3F;
-    // INT SEID at payload[1], service capabilities at payload[2..]
+    let caps = &payload[2..];
 
-    // Determine codec from SEID (fast path) or by parsing capabilities
-    let codec = match acp_seid {
-        1 => Some(A2dpCodec::AptxHd),
-        2 => Some(A2dpCodec::Aptx),
-        3 => Some(A2dpCodec::Sbc),
-        _ => parse_codec_from_caps(&payload[2..]),
+    let parsed = parse_stream_config_from_caps(caps);
+    let config = match (parsed, codec_for_seid(acp_seid)) {
+        (Some(cfg), _) => Some(cfg),
+        (None, Some(seid_codec)) => Some(A2dpStreamConfig {
+            codec: seid_codec,
+            sample_rate: DEFAULT_A2DP_SAMPLE_RATE,
+        }),
+        (None, None) => None,
     };
 
-    if codec.is_some() {
+    if config.is_some() {
         (
             build_accept(txn_label, AVDTP_SET_CONFIGURATION, &[]),
-            codec,
+            config,
             acp_seid,
         )
     } else {
@@ -163,8 +225,43 @@ pub fn handle_set_configuration(txn_label: u8, payload: &[u8]) -> (Vec<u8>, Opti
     }
 }
 
-/// Parse MEDIA_CODEC capability from SET_CONFIGURATION payload to identify codec.
-pub fn parse_codec_from_caps(caps: &[u8]) -> Option<A2dpCodec> {
+/// Handle RECONFIGURE: parse updated codec + sample rate, return accept.
+/// Per AVDTP spec §8.11, RECONFIGURE payload has a 1-byte header (no INT_SEID):
+/// `[ACP_SEID<<2, service_capabilities...]`.
+pub fn handle_reconfigure(
+    txn_label: u8,
+    payload: &[u8],
+) -> (Vec<u8>, Option<A2dpStreamConfig>, u8) {
+    if payload.is_empty() {
+        return (build_reject(txn_label, AVDTP_RECONFIGURE, 0x01), None, 0);
+    }
+
+    let acp_seid = (payload[0] >> 2) & 0x3F;
+    let caps = &payload[1..];
+
+    let parsed = parse_stream_config_from_caps(caps);
+    let config = match (parsed, codec_for_seid(acp_seid)) {
+        (Some(cfg), _) => Some(cfg),
+        (None, Some(seid_codec)) => Some(A2dpStreamConfig {
+            codec: seid_codec,
+            sample_rate: DEFAULT_A2DP_SAMPLE_RATE,
+        }),
+        (None, None) => None,
+    };
+
+    if config.is_some() {
+        (
+            build_accept(txn_label, AVDTP_RECONFIGURE, &[]),
+            config,
+            acp_seid,
+        )
+    } else {
+        (build_reject(txn_label, AVDTP_RECONFIGURE, 0x18), None, 0)
+    }
+}
+
+/// Parse MEDIA_CODEC capability from a capability list to identify codec + sample rate.
+pub fn parse_stream_config_from_caps(caps: &[u8]) -> Option<A2dpStreamConfig> {
     let mut pos = 0;
     while pos + 1 < caps.len() {
         let category = caps[pos];
@@ -176,7 +273,15 @@ pub fn parse_codec_from_caps(caps: &[u8]) -> Option<A2dpCodec> {
         if category == CAP_MEDIA_CODEC && losc >= 2 && pos + 3 < caps.len() {
             let codec_type = caps[pos + 3]; // skip media_type at pos+2
             if codec_type == CODEC_SBC {
-                return Some(A2dpCodec::Sbc);
+                let sample_rate = if losc >= 3 && pos + 4 < caps.len() {
+                    decode_sample_rate_bits(caps[pos + 4]).unwrap_or(DEFAULT_A2DP_SAMPLE_RATE)
+                } else {
+                    DEFAULT_A2DP_SAMPLE_RATE
+                };
+                return Some(A2dpStreamConfig {
+                    codec: A2dpCodec::Sbc,
+                    sample_rate,
+                });
             } else if codec_type == CODEC_VENDOR && losc >= 8 && pos + 8 <= caps.len() {
                 // Check vendor_id and codec_id
                 let vendor = u32::from_le_bytes([
@@ -190,16 +295,31 @@ pub fn parse_codec_from_caps(caps: &[u8]) -> Option<A2dpCodec> {
                 } else {
                     0
                 };
-                if vendor == 0x000000D7 && cid == 0x0024 {
-                    return Some(A2dpCodec::AptxHd);
+                let codec = if vendor == 0x000000D7 && cid == 0x0024 {
+                    Some(A2dpCodec::AptxHd)
                 } else if vendor == 0x0000004F && cid == 0x0001 {
-                    return Some(A2dpCodec::Aptx);
+                    Some(A2dpCodec::Aptx)
+                } else {
+                    None
+                };
+                if let Some(codec) = codec {
+                    let sample_rate = if losc >= 9 && pos + 10 < caps.len() {
+                        decode_sample_rate_bits(caps[pos + 10]).unwrap_or(DEFAULT_A2DP_SAMPLE_RATE)
+                    } else {
+                        DEFAULT_A2DP_SAMPLE_RATE
+                    };
+                    return Some(A2dpStreamConfig { codec, sample_rate });
                 }
             }
         }
-        pos += 2 + losc;
+        pos = pos.saturating_add(2 + losc);
     }
     None
+}
+
+/// Parse MEDIA_CODEC capability from SET_CONFIGURATION payload to identify codec.
+pub fn parse_codec_from_caps(caps: &[u8]) -> Option<A2dpCodec> {
+    parse_stream_config_from_caps(caps).map(|cfg| cfg.codec)
 }
 
 #[cfg(test)]
@@ -234,9 +354,13 @@ mod tests {
         let resp = handle_get_capabilities(0x01, AVDTP_GET_CAPABILITIES, 1);
         let payload = &resp[2..];
         assert_eq!(payload[2], CAP_MEDIA_CODEC);
+        // LOSC = 2 (media_type + codec_type) + 11 (vendor + codec + freq/ch + 4 RFA) = 13
+        assert_eq!(payload[3], 13);
         assert_eq!(payload[5], CODEC_VENDOR);
         // Vendor ID should be Qualcomm 0x00D7
         assert_eq!(payload[6], 0xD7);
+        // 4 trailing RFA bytes must be 0
+        assert_eq!(&payload[13..17], &[0x00, 0x00, 0x00, 0x00]);
     }
 
     #[test]
@@ -246,25 +370,118 @@ mod tests {
     }
 
     #[test]
-    fn set_configuration_sbc() {
-        // payload: ACP_SEID=3, INT_SEID=1, then capabilities
+    fn set_configuration_sbc_44100_and_48000() {
+        // payload: ACP_SEID=3, INT_SEID=1, SBC 44.1 kHz (0x21)
         let mut payload = vec![(3 << 2), (1 << 2)];
         payload.extend_from_slice(&[CAP_MEDIA_TRANSPORT, 0x00]);
-        payload.extend_from_slice(&[CAP_MEDIA_CODEC, 0x06, 0x00, CODEC_SBC]);
-        payload.extend_from_slice(&SBC_CAPS);
+        payload.extend_from_slice(&[CAP_MEDIA_CODEC, 0x06, 0x00, CODEC_SBC, 0x21, 0x15, 2, 53]);
 
-        let (resp, codec, seid) = handle_set_configuration(0x01, &payload);
+        let (resp, cfg, seid) = handle_set_configuration(0x01, &payload);
         assert_eq!(resp[0] & 0x03, MSG_TYPE_ACCEPT);
-        assert_eq!(codec, Some(A2dpCodec::Sbc));
+        assert_eq!(
+            cfg,
+            Some(A2dpStreamConfig {
+                codec: A2dpCodec::Sbc,
+                sample_rate: 44100,
+            })
+        );
         assert_eq!(seid, 3);
+
+        // SBC 48 kHz (0x11)
+        let mut payload48 = vec![(3 << 2), (1 << 2)];
+        payload48.extend_from_slice(&[CAP_MEDIA_TRANSPORT, 0x00]);
+        payload48.extend_from_slice(&[CAP_MEDIA_CODEC, 0x06, 0x00, CODEC_SBC, 0x11, 0x15, 2, 53]);
+        let (_, cfg48, _) = handle_set_configuration(0x02, &payload48);
+        assert_eq!(
+            cfg48,
+            Some(A2dpStreamConfig {
+                codec: A2dpCodec::Sbc,
+                sample_rate: 48000,
+            })
+        );
     }
 
     #[test]
-    fn set_configuration_aptx() {
+    fn set_configuration_aptx_and_aptx_hd_sample_rates() {
+        // Fallback when capabilities are omitted
         let payload = vec![(2 << 2), (1 << 2)];
-        let (_, codec, seid) = handle_set_configuration(0x01, &payload);
-        assert_eq!(codec, Some(A2dpCodec::Aptx));
+        let (_, cfg, seid) = handle_set_configuration(0x01, &payload);
+        assert_eq!(
+            cfg,
+            Some(A2dpStreamConfig {
+                codec: A2dpCodec::Aptx,
+                sample_rate: 44100,
+            })
+        );
         assert_eq!(seid, 2);
+
+        // aptX HD at 48 kHz (0x12) with 11-byte vendor capability
+        let mut hd48 = vec![(1 << 2), (1 << 2), CAP_MEDIA_TRANSPORT, 0x00];
+        hd48.extend_from_slice(&[
+            CAP_MEDIA_CODEC,
+            13,
+            0x00,
+            CODEC_VENDOR,
+            0xD7,
+            0x00,
+            0x00,
+            0x00,
+            0x24,
+            0x00,
+            0x12, // 48 kHz stereo
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]);
+        let (resp, cfg_hd, seid_hd) = handle_set_configuration(0x03, &hd48);
+        assert_eq!(resp[0] & 0x03, MSG_TYPE_ACCEPT);
+        assert_eq!(seid_hd, 1);
+        assert_eq!(
+            cfg_hd,
+            Some(A2dpStreamConfig {
+                codec: A2dpCodec::AptxHd,
+                sample_rate: 48000,
+            })
+        );
+    }
+
+    #[test]
+    fn reconfigure_uses_one_byte_header_and_updates_rate() {
+        // AVDTP RECONFIGURE payload: [ACP_SEID<<2, service_capabilities...] (no INT_SEID)
+        let mut payload = vec![3 << 2];
+        payload.extend_from_slice(&[CAP_MEDIA_CODEC, 0x06, 0x00, CODEC_SBC, 0x11, 0x15, 2, 53]);
+        let (resp, cfg, seid) = handle_reconfigure(0x04, &payload);
+        assert_eq!(resp[0] & 0x03, MSG_TYPE_ACCEPT);
+        assert_eq!(resp[1] & 0x3F, AVDTP_RECONFIGURE);
+        assert_eq!(seid, 3);
+        assert_eq!(
+            cfg,
+            Some(A2dpStreamConfig {
+                codec: A2dpCodec::Sbc,
+                sample_rate: 48000,
+            })
+        );
+    }
+
+    #[test]
+    fn stream_config_format_label() {
+        assert_eq!(
+            A2dpStreamConfig {
+                codec: A2dpCodec::AptxHd,
+                sample_rate: 48000,
+            }
+            .format_label(),
+            "aptX HD \u{00B7} 48 kHz"
+        );
+        assert_eq!(
+            A2dpStreamConfig {
+                codec: A2dpCodec::Sbc,
+                sample_rate: 44100,
+            }
+            .format_label(),
+            "SBC \u{00B7} 44.1 kHz"
+        );
     }
 
     #[test]
@@ -276,10 +493,17 @@ mod tests {
         caps.extend_from_slice(&[0xD7, 0x00, 0x00, 0x00]);
         // Codec ID: 0x0024 (LE)
         caps.extend_from_slice(&[0x24, 0x00]);
-        // Config byte
+        // Config byte (48 kHz stereo)
         caps.push(0x12);
 
         assert_eq!(parse_codec_from_caps(&caps), Some(A2dpCodec::AptxHd));
+        assert_eq!(
+            parse_stream_config_from_caps(&caps),
+            Some(A2dpStreamConfig {
+                codec: A2dpCodec::AptxHd,
+                sample_rate: 48000,
+            })
+        );
     }
 
     #[test]

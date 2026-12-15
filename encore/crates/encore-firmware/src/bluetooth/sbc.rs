@@ -64,6 +64,28 @@ mod ffi {
     }
 }
 
+/// Result of decoding one SBC frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbcDecoded {
+    /// Compressed bytes consumed from the input slice.
+    pub consumed: usize,
+    /// Interleaved stereo `i16` samples written to `pcm_out`.
+    pub samples: usize,
+    /// Sample rate in Hz parsed from the SBC frame header (16000/32000/44100/48000).
+    pub sample_rate: u32,
+}
+
+/// Map `enum sbc_freq` from `csrc/sbc/sbc.h` to Hz.
+fn freq_enum_to_hz(freq: std::os::raw::c_int) -> u32 {
+    match freq {
+        0 => 16000,
+        1 => 32000,
+        2 => 44100,
+        3 => 48000,
+        _ => 44100,
+    }
+}
+
 /// SBC decoder state.
 pub struct SbcDecoder {
     state: Box<ffi::sbc_t>,
@@ -79,16 +101,12 @@ impl SbcDecoder {
 
     /// Decode one SBC frame into interleaved stereo PCM S16_LE samples.
     ///
-    /// Returns `Ok((bytes_consumed, samples_written))` where samples_written
-    /// is the number of i16 samples written to `pcm_out` (stereo interleaved,
-    /// so frames = samples / 2).
+    /// Returns [`SbcDecoded`] with bytes consumed, interleaved stereo samples
+    /// written to `pcm_out` (so stereo frames = `samples / 2`), and the frame's
+    /// decoded sample rate in Hz.
     ///
     /// `pcm_out` must be at least `SBC_MAX_SAMPLES * 2` elements (stereo).
-    pub fn decode(
-        &mut self,
-        sbc_data: &[u8],
-        pcm_out: &mut [i16],
-    ) -> Result<(usize, usize), SbcError> {
+    pub fn decode(&mut self, sbc_data: &[u8], pcm_out: &mut [i16]) -> Result<SbcDecoded, SbcError> {
         if sbc_data.len() < 4 {
             return Err(SbcError::TooShort);
         }
@@ -119,6 +137,7 @@ impl SbcDecoder {
         let frame_size = unsafe { ffi::sbc_get_frame_size(&frame) } as usize;
         let nsamples = (frame.nblocks * frame.nsubbands) as usize;
         let is_mono = frame.mode == ffi::SBC_MODE_MONO;
+        let sample_rate = freq_enum_to_hz(frame.freq);
 
         // Interleave L/R into stereo output
         let stereo_samples = nsamples * 2;
@@ -131,7 +150,11 @@ impl SbcDecoder {
             pcm_out[i * 2 + 1] = if is_mono { pcm_l[i] } else { pcm_r[i] };
         }
 
-        Ok((frame_size, stereo_samples))
+        Ok(SbcDecoded {
+            consumed: frame_size,
+            samples: stereo_samples,
+            sample_rate,
+        })
     }
 }
 

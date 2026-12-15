@@ -123,8 +123,8 @@ pub struct BluetoothSubsystem {
     slot: Arc<MixerSlot>,
     device_name: String,
     state: BtState,
-    /// Codec negotiated for the active stream (for dashboard status).
-    cur_codec: Option<A2dpCodec>,
+    /// Codec + sample rate negotiated for the active stream (for dashboard status).
+    cur_stream: Option<avdtp::A2dpStreamConfig>,
     /// True while audio is actively streaming (false when paused).
     playing: bool,
     /// Bonded devices (address + persisted friendly name), mirrored from mgmt
@@ -179,7 +179,7 @@ impl BluetoothSubsystem {
             pending_bt_name: None,
             device_name,
             state: BtState::Off,
-            cur_codec: None,
+            cur_stream: None,
             playing: false,
             paired: Vec::new(),
             paired_names: load_paired_names(),
@@ -239,7 +239,10 @@ impl BluetoothSubsystem {
             Some(encore_common::protocol::BtConnectedDevice {
                 name: name.clone(),
                 addr: address.clone(),
-                codec: self.cur_codec.map(|c| c.to_string()).unwrap_or_default(),
+                codec: self
+                    .cur_stream
+                    .map(|s| s.format_label())
+                    .unwrap_or_default(),
             })
         } else {
             None
@@ -534,26 +537,26 @@ impl Subsystem for BluetoothSubsystem {
                     // drive mixer-slot, group and UI state.
                     Some(event) = avdtp_rx.recv() => {
                         match event {
-                            avdtp::AvdtpEvent::Streaming { codec } => {
+                            avdtp::AvdtpEvent::Streaming { config } => {
                                 self.slot.set_active(true);
-                                self.cur_codec = Some(codec);
+                                self.cur_stream = Some(config);
                                 self.playing = true;
                                 // A live stream proves the source is connected even
                                 // if mgmt's DeviceConnected was missed (e.g. an Encore
                                 // restart over a surviving ACL); cancel auto-reconnect.
                                 self.auto_reconnect_retries = 0;
-                                info!("Bluetooth: A2DP {} streaming", codec);
+                                info!("Bluetooth: A2DP {} streaming", config);
                                 self.broadcast_bt_status();
                                 if let Some(ref tx) = self.group_cmd_tx {
                                     let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStarted { source: "bluetooth".into() });
                                 }
                             }
-                            avdtp::AvdtpEvent::Resumed { codec } => {
+                            avdtp::AvdtpEvent::Resumed { config } => {
                                 self.slot.set_active(true);
-                                self.cur_codec = Some(codec);
+                                self.cur_stream = Some(config);
                                 self.playing = true;
                                 self.auto_reconnect_retries = 0;
-                                info!("Bluetooth: A2DP {} resumed", codec);
+                                info!("Bluetooth: A2DP {} resumed", config);
                                 self.broadcast_bt_status();
                                 if let Some(ref tx) = self.group_cmd_tx {
                                     let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStarted { source: "bluetooth".into() });
@@ -579,7 +582,7 @@ impl Subsystem for BluetoothSubsystem {
                             avdtp::AvdtpEvent::Disconnected => {
                                 self.slot.set_active(false);
                                 self.slot.clear();
-                                self.cur_codec = None;
+                                self.cur_stream = None;
                                 self.playing = false;
                                 if let Some(ref tx) = self.group_cmd_tx {
                                     let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStopped { source: "bluetooth".into() });
@@ -638,7 +641,7 @@ impl Subsystem for BluetoothSubsystem {
                                 // not enough — sources (Windows included) only
                                 // stream over sessions somebody actually opens,
                                 // which is why headphones do exactly this.
-                                if self.playing || self.cur_codec.is_some() {
+                                if self.playing || self.cur_stream.is_some() {
                                     info!("Bluetooth: Connect ignored (already streaming)");
                                 } else if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr) {
                                     info!("Bluetooth: sink-initiated connect -> {}", addr);
@@ -747,7 +750,7 @@ impl Subsystem for BluetoothSubsystem {
                         // it connects or the retry budget runs out.
                         if self.auto_reconnect_retries > 0
                             && matches!(self.state, BtState::Discoverable)
-                            && self.cur_codec.is_none()
+                            && self.cur_stream.is_none()
                             && !self.playing
                         {
                             if let Some(ref addr) = auto_reconnect_addr {
@@ -833,7 +836,7 @@ impl BluetoothSubsystem {
                         addr: addr_str,
                     });
                     self.state = BtState::Discoverable;
-                    self.cur_codec = None;
+                    self.cur_stream = None;
                     self.playing = false;
                     // Advertise again now that we're free (unless a meshed
                     // non-coordinator, which stays hidden).

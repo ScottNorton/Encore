@@ -49,12 +49,12 @@ enum AvdtpState {
 #[derive(Debug)]
 pub enum AvdtpEvent {
     /// First START after OPEN — a reader thread is now producing audio.
-    Streaming { codec: A2dpCodec },
+    Streaming { config: A2dpStreamConfig },
     /// SUSPEND — source paused. The reader stays alive for an instant resume;
     /// the main loop just silences the slot.
     Paused,
     /// START after SUSPEND — audio resumes on the same media transport.
-    Resumed { codec: A2dpCodec },
+    Resumed { config: A2dpStreamConfig },
     /// CLOSE/ABORT — the stream tore down and the reader was stopped.
     Stopped,
     /// Signaling disconnected (phone went away).
@@ -108,7 +108,7 @@ fn avdtp_loop(
         let mut state = AvdtpState::Idle;
         let mut sig_fd: Option<OwnedFd> = None;
         let mut media_fd: Option<OwnedFd> = None;
-        let mut codec: Option<A2dpCodec> = None;
+        let mut stream_cfg: Option<A2dpStreamConfig> = None;
         let mut configured_seid: u8 = 0;
         let mut reader: Option<ReaderHandle> = None;
 
@@ -198,12 +198,12 @@ fn avdtp_loop(
                 }
                 AVDTP_SET_CONFIGURATION => {
                     debug!("AVDTP: SET_CONFIGURATION");
-                    let (resp, detected_codec, seid) = handle_set_configuration(txn_label, payload);
-                    if detected_codec.is_some() {
-                        codec = detected_codec;
+                    let (resp, detected_cfg, seid) = handle_set_configuration(txn_label, payload);
+                    if let Some(cfg) = detected_cfg {
+                        stream_cfg = Some(cfg);
                         configured_seid = seid;
                         state = AvdtpState::Configured;
-                        info!("AVDTP: configured seid={} codec={}", seid, codec.unwrap());
+                        info!("AVDTP: configured seid={} stream={}", seid, cfg);
                     }
                     resp
                 }
@@ -220,10 +220,10 @@ fn avdtp_loop(
                     // transport (the old bug blocked here forever).
                     let resuming = reader.as_ref().is_some_and(|h| h.is_running());
                     if resuming {
-                        if let Some(c) = codec {
+                        if let Some(cfg) = stream_cfg {
                             state = AvdtpState::Streaming;
-                            let _ = tx.blocking_send(AvdtpEvent::Resumed { codec: c });
-                            info!("AVDTP: streaming resumed (codec={})", c);
+                            let _ = tx.blocking_send(AvdtpEvent::Resumed { config: cfg });
+                            info!("AVDTP: streaming resumed ({})", cfg);
                         }
                     } else {
                         // First START after OPEN, or the previous reader died:
@@ -234,7 +234,7 @@ fn avdtp_loop(
                         if media_fd.is_none() {
                             media_fd = accept_media_bounded(listener_fd, 2000, &remote_addr);
                         }
-                        if let (Some(mfd), Some(c)) = (media_fd.take(), codec) {
+                        if let (Some(mfd), Some(cfg)) = (media_fd.take(), stream_cfg) {
                             let read_mtu = l2cap::l2cap_get_options(mfd.as_raw_fd())
                                 .map(|opts| opts.imtu)
                                 .unwrap_or(672);
@@ -242,17 +242,15 @@ fn avdtp_loop(
                                 mfd,
                                 read_mtu,
                                 slot.clone(),
-                                c,
+                                cfg.codec,
+                                cfg.sample_rate,
                                 latency_target_ms,
                             ) {
                                 Ok(h) => {
                                     reader = Some(h);
                                     state = AvdtpState::Streaming;
-                                    let _ = tx.blocking_send(AvdtpEvent::Streaming { codec: c });
-                                    info!(
-                                        "AVDTP: streaming started (codec={}, mtu={})",
-                                        c, read_mtu
-                                    );
+                                    let _ = tx.blocking_send(AvdtpEvent::Streaming { config: cfg });
+                                    info!("AVDTP: streaming started ({}, mtu={})", cfg, read_mtu);
                                 }
                                 Err(e) => {
                                     warn!("AVDTP: reader spawn failed: {}", e);
@@ -279,7 +277,7 @@ fn avdtp_loop(
                         h.stop.store(true, Ordering::Relaxed);
                     }
                     media_fd = None;
-                    codec = None;
+                    stream_cfg = None;
                     state = AvdtpState::Connected;
                     let _ = tx.blocking_send(AvdtpEvent::Stopped);
                     build_accept(txn_label, AVDTP_CLOSE, &[])
@@ -290,7 +288,7 @@ fn avdtp_loop(
                         h.stop.store(true, Ordering::Relaxed);
                     }
                     media_fd = None;
-                    codec = None;
+                    stream_cfg = None;
                     state = AvdtpState::Connected;
                     let _ = tx.blocking_send(AvdtpEvent::Stopped);
                     build_accept(txn_label, AVDTP_ABORT, &[])
@@ -302,12 +300,12 @@ fn avdtp_loop(
                     }
                     let _ = tx.blocking_send(AvdtpEvent::Stopped);
 
-                    let (resp, detected_codec, seid) = handle_set_configuration(txn_label, payload);
-                    if detected_codec.is_some() {
-                        codec = detected_codec;
+                    let (resp, detected_cfg, seid) = handle_reconfigure(txn_label, payload);
+                    if let Some(cfg) = detected_cfg {
+                        stream_cfg = Some(cfg);
                         configured_seid = seid;
                         state = AvdtpState::Open; // After reconfig, wait for START
-                        info!("AVDTP: reconfigured seid={} codec={}", seid, codec.unwrap());
+                        info!("AVDTP: reconfigured seid={} stream={}", seid, cfg);
                     }
                     resp
                 }
@@ -547,34 +545,63 @@ fn find_media_codec(caps: &[u8]) -> Option<(u8, Vec<u8>)> {
 }
 
 /// Build the SET_CONFIGURATION service capabilities for a remote SEP whose
-/// MEDIA_CODEC element was `(codec_type, specific)`. Chooses 44.1 kHz stereo —
-/// the decode path resamples from a fixed 44.1 k — and returns
-/// `(our_int_seid, codec, caps)` or None if the SEP can't serve that.
-fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpCodec, Vec<u8>)> {
-    let (int_seid, codec, cfg): (u8, A2dpCodec, Vec<u8>) = match codec_type {
+/// MEDIA_CODEC element was `(codec_type, specific)`. Prefers 48 kHz stereo
+/// (native DAC/mixer rate — zero resampling) and falls back to 44.1 kHz stereo.
+/// Returns `(our_int_seid, stream_config, caps)` or None if the SEP can't serve either.
+fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpStreamConfig, Vec<u8>)> {
+    let (int_seid, stream_cfg, cfg): (u8, A2dpStreamConfig, Vec<u8>) = match codec_type {
         CODEC_VENDOR if specific.len() >= 7 => {
             let vendor = u32::from_le_bytes([specific[0], specific[1], specific[2], specific[3]]);
             let cid = u16::from_le_bytes([specific[4], specific[5]]);
             let caps_byte = specific[6];
-            // Require 44.1 kHz (0x20) + stereo (0x02).
-            if caps_byte & 0x20 == 0 || caps_byte & 0x02 == 0 {
+            // Require stereo (0x02) and prefer 48 kHz (0x10) over 44.1 kHz (0x20).
+            if caps_byte & 0x02 == 0 {
                 return None;
             }
+            let (freq_bit, sample_rate) = if caps_byte & 0x10 != 0 {
+                (0x10, 48000)
+            } else if caps_byte & 0x20 != 0 {
+                (0x20, 44100)
+            } else {
+                return None;
+            };
             let mut cfg = specific[..6].to_vec();
-            cfg.push(0x22); // 44.1 kHz stereo
+            cfg.push(freq_bit | 0x02);
             match (vendor, cid) {
-                (0x0000_00D7, 0x0024) => (1, A2dpCodec::AptxHd, cfg),
-                (0x0000_004F, 0x0001) => (2, A2dpCodec::Aptx, cfg),
+                (0x0000_00D7, 0x0024) => {
+                    // aptX HD requires 4 trailing RFA zero bytes (11 bytes total per spec).
+                    cfg.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+                    (
+                        1,
+                        A2dpStreamConfig {
+                            codec: A2dpCodec::AptxHd,
+                            sample_rate,
+                        },
+                        cfg,
+                    )
+                }
+                (0x0000_004F, 0x0001) => (
+                    2,
+                    A2dpStreamConfig {
+                        codec: A2dpCodec::Aptx,
+                        sample_rate,
+                    },
+                    cfg,
+                ),
                 _ => return None,
             }
         }
         CODEC_SBC if specific.len() >= 4 => {
             let (freq_ch, blocks, min_bp, max_bp) =
                 (specific[0], specific[1], specific[2], specific[3]);
-            // 44.1 kHz + a 2-channel mode; 16 blocks / 8 subbands / loudness.
-            if freq_ch & 0x20 == 0 {
+            // Prefer 48 kHz (0x10) over 44.1 kHz (0x20).
+            let (freq_bit, sample_rate) = if freq_ch & 0x10 != 0 {
+                (0x10, 48000)
+            } else if freq_ch & 0x20 != 0 {
+                (0x20, 44100)
+            } else {
                 return None;
-            }
+            };
             let ch = if freq_ch & 0x01 != 0 {
                 0x01 // joint stereo
             } else if freq_ch & 0x02 != 0 {
@@ -590,7 +617,14 @@ fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpCodec, V
             if lo > hi {
                 return None;
             }
-            (3, A2dpCodec::Sbc, vec![0x20 | ch, 0x15, lo, hi])
+            (
+                3,
+                A2dpStreamConfig {
+                    codec: A2dpCodec::Sbc,
+                    sample_rate,
+                },
+                vec![freq_bit | ch, 0x15, lo, hi],
+            )
         }
         _ => return None,
     };
@@ -601,12 +635,12 @@ fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpCodec, V
     caps.push(CAP_MEDIA_CODEC);
     caps.push((2 + cfg.len()) as u8);
     caps.push(0x00); // media_type: audio
-    caps.push(match codec {
+    caps.push(match stream_cfg.codec {
         A2dpCodec::Sbc => CODEC_SBC,
         _ => CODEC_VENDOR,
     });
     caps.extend_from_slice(&cfg);
-    Some((int_seid, codec, caps))
+    Some((int_seid, stream_cfg, caps))
 }
 
 /// Vendor-codec preference rank for remote SEP selection (higher = better).
@@ -666,26 +700,29 @@ fn initiator_session(
         return Err("no free audio-source SEP".into());
     }
 
-    // GET_CAPABILITIES each; pick the best codec we can decode at 44.1 kHz.
-    let mut best: Option<(u8, u8, A2dpCodec, Vec<u8>)> = None; // (acp, int, codec, caps)
+    // GET_CAPABILITIES each; pick the best codec we can decode.
+    let mut best: Option<(u8, u8, A2dpStreamConfig, Vec<u8>)> = None; // (acp, int, stream_cfg, caps)
     for acp in candidates {
         let caps = match request(sig_fd, next_txn(), AVDTP_GET_CAPABILITIES, &[acp << 2]) {
             Ok(c) => c,
             Err(_) => continue,
         };
         if let Some((ctype, specific)) = find_media_codec(&caps) {
-            if let Some((int_seid, codec, cfg)) = build_set_config(ctype, &specific) {
+            if let Some((int_seid, stream_cfg, cfg)) = build_set_config(ctype, &specific) {
                 if best
                     .as_ref()
-                    .is_none_or(|b| codec_rank(codec) > codec_rank(b.2))
+                    .is_none_or(|b| codec_rank(stream_cfg.codec) > codec_rank(b.2.codec))
                 {
-                    best = Some((acp, int_seid, codec, cfg));
+                    best = Some((acp, int_seid, stream_cfg, cfg));
                 }
             }
         }
     }
-    let (acp, int_seid, codec, cfg) = best.ok_or("no usable codec on source")?;
-    info!("AVDTP INT: selected remote SEP {} codec={}", acp, codec);
+    let (acp, int_seid, stream_cfg, cfg) = best.ok_or("no usable codec on source")?;
+    info!(
+        "AVDTP INT: selected remote SEP {} stream={}",
+        acp, stream_cfg
+    );
 
     // SET_CONFIGURATION → OPEN → media transport (we initiate it too) → START.
     let mut sc = vec![acp << 2, int_seid << 2];
@@ -699,11 +736,18 @@ fn initiator_session(
         .map(|o| o.imtu)
         .unwrap_or(672);
     let mut reader = Some(
-        transport::spawn_reader(media, read_mtu, slot.clone(), codec, latency_target_ms)
-            .map_err(|e| format!("reader spawn: {e}"))?,
+        transport::spawn_reader(
+            media,
+            read_mtu,
+            slot.clone(),
+            stream_cfg.codec,
+            stream_cfg.sample_rate,
+            latency_target_ms,
+        )
+        .map_err(|e| format!("reader spawn: {e}"))?,
     );
-    let _ = tx.blocking_send(AvdtpEvent::Streaming { codec });
-    info!("AVDTP INT: streaming (codec={}, mtu={})", codec, read_mtu);
+    let _ = tx.blocking_send(AvdtpEvent::Streaming { config: stream_cfg });
+    info!("AVDTP INT: streaming ({}, mtu={})", stream_cfg, read_mtu);
 
     // Post-handshake: serve the source's commands until it walks away.
     let mut buf = [0u8; 256];
@@ -725,7 +769,7 @@ fn initiator_session(
             }
             AVDTP_START => {
                 if reader.as_ref().is_some_and(|h| h.is_running()) {
-                    let _ = tx.blocking_send(AvdtpEvent::Resumed { codec });
+                    let _ = tx.blocking_send(AvdtpEvent::Resumed { config: stream_cfg });
                     build_accept(their_txn, AVDTP_START, &[])
                 } else {
                     build_reject(their_txn, AVDTP_START, AVDTP_ERR_BAD_STATE)
@@ -798,12 +842,18 @@ mod tests {
     }
 
     #[test]
-    fn set_config_prefers_44100_stereo_sbc() {
-        // Full SBC caps: everything supported, bitpool 2..53.
-        let (int_seid, codec, caps) = build_set_config(CODEC_SBC, &[0xFF, 0xFF, 2, 53]).unwrap();
+    fn set_config_prefers_48000_and_falls_back_to_44100_sbc() {
+        // Full SBC caps: everything supported, bitpool 2..53 -> prefers 48 kHz (native DAC rate).
+        let (int_seid, cfg, caps) = build_set_config(CODEC_SBC, &[0xFF, 0xFF, 2, 53]).unwrap();
         assert_eq!(int_seid, 3);
-        assert_eq!(codec, A2dpCodec::Sbc);
-        // caps = MT + MC(losc=6, audio, SBC, 44.1|joint, 16blk/8sub/loudness, 2, 53)
+        assert_eq!(
+            cfg,
+            A2dpStreamConfig {
+                codec: A2dpCodec::Sbc,
+                sample_rate: 48000,
+            }
+        );
+        // caps = MT + MC(losc=6, audio, SBC, 48|joint, 16blk/8sub/loudness, 2, 53)
         assert_eq!(
             caps,
             vec![
@@ -813,29 +863,61 @@ mod tests {
                 0x06,
                 0x00,
                 CODEC_SBC,
-                0x21,
+                0x11,
                 0x15,
                 2,
                 53
             ]
         );
-        // A 48k-only source can't serve our fixed 44.1 decode path.
-        assert!(build_set_config(CODEC_SBC, &[0x10 | 0x01, 0xFF, 2, 53]).is_none());
+        // 44.1 kHz-only source falls back to 44.1 kHz cleanly.
+        let (_, cfg44, caps44) = build_set_config(CODEC_SBC, &[0x20 | 0x01, 0xFF, 2, 53]).unwrap();
+        assert_eq!(cfg44.sample_rate, 44100);
+        assert_eq!(caps44[6], 0x21);
+        // 48 kHz-only source is accepted.
+        let (_, cfg48, caps48) = build_set_config(CODEC_SBC, &[0x10 | 0x01, 0xFF, 2, 53]).unwrap();
+        assert_eq!(cfg48.sample_rate, 48000);
+        assert_eq!(caps48[6], 0x11);
     }
 
     #[test]
-    fn set_config_vendor_aptx_requires_44100() {
-        // aptX caps: vendor 0x4F, codec 0x0001, 44.1+48 stereo (0x32).
+    fn set_config_vendor_aptx_and_aptx_hd_caps() {
+        // aptX caps: vendor 0x4F, codec 0x0001, 44.1+48 stereo (0x32) -> prefers 48 kHz.
         let spec = [0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32];
-        let (int_seid, codec, caps) = build_set_config(CODEC_VENDOR, &spec).unwrap();
+        let (int_seid, cfg, caps) = build_set_config(CODEC_VENDOR, &spec).unwrap();
         assert_eq!(int_seid, 2);
-        assert_eq!(codec, A2dpCodec::Aptx);
-        // Chosen config byte = 0x22 (44.1 stereo), vendor/codec ids preserved.
+        assert_eq!(
+            cfg,
+            A2dpStreamConfig {
+                codec: A2dpCodec::Aptx,
+                sample_rate: 48000,
+            }
+        );
         assert_eq!(&caps[6..12], &[0x4F, 0x00, 0x00, 0x00, 0x01, 0x00]);
-        assert_eq!(caps[12], 0x22);
-        // 48k-only aptX (0x12) is refused.
-        let spec48 = [0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12];
-        assert!(build_set_config(CODEC_VENDOR, &spec48).is_none());
+        assert_eq!(caps[12], 0x12);
+
+        // 44.1 kHz-only aptX (0x22) falls back to 44.1 kHz.
+        let spec44 = [0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x22];
+        let (_, cfg44, caps44) = build_set_config(CODEC_VENDOR, &spec44).unwrap();
+        assert_eq!(cfg44.sample_rate, 44100);
+        assert_eq!(caps44[12], 0x22);
+
+        // aptX HD emits 11 codec-specific bytes (LOSC = 13, 4 trailing RFA zeros).
+        let spec_hd = [
+            0xD7, 0x00, 0x00, 0x00, 0x24, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let (int_hd, cfg_hd, caps_hd) = build_set_config(CODEC_VENDOR, &spec_hd).unwrap();
+        assert_eq!(int_hd, 1);
+        assert_eq!(
+            cfg_hd,
+            A2dpStreamConfig {
+                codec: A2dpCodec::AptxHd,
+                sample_rate: 48000,
+            }
+        );
+        assert_eq!(caps_hd[3], 13); // LOSC = 2 + 11
+        assert_eq!(caps_hd[12], 0x12);
+        assert_eq!(&caps_hd[13..17], &[0, 0, 0, 0]);
+
         // Unknown vendor refused.
         let unk = [0x99, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32];
         assert!(build_set_config(CODEC_VENDOR, &unk).is_none());

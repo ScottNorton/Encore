@@ -268,6 +268,9 @@ pub struct WyomingSubsystem {
     cmd_rx: Option<mpsc::Receiver<WyomingCmd>>,
     ws_tx: Option<broadcast::Sender<String>>,
     suspend_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    /// True while Wyoming TTS or a timer alert is active, so a hardware tap
+    /// can interrupt voice without also toggling music playback.
+    interruptible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -304,7 +307,13 @@ impl WyomingSubsystem {
             cmd_rx,
             ws_tx,
             suspend_rx: None,
+            interruptible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Shared flag set while Wyoming TTS or a timer alert is active.
+    pub fn interruptible_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.interruptible)
     }
 
     /// Set the suspend channel for group sync (follower mode pauses Wyoming).
@@ -414,6 +423,7 @@ impl Subsystem for WyomingSubsystem {
                                 self.led_tx.clone(),
                                 cmd_rx,
                                 self.ws_tx.clone(),
+                                self.interruptible.clone(),
                             );
                             match session.run(reader, write_half, &ctx).await {
                                 Ok(()) => info!("Wyoming: session ended normally"),
@@ -524,12 +534,18 @@ struct Session {
     last_transcript: String,
     /// Auto-clear error LED after a brief display window.
     error_clear_at: Option<Instant>,
+    /// Watchdog deadline for `listening` / `thinking` phases so a dropped HA
+    /// pipeline never leaves the Cortana ring or music ducking stuck.
+    phase_deadline: Option<Instant>,
+    /// Shared flag set while TTS or a timer alert is active.
+    interruptible: Arc<std::sync::atomic::AtomicBool>,
     /// Local VAD state (used only when `local_vad == true`).
     vad: LocalVad,
 }
 
 #[cfg(target_os = "linux")]
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: &str,
         port: u16,
@@ -542,6 +558,7 @@ impl Session {
         led_tx: Option<mpsc::Sender<LedCmd>>,
         cmd_rx: Option<mpsc::Receiver<WyomingCmd>>,
         ws_tx: Option<broadcast::Sender<String>>,
+        interruptible: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             name: name.to_string(),
@@ -567,6 +584,8 @@ impl Session {
             wake_word: String::new(),
             last_transcript: String::new(),
             error_clear_at: None,
+            phase_deadline: None,
+            interruptible,
             vad: LocalVad::new(),
         }
     }
@@ -596,7 +615,17 @@ impl Session {
         }
     }
 
-    fn broadcast_status(&self, connected: bool) {
+    fn broadcast_status(&mut self, connected: bool) {
+        let busy_voice = self.tts_active || self.phase == "timer";
+        self.interruptible
+            .store(busy_voice, std::sync::atomic::Ordering::Release);
+        if matches!(self.phase.as_str(), "listening" | "thinking") {
+            if self.phase_deadline.is_none() {
+                self.phase_deadline = Some(Instant::now() + Duration::from_secs(20));
+            }
+        } else {
+            self.phase_deadline = None;
+        }
         if let Some(ref tx) = self.ws_tx {
             let msg = ServerMsg::VoiceStatus(VoiceStatus {
                 enabled: self.enabled,
@@ -932,6 +961,25 @@ impl Session {
                                 self.phase = "idle".to_string();
                                 self.send_led(LedCmd::VoiceDone);
                                 self.broadcast_status(true);
+                            }
+                        }
+                    }
+                    if let Some(deadline) = self.phase_deadline {
+                        if Instant::now() >= deadline {
+                            if matches!(self.phase.as_str(), "listening" | "thinking") {
+                                warn!(
+                                    "Wyoming: {} timed out after 20s — resetting to idle",
+                                    self.phase
+                                );
+                                self.phase_deadline = None;
+                                self.ptt_active = false;
+                                self.slot.set_duck_requested(false);
+                                self.phase = "idle".to_string();
+                                self.send_led(LedCmd::VoiceDone);
+                                self.broadcast_status(true);
+                                let _ = self.start_wake_pipeline(writer).await;
+                            } else {
+                                self.phase_deadline = None;
                             }
                         }
                     }

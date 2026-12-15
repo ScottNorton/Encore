@@ -166,6 +166,9 @@ pub struct BluetoothSubsystem {
     /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
     #[cfg(target_os = "linux")]
     avrcp_handles: Option<avrcp::AvrcpHandles>,
+    /// Shared flag set while a Bluetooth source is connected/streaming, so
+    /// hardware Play/Pause taps route exclusively to Bluetooth.
+    connected_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl BluetoothSubsystem {
@@ -199,7 +202,13 @@ impl BluetoothSubsystem {
             latency_target_ms: transport::resolve_latency_target_ms(0),
             #[cfg(target_os = "linux")]
             avrcp_handles: None,
+            connected_flag: None,
         }
+    }
+
+    /// Set the shared atomic flag reflecting whether a Bluetooth source is connected.
+    pub fn set_connected_flag(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.connected_flag = Some(flag);
     }
 
     /// Set the A2DP latency-servo target from config (0 = default).
@@ -854,6 +863,9 @@ impl BluetoothSubsystem {
                     name: name_str,
                     addr: addr_str,
                 });
+                if let Some(ref flag) = self.connected_flag {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 self.broadcast_bt_status();
                 // Give the peer 1.5s to open AVCTP (PSM 23) passively; if it
                 // hasn't, connect outbound so AVRCP volume sync & metadata work.
@@ -869,6 +881,9 @@ impl BluetoothSubsystem {
                 let addr_str = l2cap::bdaddr_to_string(&addr);
                 if let BtState::Connected { .. } = &self.state {
                     info!("Bluetooth: DISCONNECTED: {}", addr_str);
+                    if let Some(ref flag) = self.connected_flag {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
                     self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceDisconnected {
                         addr: addr_str,
                     });

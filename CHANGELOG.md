@@ -12,6 +12,14 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.4` — 2026-12-15
+
+### Fixed
+- **Exclusive Hardware Play/Pause Button Routing** (`fix/bluetooth-avrcp-volume-metadata`):
+  - Tapping Play/Pause on the Invoke now routes exclusively to Sendspin when Sendspin is actively playing, else exclusively to Bluetooth when a Bluetooth source is connected, preventing Bluetooth pause taps from accidentally starting a paused Sendspin or Spotify queue.
+
+---
+
 ## `0.1.0-cf.3` — 2026-12-15
 
 ### Added

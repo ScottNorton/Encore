@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "encore-app"
-version = "0.1.0-cf.5"
+version = "0.1.0-cf.6"
 dependencies = [
  "mdns-sd",
  "serde",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "encore-common"
-version = "0.1.0-cf.5"
+version = "0.1.0-cf.6"
 dependencies = [
  "anyhow",
  "rkyv",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "encore-firmware"
-version = "0.1.0-cf.5"
+version = "0.1.0-cf.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "encore-wasm"
-version = "0.1.0-cf.5"
+version = "0.1.0-cf.6"
 dependencies = [
  "console_error_panic_hook",
  "encore-common",

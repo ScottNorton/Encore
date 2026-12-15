@@ -12,6 +12,17 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.6` — 2026-12-15
+
+### Fixed
+- **Hardware Touch Debounce & Voice-Interrupt Tap Consumption** (`feat/voice-assistant-cortana`):
+  - Added a 600 ms debounce on `ButtonAction::PlayPause` so a single capacitive touch on the Invoke top ring never fires rapid bursts of play/pause events.
+  - Tapping to interrupt active Wyoming TTS or a timer alert now consumes the tap instead of also pausing/playing Sendspin or Bluetooth.
+- **Wyoming Listening/Thinking Watchdog** (`feat/voice-assistant-cortana`):
+  - Added a 20-second watchdog timeout on `listening` and `thinking` phases so a dropped Home Assistant pipeline automatically resets to `idle`, restores ducked music, clears the Cortana ring, and re-arms the wake-word pipeline.
+
+---
+
 ## `0.1.0-cf.5` — 2026-12-15
 
 ### Added

@@ -766,7 +766,7 @@ async fn main() -> anyhow::Result<()> {
         let (voice_cmd_tx, voice_cmd_rx) = mpsc::channel::<wakeword::VoiceCmd>(8);
         let (voice_event_tx, _voice_event_rx) = mpsc::channel::<wakeword::VoiceEvent>(8);
 
-        {
+        let wyoming_interruptible = {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
             ))
@@ -784,9 +784,11 @@ async fn main() -> anyhow::Result<()> {
                 cfg.wyoming.led_style,
                 cfg.wyoming.local_vad,
             );
+            let flag = wyoming_sub.interruptible_flag();
             wyoming_sub.set_suspend_rx(wyoming_suspend_rx);
             mgr.start(Box::new(wyoming_sub));
-        }
+            flag
+        };
 
         // Voice session task — wake word detection + session state machine
         {
@@ -921,14 +923,29 @@ async fn main() -> anyhow::Result<()> {
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
             let wyoming_tx_btn = wyoming_cmd_tx.clone();
+            let wyoming_interruptible_btn = wyoming_interruptible.clone();
             let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
                 use encore_common::protocol::{BtAction, SpotifyAction};
+                let mut last_play_pause: Option<std::time::Instant> = None;
                 while let Some(action) = button_rx.recv().await {
-                    // Any button press dismisses a ringing Wyoming timer alert
+                    let interrupted_voice =
+                        wyoming_interruptible_btn.load(std::sync::atomic::Ordering::Acquire);
+                    // Any button press dismisses a ringing Wyoming timer alert or interrupts TTS
                     let _ = wyoming_tx_btn.try_send(wyoming::WyomingCmd::CancelAlert);
                     match action {
                         led::ButtonAction::PlayPause => {
+                            let now = std::time::Instant::now();
+                            if last_play_pause
+                                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(600))
+                            {
+                                continue;
+                            }
+                            last_play_pause = Some(now);
+                            if interrupted_voice {
+                                info!("Button: play/pause consumed (interrupted voice)");
+                                continue;
+                            }
                             if sendspin_playing_btn.load(std::sync::atomic::Ordering::Acquire) {
                                 info!("Button: play/pause (Sendspin)");
                                 let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);

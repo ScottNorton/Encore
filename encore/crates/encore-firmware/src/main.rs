@@ -583,6 +583,48 @@ async fn main() -> anyhow::Result<()> {
             mgr.start(Box::new(group_sub));
         }
 
+        let (sendspin_cmd_tx, sendspin_cmd_rx) = mpsc::channel::<sendspin::SendspinCmd>(16);
+
+        // ── Music source arbitration ("last-source-wins") ──
+        // When one music source starts playing, pause other active music sources
+        // so Bluetooth, Spotify, and Sendspin never play over each other. Voice
+        // (Wyoming) is unaffected and continues to duck whichever music source is active.
+        let (source_started_tx, mut source_started_rx) = mpsc::channel::<&'static str>(8);
+        {
+            let spotify_tx_arb = spotify_cmd_tx.clone();
+            let bt_tx_arb = bt_cmd_tx.clone();
+            let sendspin_tx_arb = sendspin_cmd_tx.clone();
+            tokio::spawn(async move {
+                use encore_common::protocol::{BtAction, SendspinAction, SpotifyAction};
+                while let Some(source) = source_started_rx.recv().await {
+                    match source {
+                        "bluetooth" => {
+                            info!("Audio focus: Bluetooth started — pausing Spotify & Sendspin");
+                            let _ = spotify_tx_arb.try_send(SpotifyAction::Pause);
+                            let _ = sendspin_tx_arb
+                                .try_send(sendspin::SendspinCmd::Control(SendspinAction::Pause));
+                        }
+                        "spotify" => {
+                            info!("Audio focus: Spotify started — pausing Bluetooth & Sendspin");
+                            let _ = bt_tx_arb.try_send(BtAction::Transport {
+                                key: "pause".into(),
+                            });
+                            let _ = sendspin_tx_arb
+                                .try_send(sendspin::SendspinCmd::Control(SendspinAction::Pause));
+                        }
+                        "sendspin" => {
+                            info!("Audio focus: Sendspin started — pausing Bluetooth & Spotify");
+                            let _ = bt_tx_arb.try_send(BtAction::Transport {
+                                key: "pause".into(),
+                            });
+                            let _ = spotify_tx_arb.try_send(SpotifyAction::Pause);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+
         // ── Spotify Connect ──
         {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
@@ -598,6 +640,7 @@ async fn main() -> anyhow::Result<()> {
                 );
                 spotify_sub.set_suspend_rx(spotify_suspend_rx);
                 spotify_sub.set_group_tx(group_cmd_tx.clone());
+                spotify_sub.set_source_started_tx(source_started_tx.clone());
                 mgr.start(Box::new(spotify_sub));
             } else {
                 info!("Spotify: disabled in config, skipping");
@@ -622,6 +665,7 @@ async fn main() -> anyhow::Result<()> {
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
                 bt_sub.set_suspend_rx(bt_suspend_rx);
                 bt_sub.set_group_tx(group_cmd_tx.clone());
+                bt_sub.set_source_started_tx(source_started_tx.clone());
                 bt_sub.set_bt_name_rx(bt_name_rx);
                 // AVRCP absolute volume: source's volume slider -> our master
                 // volume, routed through the LED subsystem (the volume authority
@@ -645,7 +689,6 @@ async fn main() -> anyhow::Result<()> {
         // ── Sendspin (Music Assistant synchronized audio player) ──
         // Always spawn the subsystem so toggling Sendspin on/off in the dashboard
         // takes effect live without a reboot (idles cleanly when disabled).
-        let (sendspin_cmd_tx, sendspin_cmd_rx) = mpsc::channel::<sendspin::SendspinCmd>(16);
         let sendspin_playing = {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
@@ -661,6 +704,7 @@ async fn main() -> anyhow::Result<()> {
             let playing_flag = ss_sub.playing_flag();
             ss_sub.set_ws_tx(ws_tx.clone());
             ss_sub.set_suspend_rx(sendspin_suspend_rx);
+            ss_sub.set_source_started_tx(source_started_tx);
             // Forward Sendspin server/command volume updates to Encore's volume authority.
             let (ss_vol_tx, mut ss_vol_rx) = mpsc::channel::<u8>(8);
             let led_tx_ss = led_tx.clone();

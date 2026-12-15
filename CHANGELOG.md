@@ -12,6 +12,15 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.5` — 2026-12-15
+
+### Added
+- **Last-Source-Wins Music Source Arbitration** (`feat/music-source-arbitration`):
+  - Starting playback on **Bluetooth**, **Spotify Connect**, or **Sendspin (Music Assistant)** now automatically pauses the other music sources so two sources never play over each other simultaneously.
+  - **Wyoming Voice Assistant** remains unaffected and continues to duck whichever music source is active.
+
+---
+
 ## `0.1.0-cf.4` — 2026-12-15
 
 ### Fixed

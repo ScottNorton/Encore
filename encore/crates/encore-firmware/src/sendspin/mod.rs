@@ -115,6 +115,8 @@ struct SharedState {
     ctrl_tx: broadcast::Sender<SessionCtrl>,
     /// True while a Sendspin group is actively playing (used by PlayPause routing).
     playing: Arc<AtomicBool>,
+    /// Notifies main.rs when Sendspin starts playing so other music sources pause.
+    source_started_tx: Option<mpsc::Sender<&'static str>>,
     /// Optional path for persisting `output_delay_ms` and `last_playback_server`.
     config_path: Option<PathBuf>,
     last_server_path: Option<PathBuf>,
@@ -346,6 +348,7 @@ pub struct SendspinSubsystem {
     ws_tx: Option<broadcast::Sender<String>>,
     suspend_rx: Option<watch::Receiver<bool>>,
     playing_flag: Arc<AtomicBool>,
+    source_started_tx: Option<mpsc::Sender<&'static str>>,
 }
 
 impl SendspinSubsystem {
@@ -366,6 +369,7 @@ impl SendspinSubsystem {
             ws_tx: None,
             suspend_rx: None,
             playing_flag: Arc::new(AtomicBool::new(false)),
+            source_started_tx: None,
         }
     }
 
@@ -382,6 +386,11 @@ impl SendspinSubsystem {
     /// Respect Encore's local multi-speaker group follower suspend signal.
     pub fn set_suspend_rx(&mut self, rx: watch::Receiver<bool>) {
         self.suspend_rx = Some(rx);
+    }
+
+    /// Set the source-arbitration channel to pause other music sources on playback start.
+    pub fn set_source_started_tx(&mut self, tx: mpsc::Sender<&'static str>) {
+        self.source_started_tx = Some(tx);
     }
 
     /// Shared flag indicating whether Sendspin is currently playing audio.
@@ -483,6 +492,7 @@ impl Subsystem for SendspinSubsystem {
             next_conn_id: AtomicU64::new(1),
             ctrl_tx: ctrl_tx.clone(),
             playing: Arc::clone(&self.playing_flag),
+            source_started_tx: self.source_started_tx.clone(),
             config_path: Some(PathBuf::from(CONFIG_PATH)),
             last_server_path: Some(PathBuf::from(LAST_SERVER_PATH)),
         });
@@ -1415,7 +1425,13 @@ async fn handle_connection(
                                         }
                                         playback_state = gu.playback_state;
                                         let is_playing = playback_state == PlaybackState::Playing;
-                                        state.playing.store(is_playing, Ordering::Release);
+                                        let was_playing =
+                                            state.playing.swap(is_playing, Ordering::Release);
+                                        if is_playing && !was_playing {
+                                            if let Some(ref tx) = state.source_started_tx {
+                                                let _ = tx.try_send("sendspin");
+                                            }
+                                        }
                                         let group_name = gu.group_name.clone();
                                         let pos = current_metadata.as_ref().map(|m| {
                                             extrapolate_position_ms(m, &filter, clock.now_micros())
@@ -1769,6 +1785,7 @@ mod tests {
             next_conn_id: AtomicU64::new(1),
             ctrl_tx,
             playing: Arc::new(AtomicBool::new(false)),
+            source_started_tx: None,
             config_path: None,
             last_server_path: None,
         });

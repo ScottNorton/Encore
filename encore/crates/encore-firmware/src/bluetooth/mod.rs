@@ -161,6 +161,8 @@ pub struct BluetoothSubsystem {
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
     suspend_rx: Option<watch::Receiver<bool>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    /// Notifies main.rs when Bluetooth starts/resumes playback so other music sources pause.
+    source_started_tx: Option<mpsc::Sender<&'static str>>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
     /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
@@ -199,6 +201,7 @@ impl BluetoothSubsystem {
             ws_tx,
             suspend_rx: None,
             group_cmd_tx: None,
+            source_started_tx: None,
             latency_target_ms: transport::resolve_latency_target_ms(0),
             #[cfg(target_os = "linux")]
             avrcp_handles: None,
@@ -234,6 +237,11 @@ impl BluetoothSubsystem {
     /// Set the group command channel for notifying the group subsystem.
     pub fn set_group_tx(&mut self, tx: mpsc::Sender<crate::group::GroupCmd>) {
         self.group_cmd_tx = Some(tx);
+    }
+
+    /// Set the source-arbitration channel to pause other music sources on playback start.
+    pub fn set_source_started_tx(&mut self, tx: mpsc::Sender<&'static str>) {
+        self.source_started_tx = Some(tx);
     }
 
     fn broadcast_bt_event(&self, event: encore_common::protocol::BtEvent) {
@@ -567,6 +575,9 @@ impl Subsystem for BluetoothSubsystem {
                                 if let Some(ref tx) = self.group_cmd_tx {
                                     let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStarted { source: "bluetooth".into() });
                                 }
+                                if let Some(ref tx) = self.source_started_tx {
+                                    let _ = tx.try_send("bluetooth");
+                                }
                             }
                             avdtp::AvdtpEvent::Resumed { config } => {
                                 self.slot.set_active(true);
@@ -577,6 +588,9 @@ impl Subsystem for BluetoothSubsystem {
                                 self.broadcast_bt_status();
                                 if let Some(ref tx) = self.group_cmd_tx {
                                     let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStarted { source: "bluetooth".into() });
+                                }
+                                if let Some(ref tx) = self.source_started_tx {
+                                    let _ = tx.try_send("bluetooth");
                                 }
                             }
                             avdtp::AvdtpEvent::Paused => {

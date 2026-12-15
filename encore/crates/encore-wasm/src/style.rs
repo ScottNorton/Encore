@@ -1517,23 +1517,32 @@ canvas {
     gap: var(--space-2);
 }
 
-/* Source-icon row: three small icons mirroring the stations, active one gold. */
+/* Source-icon row: monochrome SVGs centered over each station band,
+   faded when idle and lit gold when active. */
 .tuner-icons {
     display: flex;
-    justify-content: space-around;
-    padding: 0 12px;
+    align-items: center;
+    padding: 0;
 }
 .tuner-icon {
-    font-size: 15px;
-    line-height: 1;
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
     color: var(--text-muted);
-    opacity: 0.55;
-    transition: color .2s, opacity .2s, text-shadow .2s;
+    opacity: 0.42;
+    transition: color .2s, opacity .2s, filter .2s, transform .2s;
+}
+.tuner-icon svg {
+    width: 18px;
+    height: 18px;
+    display: block;
 }
 .tuner-icon.active {
     color: var(--accent);
     opacity: 1;
-    text-shadow: var(--glow-sm);
+    filter: drop-shadow(0 0 6px rgba(var(--accent-r),var(--accent-g),var(--accent-b),0.55));
 }
 
 /* The dial bar itself: a backlit rounded-rect with an inset warm gradient. */

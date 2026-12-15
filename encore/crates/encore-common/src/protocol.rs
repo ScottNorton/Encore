@@ -126,14 +126,46 @@ pub struct LedFrame {
 #[serde(tag = "kind")]
 pub enum LedAnimation {
     Off,
-    Solid { r: u8, g: u8, b: u8 },
-    Breathe { r: u8, g: u8, b: u8, period_ms: u16 },
-    Spin { r: u8, g: u8, b: u8, speed: u8 },
-    Pulse { r: u8, g: u8, b: u8 },
-    VolumeArc { level: u8 },
+    Solid {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    Breathe {
+        r: u8,
+        g: u8,
+        b: u8,
+        period_ms: u16,
+    },
+    Spin {
+        r: u8,
+        g: u8,
+        b: u8,
+        speed: u8,
+    },
+    Pulse {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    VolumeArc {
+        level: u8,
+    },
     BootSurge,
     SafeMode,
-    Custom { frames: Vec<LedFrame> },
+    /// Cortana listening halo (electric cyan/azure breathing ring + pulsing center).
+    CortanaListening,
+    /// Cortana thinking orbital dual-arc spin (cobalt/cyan arcs + pulsing core).
+    CortanaThinking,
+    /// Cortana voice-reactive speaking bloom (`level` 0..=100 from live TTS envelope).
+    CortanaSpeaking {
+        level: u8,
+    },
+    /// Cortana error double-pulse (warm coral/violet flash).
+    CortanaError,
+    Custom {
+        frames: Vec<LedFrame>,
+    },
 }
 
 /// Biquad filter shape for parametric EQ
@@ -779,6 +811,33 @@ pub enum ServerMsg {
         right_peak: f32,
     },
     SendspinStatus(SendspinStatus),
+    /// Live Wyoming voice satellite status (connection, phase, transcript).
+    VoiceStatus(VoiceStatus),
+}
+
+/// Live Wyoming voice satellite status broadcast to dashboards.
+#[derive(
+    Archive,
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct VoiceStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    /// Current pipeline phase: `"idle"`, `"listening"`, `"thinking"`, `"speaking"`, `"error"`, `"timer"`.
+    pub state: String,
+    pub port: u16,
+    pub wake_word: String,
+    pub last_transcript: String,
+    pub led_style: String,
+    pub local_vad: bool,
 }
 
 /// Dashboard -> Firmware messages
@@ -862,6 +921,13 @@ pub enum ClientMsg {
     // Mic test
     StartMicTest,
     StopMicTest,
+    // Voice / Wyoming controls
+    VoiceTrigger,
+    RequestVoiceStatus,
+}
+
+fn default_voice_led_style() -> String {
+    "cortana".to_string()
 }
 
 fn default_true() -> bool {
@@ -912,6 +978,10 @@ pub struct EncoreConfig {
     pub wyoming_enabled: bool,
     pub wyoming_host: Option<String>,
     pub wyoming_port: Option<u16>,
+    #[serde(default = "default_voice_led_style")]
+    pub wyoming_led_style: String,
+    #[serde(default)]
+    pub wyoming_local_vad: bool,
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
     pub ap_keep_alive: bool,
@@ -972,6 +1042,8 @@ impl EncoreConfig {
             wyoming_enabled: cfg.wyoming.enabled,
             wyoming_host: cfg.wyoming.server_host.clone(),
             wyoming_port: cfg.wyoming.server_port,
+            wyoming_led_style: cfg.wyoming.led_style.clone(),
+            wyoming_local_vad: cfg.wyoming.local_vad,
             wifi_ssid: cfg.network.wifi_ssid.clone(),
             wifi_password: cfg.network.wifi_password.clone(),
             ap_keep_alive: cfg.network.ap_keep_alive,
@@ -1073,6 +1145,8 @@ impl EncoreConfig {
                 enabled: self.wyoming_enabled,
                 server_host: self.wyoming_host.clone(),
                 server_port: self.wyoming_port,
+                led_style: self.wyoming_led_style.clone(),
+                local_vad: self.wyoming_local_vad,
             },
             network: NetworkConfig {
                 // Preserve existing WiFi credentials if the config panel sends None.
@@ -1836,6 +1910,8 @@ mod tests {
                 enabled: true,
                 server_host: Some("ha.local".into()),
                 server_port: Some(10300),
+                led_style: "cortana".into(),
+                local_vad: false,
             },
             network: crate::config::NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
@@ -2512,6 +2588,8 @@ mod tests {
             wyoming_enabled: true,
             wyoming_host: Some("wyo.host".into()),
             wyoming_port: Some(10301),
+            wyoming_led_style: "stock".into(),
+            wyoming_local_vad: true,
             wifi_ssid: Some("wifi-ssid".into()),
             wifi_password: Some("wifi-pass".into()),
             ap_keep_alive: false,

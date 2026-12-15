@@ -351,11 +351,36 @@ pub struct HomeAssistantConfig {
     pub mqtt_password: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_voice_led_style() -> String {
+    "cortana".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WyomingConfig {
+    #[serde(default = "default_true")]
     pub enabled: bool,
     pub server_host: Option<String>,
     pub server_port: Option<u16>,
+    /// Voice LED animation style: `"cortana"` (programmatic voice-reactive halo)
+    /// or `"stock"` (`/usr/share/lights/*.bin` with programmatic fallback).
+    #[serde(default = "default_voice_led_style")]
+    pub led_style: String,
+    /// Optional local VAD gate (only streams mic audio to HA when voice activity
+    /// is detected, with ~500 ms pre-roll). Off by default for zero-miss wake word.
+    #[serde(default)]
+    pub local_vad: bool,
+}
+
+impl Default for WyomingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            server_host: None,
+            server_port: None,
+            led_style: default_voice_led_style(),
+            local_vad: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -699,7 +724,9 @@ mod tests {
         assert!(cfg.bluetooth.enabled);
         assert!(cfg.bluetooth.discoverable);
         assert!(!cfg.homeassistant.enabled);
-        assert!(!cfg.wyoming.enabled);
+        assert!(cfg.wyoming.enabled);
+        assert_eq!(cfg.wyoming.led_style, "cortana");
+        assert!(!cfg.wyoming.local_vad);
         assert!(cfg.network.ap_keep_alive);
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
@@ -792,6 +819,8 @@ mqtt_port = 1883
                 enabled: true,
                 server_host: Some("ha.local".into()),
                 server_port: Some(10300),
+                led_style: "stock".into(),
+                local_vad: true,
             },
             network: NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),

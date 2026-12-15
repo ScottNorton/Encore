@@ -51,6 +51,9 @@ pub enum NetworkCmd {
         name: String,
         port: u16,
     },
+    /// Enable/disable `_wyoming._tcp` mDNS advertisement live when Wyoming
+    /// is toggled in config.
+    SetWyomingAdvertised { advertise: bool, port: u16 },
 }
 
 /// Internal state machine states.
@@ -1045,6 +1048,40 @@ impl Subsystem for NetworkSubsystem {
                                             format!("path={}", crate::sendspin::WS_PATH),
                                             format!("name={n}"),
                                         ],
+                                    });
+                                }
+                                self.unregister_mdns();
+                                if matches!(
+                                    state,
+                                    NetState::ApConnected { .. } | NetState::WifiOnly { .. }
+                                ) {
+                                    self.register_mdns();
+                                }
+                            }
+                        }
+                        Some(NetworkCmd::SetWyomingAdvertised { advertise, port }) => {
+                            let svc_type = "_wyoming._tcp";
+                            let instance_name = self
+                                .mdns_services
+                                .iter()
+                                .find(|s| s.service_type == "_encore._tcp")
+                                .map(|s| s.instance_name.clone())
+                                .unwrap_or_else(|| "Encore".to_string());
+                            let current = self
+                                .mdns_services
+                                .iter()
+                                .find(|s| s.service_type == svc_type)
+                                .map(|s| s.port);
+                            let desired = if advertise { Some(port) } else { None };
+                            if current != desired {
+                                info!("Network: wyoming mDNS {:?} -> {:?}", current, desired);
+                                self.mdns_services.retain(|s| s.service_type != svc_type);
+                                if let Some(p) = desired {
+                                    self.mdns_services.push(mdns::MdnsService {
+                                        service_type: svc_type.into(),
+                                        instance_name,
+                                        port: p,
+                                        txt: vec![],
                                     });
                                 }
                                 self.unregister_mdns();

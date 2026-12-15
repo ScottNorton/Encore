@@ -36,6 +36,7 @@ pub struct AppState {
     pub bt_track: Option<BtTrack>,
     /// AVRCP playback position/duration (None when idle/unknown).
     pub bt_playstatus: Option<BtPlayStatus>,
+    pub voice_status: Option<VoiceStatus>,
     pub master_volume: u8,
 
     // ── UI state ──
@@ -204,6 +205,7 @@ impl Default for AppState {
             bt_status: None,
             bt_track: None,
             bt_playstatus: None,
+            voice_status: None,
             master_volume: 30,
             active_page: "home".into(),
             config_dirty: false,

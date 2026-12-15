@@ -598,6 +598,9 @@ impl Subsystem for BluetoothSubsystem {
                                 self.slot.clear();
                                 self.cur_codec = None;
                                 self.playing = false;
+                                if let Some(ref flag) = self.connected_flag {
+                                    flag.store(false, std::sync::atomic::Ordering::Release);
+                                }
                                 if let Some(ref tx) = self.group_cmd_tx {
                                     let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStopped { source: "bluetooth".into() });
                                 }

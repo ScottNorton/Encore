@@ -1749,6 +1749,76 @@ canvas {
 }
 .stage-master-chip:active { transform: scale(0.97); }
 
+/* ── Sendspin (Music Assistant) Stage card ── */
+.ss-art-wrap {
+    position: relative;
+    width: 184px;
+    height: 184px;
+    margin: var(--space-2) auto var(--space-3);
+    border-radius: 50%;
+    background: var(--surface-2);
+    border: 2px solid var(--border-strong);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.ss-art-disc {
+    font-size: 56px;
+    color: var(--accent);
+    opacity: 0.72;
+    text-shadow: var(--glow-sm);
+    user-select: none;
+}
+.ss-art-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 50%;
+}
+.ss-progress-wrap {
+    margin-top: var(--space-3);
+}
+.ss-progress-track {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--border);
+    overflow: hidden;
+    margin-bottom: 6px;
+}
+.ss-progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 3px;
+    background: var(--accent);
+    transition: width .25s linear;
+}
+.ss-pills {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    margin-top: 8px;
+}
+.ss-mute-btn {
+    background: none;
+    border: none;
+    padding: 4px;
+    cursor: pointer;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: color .15s;
+}
+.ss-mute-btn:hover,
+.ss-mute-btn.active {
+    color: var(--accent);
+}
+
 /* ── Inline help marker ── */
 .hint {
     display: inline-flex; align-items: center; justify-content: center;

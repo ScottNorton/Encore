@@ -12,6 +12,18 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.8` — 2026-12-15
+
+### Fixed (Backported from Upstream Community PRs)
+- **Home Assistant MQTT Boot Config Loading** (`ScottNorton/Encore#22` by `@SoyG`):
+  - `load_ha_config()` now reads the `[homeassistant]` section written by the WebUI (respecting `enabled = false`) with a legacy `[mqtt]` fallback, plus unit tests.
+- **WebUI Firmware Update Drop-Zone & File Picker** (`ScottNorton/Encore#27` by `@sp45m`):
+  - Fixed the file picker `change` listener attachment and added an app-wide drag-and-drop catch-all with uniform hit targets on the Firmware Update page.
+- **Full-Image Wi-Fi Setup Script Permissions** (`ScottNorton/Encore#21` by `@SoyG`, `ScottNorton/Encore#26` by `@sp45m`):
+  - Marked `wpa_supplicant_setup.sh` executable (`chmod 755`) in `build_firmware.sh` and invoked it via `/bin/sh` in `mount_partition.sh`.
+
+---
+
 ## `0.1.0-cf.7` — 2026-12-15
 
 ### Fixed

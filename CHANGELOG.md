@@ -12,6 +12,17 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.7` — 2026-12-15
+
+### Fixed
+- **Cortana LED Brightness Cap & Capacitive Touch Thermal Guard** (`feat/voice-assistant-cortana`):
+  - Capped all 4 `Cortana*` LED ring animations (`CortanaListening`, `CortanaThinking`, `CortanaSpeaking`, `CortanaError`) to **45% PWM** to prevent top-PCB heating from triggering phantom capacitive touches on the Invoke dome.
+  - Added a **5-second capacitive touch thermal guard** in the LED/MCU event loop that ignores `TouchShortPress` and `TouchLongPress` events while a Cortana animation is active and for 5 seconds after it ends.
+- **Bluetooth `bt_connected` Flag Cleanup on AVDTP Disconnect** (`fix/bluetooth-avrcp-volume-metadata`):
+  - Cleared `connected_flag` immediately on `AvdtpEvent::Disconnected` so hardware Play/Pause routing never gets stuck targeting a disconnected Bluetooth device.
+
+---
+
 ## `0.1.0-cf.6` — 2026-12-15
 
 ### Fixed

@@ -548,6 +548,34 @@ async fn main() -> anyhow::Result<()> {
             mgr.start(Box::new(group_sub));
         }
 
+        // ── Music source arbitration ("last-source-wins") ──
+        // When one music source starts playing, pause other active music sources
+        // so Bluetooth and Spotify never play over each other. Voice (Wyoming)
+        // is unaffected and continues to duck whichever music source is active.
+        let (source_started_tx, mut source_started_rx) = mpsc::channel::<&'static str>(8);
+        {
+            let spotify_tx_arb = spotify_cmd_tx.clone();
+            let bt_tx_arb = bt_cmd_tx.clone();
+            tokio::spawn(async move {
+                use encore_common::protocol::{BtAction, SpotifyAction};
+                while let Some(source) = source_started_rx.recv().await {
+                    match source {
+                        "bluetooth" => {
+                            info!("Audio focus: Bluetooth started — pausing Spotify");
+                            let _ = spotify_tx_arb.try_send(SpotifyAction::Pause);
+                        }
+                        "spotify" => {
+                            info!("Audio focus: Spotify started — pausing Bluetooth");
+                            let _ = bt_tx_arb.try_send(BtAction::Transport {
+                                key: "pause".into(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+
         // ── Spotify Connect ──
         {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
@@ -563,6 +591,7 @@ async fn main() -> anyhow::Result<()> {
                 );
                 spotify_sub.set_suspend_rx(spotify_suspend_rx);
                 spotify_sub.set_group_tx(group_cmd_tx.clone());
+                spotify_sub.set_source_started_tx(source_started_tx.clone());
                 mgr.start(Box::new(spotify_sub));
             } else {
                 info!("Spotify: disabled in config, skipping");
@@ -585,6 +614,7 @@ async fn main() -> anyhow::Result<()> {
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
                 bt_sub.set_suspend_rx(bt_suspend_rx);
                 bt_sub.set_group_tx(group_cmd_tx.clone());
+                bt_sub.set_source_started_tx(source_started_tx.clone());
                 bt_sub.set_bt_name_rx(bt_name_rx);
                 // AVRCP absolute volume: source's volume slider -> our master
                 // volume, routed through the LED subsystem (the volume authority

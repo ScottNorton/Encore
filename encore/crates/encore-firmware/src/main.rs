@@ -570,6 +570,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── Bluetooth A2DP sink ──
+        let bt_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
@@ -582,6 +583,7 @@ async fn main() -> anyhow::Result<()> {
                     Some(bt_cmd_rx),
                     Some(ws_tx.clone()),
                 );
+                bt_sub.set_connected_flag(bt_connected.clone());
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
                 bt_sub.set_suspend_rx(bt_suspend_rx);
                 bt_sub.set_group_tx(group_cmd_tx.clone());
@@ -787,21 +789,30 @@ async fn main() -> anyhow::Result<()> {
         // ── Button routing task ──
         if let Some(mut button_rx) = button_rx {
             let spotify_tx_btn = spotify_cmd_tx.clone();
+            let bt_tx_btn = bt_cmd_tx.clone();
+            let bt_connected_btn = bt_connected.clone();
             let audio_tx_btn = audio_cmd_tx.clone();
             let led_tx_btn = led_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
             let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
-                use encore_common::protocol::SpotifyAction;
+                use encore_common::protocol::{BtAction, SpotifyAction};
                 while let Some(action) = button_rx.recv().await {
                     match action {
                         led::ButtonAction::PlayPause => {
-                            info!("Button: play/pause");
-                            let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
-                            let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
-                                action: "play".into(),
-                            });
+                            if bt_connected_btn.load(std::sync::atomic::Ordering::Acquire) {
+                                info!("Button: play/pause (Bluetooth)");
+                                let _ = bt_tx_btn.try_send(BtAction::Transport {
+                                    key: "play_pause".into(),
+                                });
+                            } else {
+                                info!("Button: play/pause");
+                                let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
+                                let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
+                                    action: "play".into(),
+                                });
+                            }
                         }
                         led::ButtonAction::VoiceTrigger => {
                             info!("Button: voice trigger (push-to-talk)");

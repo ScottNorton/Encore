@@ -162,6 +162,109 @@ pub fn render(container: &web_sys::Element) {
     paint_static(&ctx, 280.0);
 }
 
+/// Build the Ovation Bloom for the Sendspin (Music Assistant) Stage card:
+/// circular album art (`#ss-art-img`), audio-reactive bloom canvas
+/// (`#ss-ovation-canvas`), and seek slider overlay (`#ss-seek-overlay`).
+pub fn render_sendspin(container: &web_sys::Element) {
+    use crate::dom;
+    use wasm_bindgen::prelude::*;
+
+    let stack = dom::create_div();
+    dom::set_class(&stack, "ovation");
+    dom::set_style(&stack, "position", "relative");
+    dom::set_style(&stack, "width", "280px");
+    dom::set_style(&stack, "height", "280px");
+    dom::set_style(&stack, "margin", "0 auto");
+
+    // Circular fallback disc beneath album artwork.
+    let disc = dom::create_div();
+    dom::set_class(&disc, "ovation-disc");
+    dom::append(&stack, &disc);
+
+    // Album art center (driven by sendspin::update()).
+    let img = dom::create_el("img");
+    img.set_id("ss-art-img");
+    dom::set_class(&img, "ovation-art");
+    dom::set_attr(&img, "alt", "Album artwork");
+    dom::set_style(&img, "position", "absolute");
+    dom::set_style(&img, "left", "50%");
+    dom::set_style(&img, "top", "50%");
+    dom::set_style(&img, "width", "150px");
+    dom::set_style(&img, "height", "150px");
+    dom::set_style(&img, "transform", "translate(-50%,-50%)");
+    dom::set_style(&img, "border-radius", "50%");
+    dom::set_style(&img, "object-fit", "cover");
+    dom::set_style(&img, "display", "none");
+    {
+        let onerr = Closure::wrap(Box::new(|_: web_sys::Event| {
+            if let Some(el) = dom::get_el("ss-art-img") {
+                dom::set_style(&el, "display", "none");
+            }
+        }) as Box<dyn FnMut(_)>);
+        img.add_event_listener_with_callback("error", onerr.as_ref().unchecked_ref())
+            .ok();
+        onerr.forget();
+    }
+    dom::append(&stack, &img);
+
+    // Decorative bloom canvas (progress arc + audio-reactive rays).
+    let (canvas, ctx) = super::create_canvas(280, 280);
+    canvas.set_id("ss-ovation-canvas");
+    let canvas_el: web_sys::Element = canvas.into();
+    dom::set_attr(&canvas_el, "aria-hidden", "true");
+    dom::set_style(&canvas_el, "pointer-events", "none");
+    dom::set_style(&canvas_el, "position", "absolute");
+    dom::set_style(&canvas_el, "inset", "0");
+    dom::append(&stack, &canvas_el);
+
+    // Seek slider overlay (wired in pages/sendspin.rs).
+    let seek = dom::create_div();
+    seek.set_id("ss-seek-overlay");
+    dom::set_attr(&seek, "role", "slider");
+    dom::set_attr(&seek, "aria-label", "Seek");
+    dom::set_attr(&seek, "aria-valuemin", "0");
+    dom::set_attr(&seek, "aria-valuemax", "100");
+    dom::set_attr(&seek, "aria-valuenow", "0");
+    dom::set_attr(&seek, "tabindex", "0");
+    dom::set_style(&seek, "position", "absolute");
+    dom::set_style(&seek, "inset", "0");
+    dom::set_style(&seek, "border-radius", "50%");
+    dom::set_style(&seek, "cursor", "pointer");
+    dom::append(&stack, &seek);
+
+    dom::append(container, &stack);
+
+    paint_static(&ctx, 280.0);
+}
+
+/// Repaint the active Ovation canvas's static progress ring (e.g. on 1 Hz ticks
+/// while paused or when reduced motion keeps the reactive loop parked).
+pub fn repaint_static() {
+    if !RUNNING.with(|c| c.get()) {
+        if let Some(ctx) = canvas_ctx() {
+            paint_static(&ctx, 280.0);
+        }
+    }
+}
+
+fn active_progress_frac() -> f64 {
+    crate::state::with(|s| {
+        if crate::state::active_source(s) == "sendspin" {
+            s.sendspin_status
+                .as_ref()
+                .filter(|st| st.duration_ms > 0)
+                .map(|st| (st.position_ms as f64 / st.duration_ms as f64).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        } else {
+            s.spotify_status
+                .as_ref()
+                .filter(|st| st.duration_ms > 0)
+                .map(|st| (st.position_ms as f64 / st.duration_ms as f64).clamp(0.0, 1.0))
+                .unwrap_or(0.0)
+        }
+    })
+}
+
 /// Paint one static frame: faint full track + the progress arc, no rays. Used at
 /// mount, under reduced motion, and when parked.
 fn paint_static(ctx: &CanvasRenderingContext2d, size: f64) {
@@ -181,13 +284,7 @@ fn paint_static(ctx: &CanvasRenderingContext2d, size: f64) {
     ctx.stroke();
 
     // Progress arc from 12 o'clock.
-    let frac = crate::state::with(|s| {
-        s.spotify_status
-            .as_ref()
-            .filter(|st| st.duration_ms > 0)
-            .map(|st| (st.position_ms as f64 / st.duration_ms as f64).clamp(0.0, 1.0))
-            .unwrap_or(0.0)
-    });
+    let frac = active_progress_frac();
     if frac > 0.0 {
         let start = -std::f64::consts::FRAC_PI_2;
         ctx.set_stroke_style_str(&super::rgb_str(ar, ag, ab));
@@ -241,8 +338,18 @@ fn now_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn active_canvas_id() -> &'static str {
+    let is_sendspin = crate::state::with(|s| crate::state::active_source(s) == "sendspin");
+    if is_sendspin {
+        "ss-ovation-canvas"
+    } else {
+        "ovation-canvas"
+    }
+}
+
 fn canvas_ctx() -> Option<CanvasRenderingContext2d> {
-    let canvas = crate::dom::get_el("ovation-canvas")?;
+    let canvas =
+        crate::dom::get_el(active_canvas_id()).or_else(|| crate::dom::get_el("ovation-canvas"))?;
     let canvas = canvas.dyn_ref::<web_sys::HtmlCanvasElement>()?;
     let dpr = crate::dom::window().device_pixel_ratio().clamp(1.0, 2.0);
     let ctx = canvas.get_context("2d").ok()??;

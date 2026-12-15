@@ -177,13 +177,88 @@ fn apply_progress(st: &SendspinStatus) {
         } else {
             0
         };
+        let valuetext = format!("{} of {}", format_time(st.position_ms), dur_label);
         dom::set_attr(&track, "aria-valuenow", &pct.to_string());
-        dom::set_attr(
-            &track,
-            "aria-valuetext",
-            &format!("{} of {}", format_time(st.position_ms), dur_label),
-        );
+        dom::set_attr(&track, "aria-valuetext", &valuetext);
+        if let Some(overlay) = dom::get_el("ss-seek-overlay") {
+            dom::set_style(
+                &overlay,
+                "cursor",
+                if can_seek { "pointer" } else { "default" },
+            );
+            dom::set_attr(&overlay, "aria-valuenow", &pct.to_string());
+            dom::set_attr(&overlay, "aria-valuetext", &valuetext);
+        }
     }
+    crate::graphics::ovation::repaint_static();
+}
+
+/// Wire the Sendspin Ovation ring seek overlay (`#ss-seek-overlay`) for pointer
+/// click and arrow-key seeking when Music Assistant reports seek support.
+fn wire_seek_overlay() {
+    let Some(overlay) = dom::get_el("ss-seek-overlay") else {
+        return;
+    };
+
+    {
+        let cb = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
+            let (can_seek, duration) = crate::state::with(|s| {
+                s.sendspin_status
+                    .as_ref()
+                    .map(|st| {
+                        (
+                            st.duration_ms > 0 && st.supported_commands.iter().any(|c| c == "seek"),
+                            st.duration_ms,
+                        )
+                    })
+                    .unwrap_or((false, 0))
+            });
+            if !can_seek {
+                return;
+            }
+            if let Some(o) = dom::get_el("ss-seek-overlay") {
+                let rect = o.get_bounding_client_rect();
+                if rect.width() > 0.0 {
+                    let pct = ((e.client_x() as f64 - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let pos = (pct * duration as f64) as u32;
+                    send_action(SendspinAction::Seek { position_ms: pos });
+                }
+            }
+        }) as Box<dyn FnMut(_)>);
+        overlay
+            .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())
+            .ok();
+        cb.forget();
+    }
+
+    dom::on_keydown(&overlay, |e: web_sys::KeyboardEvent| {
+        let (can_seek, pos, dur) = crate::state::with(|s| {
+            s.sendspin_status
+                .as_ref()
+                .map(|st| {
+                    (
+                        st.duration_ms > 0 && st.supported_commands.iter().any(|c| c == "seek"),
+                        st.position_ms,
+                        st.duration_ms,
+                    )
+                })
+                .unwrap_or((false, 0, 0))
+        });
+        if !can_seek {
+            return;
+        }
+        let target = match e.key().as_str() {
+            "ArrowRight" | "ArrowUp" => seek_step_ms(pos, dur, 5),
+            "ArrowLeft" | "ArrowDown" => seek_step_ms(pos, dur, -5),
+            "Home" => 0,
+            "End" => dur,
+            _ => return,
+        };
+        e.prevent_default();
+        send_action(SendspinAction::Seek {
+            position_ms: target,
+        });
+    });
 }
 
 fn send_action(action: SendspinAction) {
@@ -200,30 +275,9 @@ pub fn render(container: &web_sys::Element) {
     dom::set_class(&card, "card glass-card sp-card");
     card.set_id("sendspin-card");
 
-    // ── Circular artwork hero (with gold sync-ring fallback disc) ──
-    let art_wrap = dom::el("div", "ss-art-wrap", None);
-    let disc = dom::el("div", "ss-art-disc", Some("\u{25CE}"));
-    disc.set_id("ss-art-disc");
-    dom::set_attr(&disc, "aria-hidden", "true");
-    dom::append(&art_wrap, &disc);
-
-    let img = dom::create_el("img");
-    img.set_id("ss-art-img");
-    dom::set_class(&img, "ss-art-img");
-    dom::set_attr(&img, "alt", "Album artwork");
-    dom::set_style(&img, "display", "none");
-    {
-        let onerr = Closure::wrap(Box::new(|_: web_sys::Event| {
-            if let Some(el) = dom::get_el("ss-art-img") {
-                dom::set_style(&el, "display", "none");
-            }
-        }) as Box<dyn FnMut(_)>);
-        img.add_event_listener_with_callback("error", onerr.as_ref().unchecked_ref())
-            .ok();
-        onerr.forget();
-    }
-    dom::append(&art_wrap, &img);
-    dom::append(&card, &art_wrap);
+    // ── Ovation Bloom hero: circular album art + gold progress arc + audio-reactive rays ──
+    crate::graphics::ovation::render_sendspin(&card);
+    wire_seek_overlay();
 
     // ── Track metadata ──
     let meta = dom::create_div();

@@ -613,7 +613,7 @@ fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpStreamCo
                 return None;
             }
             let lo = min_bp.max(2);
-            let hi = max_bp.min(53);
+            let hi = max_bp.min(76);
             if lo > hi {
                 return None;
             }

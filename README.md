@@ -15,6 +15,8 @@
 
 <p align="center"><b>Community firmware for the Harman Kardon Invoke smart speaker.</b></p>
 
+**FORK NOTE: This is a fork of the original ScottNorton Encore project. It houses modifications that I have made for my own personal fork of the firmware. I will be submitting features to be pulled into the main repo for review and induction into being officially supported!- Coasterfreak212**
+
 The Invoke was a Cortana speaker sold by Harman Kardon starting in 2017. Microsoft retired
 Cortana in January 2021 and a final OTA update reduced the speaker to basic Bluetooth. The
 hardware underneath is still good: three drivers, a 7-microphone array, a SHARC DSP, and a

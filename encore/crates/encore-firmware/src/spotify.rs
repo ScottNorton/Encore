@@ -85,6 +85,8 @@ pub struct SpotifySubsystem {
     ws_tx: Option<broadcast::Sender<String>>,
     suspend_rx: Option<watch::Receiver<bool>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    /// Notifies main.rs when Spotify starts playing so other music sources pause.
+    source_started_tx: Option<mpsc::Sender<&'static str>>,
 }
 
 impl SpotifySubsystem {
@@ -101,6 +103,7 @@ impl SpotifySubsystem {
             ws_tx,
             suspend_rx: None,
             group_cmd_tx: None,
+            source_started_tx: None,
         }
     }
 
@@ -112,6 +115,11 @@ impl SpotifySubsystem {
     /// Set the group command channel for notifying the group subsystem.
     pub fn set_group_tx(&mut self, tx: mpsc::Sender<crate::group::GroupCmd>) {
         self.group_cmd_tx = Some(tx);
+    }
+
+    /// Set the source-arbitration channel to pause other music sources on playback start.
+    pub fn set_source_started_tx(&mut self, tx: mpsc::Sender<&'static str>) {
+        self.source_started_tx = Some(tx);
     }
 }
 
@@ -328,7 +336,14 @@ impl Subsystem for SpotifySubsystem {
                     event = events.recv() => {
                         match event {
                             Some(event) => {
-                                handle_player_event(&event, &ctx, &mut play_state, &ws_tx, &group_cmd_tx);
+                                handle_player_event(
+                                    &event,
+                                    &ctx,
+                                    &mut play_state,
+                                    &ws_tx,
+                                    &group_cmd_tx,
+                                    &self.source_started_tx,
+                                );
                             }
                             None => {
                                 info!("Spotify: event channel closed");
@@ -482,6 +497,7 @@ fn handle_player_event(
     state: &mut SpotifyPlayState,
     ws_tx: &Option<broadcast::Sender<String>>,
     group_cmd_tx: &Option<mpsc::Sender<crate::group::GroupCmd>>,
+    source_started_tx: &Option<mpsc::Sender<&'static str>>,
 ) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -548,6 +564,9 @@ fn handle_player_event(
                     let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStarted {
                         source: "spotify".into(),
                     });
+                }
+                if let Some(ref tx) = source_started_tx {
+                    let _ = tx.try_send("spotify");
                 }
             }
             ctx.health.beat(now);

@@ -928,21 +928,10 @@ impl Subsystem for AudioSubsystem {
                             if let Err(e) = dsp.set_mic_mute(muted) {
                                 warn!("Audio: DSP mic mute failed: {}", e);
                             }
-                            // Mirror stock's "microphone:mute" UI state on the ring: hold the
-                            // mic-off animation while muted, clear it on unmute. Covers both
-                            // the hardware mic button and the dashboard toggle (both land here).
+                            // Notify LED subsystem of mic-mute state so it holds the red
+                            // mic-off indicator and preserves it across voice interactions.
                             if let Some(ref led) = self.led_tx {
-                                let cmd = if muted {
-                                    crate::led::LedCmd::PlayBin {
-                                        name: "L_301_d_micoff".into(),
-                                        repeat: true,
-                                    }
-                                } else {
-                                    crate::led::LedCmd::Animate(
-                                        encore_common::protocol::LedAnimation::Off,
-                                    )
-                                };
-                                let _ = led.try_send(cmd);
+                                let _ = led.try_send(crate::led::LedCmd::SetMicMuted(muted));
                             }
                             self.broadcast_dsp();
                             ctx.health.inc_msg();
@@ -1455,10 +1444,12 @@ fn mixer_thread(
             *s = 0;
         }
 
-        // Duck music under the voice/TTS source (wires the tts_duck_percent setting).
-        let voice_active = sources
-            .iter()
-            .any(|s| s.is_voice() && s.is_active() && s.available() >= samples_per_period);
+        // Duck music under the voice/TTS source (both while listening after
+        // wake word / PTT and while TTS audio is playing).
+        let voice_active = sources.iter().any(|s| {
+            s.is_voice()
+                && (s.is_duck_requested() || (s.is_active() && s.available() >= samples_per_period))
+        });
         let duck = duck_percent.load(Ordering::Relaxed).min(100) as u32;
         let duck_q16 = crate::audio::mixer::GAIN_UNITY * (100 - duck) / 100;
         // Ramp toward target each period (~0.5s full transition) so ducking is click-free.

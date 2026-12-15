@@ -12,6 +12,25 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.2` — 2026-12-14
+
+### Added
+- **Wyoming Voice Assistant & Cortana LED Ring** (`feat/voice-assistant-cortana`):
+  - Full hands-free Home Assistant Assist satellite pipeline (`run-pipeline` with `start_stage: "wake"`, `end_stage: "tts"`, `restart_on_end: true`) compatible with `openWakeWord` and `microWakeWord`.
+  - Automatic `_wyoming._tcp` mDNS discovery on port `10700` (live-updated when toggled in Settings).
+  - Four procedural 13-LED Cortana-style ring animations (`CortanaListening`, `CortanaThinking`, voice-reactive `CortanaSpeaking { level }`, and `CortanaError`) with safe fallback to stock `.bin` animations and live preview buttons on the Lights page.
+  - Automatic music ducking during listening and speaking, mic-mute red LED preservation, Push-to-Talk via hardware button or WebUI, and instant TTS interruption on button tap or Push-to-Talk.
+  - Optional pure-Rust **Local VAD Gate** (RMS energy detector with 500 ms pre-roll ring buffer and 1.5 s hangover) to reduce LAN traffic when silent.
+  - Live Wyoming status bar, Cortana LED toggle, Local VAD toggle, Listen Port, and Push-to-Talk button in Settings → Integrations.
+  - Documentation in [`docs/voice-assistant.md`](docs/voice-assistant.md) and [`README.md`](README.md).
+
+### Fixed
+- **Wyoming TTS / `assist_satellite.announce` Reliability**:
+  - Moved `read_event` into a dedicated background reader task so `tokio::select!` never cancels mid-frame reads during binary PCM payloads (`read error: read header`).
+  - Added an unbounded TTS playback queue paced into `MixerSlot` with 512-sample mixer period tail padding so long TTS responses and announcements never truncate or hang before sending `played`.
+
+---
+
 ## `0.1.0-cf.1` — 2026-12-14
 
 Base: `ScottNorton/Encore@6b710a8` (`0.1.0`)

@@ -23,6 +23,22 @@ pub enum LedCmd {
     SetVolume(u8),
     /// Play a stock .bin animation file by name.
     PlayBin { name: String, repeat: bool },
+    /// Play a stock .bin animation if `name` is non-empty and present in
+    /// `/usr/share/lights/`, otherwise play `fallback` programmatically.
+    /// Always broadcasts `fallback` to the WebUI so the live ring preview stays synced.
+    PlayBinOrFallback {
+        name: String,
+        repeat: bool,
+        fallback: LedAnimation,
+    },
+    /// Update the speech envelope level (0..=100) while `CortanaSpeaking` is active,
+    /// without resetting frame phase or spamming logs.
+    UpdateSpeakingLevel(u8),
+    /// Track hardware/dashboard mic-mute state so the red mic-off indicator
+    /// is preserved after voice interactions finish.
+    SetMicMuted(bool),
+    /// End a voice animation cleanly, restoring mic-muted red if muted or Off otherwise.
+    VoiceDone,
     /// Signal that all subsystems are ready (triggers boot-complete surge).
     BootComplete,
     /// Signal boot complete in safe mode (amber/blue surge then SafeMode animation).
@@ -199,6 +215,7 @@ impl Subsystem for LedSubsystem {
         let mut vol_arc_countdown: u32 = 0;
         let mut is_first_frame: bool = true;
         let mut bin_playback: Option<BinPlayer> = None;
+        let mut mic_muted: bool = false;
         let mut ticker = interval(FRAME_INTERVAL);
 
         loop {
@@ -366,6 +383,100 @@ impl Subsystem for LedSubsystem {
                                 });
                             } else {
                                 info!("LED: animation '{}' not found in cache", name);
+                            }
+                        }
+                        Some(LedCmd::PlayBinOrFallback {
+                            name,
+                            repeat,
+                            fallback,
+                        }) => {
+                            self.broadcast_led(&fallback);
+                            vol_arc_countdown = 0;
+                            if !name.is_empty() {
+                                if let Some(frames) = cache.get(&name) {
+                                    info!(
+                                        "LED: playing stock {} ({} frames, repeat={})",
+                                        name,
+                                        frames.len(),
+                                        repeat
+                                    );
+                                    bin_playback = Some(BinPlayer {
+                                        frames: frames.clone(),
+                                        position: 0,
+                                        repeat,
+                                        is_first_batch: true,
+                                    });
+                                    continue;
+                                }
+                                debug!(
+                                    "LED: '{}' not in cache, falling back to {:?}",
+                                    name, fallback
+                                );
+                            }
+                            bin_playback = None;
+                            animation = fallback;
+                            frame_num = 0;
+                            is_first_frame = true;
+                        }
+                        Some(LedCmd::UpdateSpeakingLevel(level)) => {
+                            if let LedAnimation::CortanaSpeaking {
+                                level: ref mut cur,
+                            } = animation
+                            {
+                                *cur = level.min(100);
+                            }
+                        }
+                        Some(LedCmd::SetMicMuted(muted)) => {
+                            mic_muted = muted;
+                            vol_arc_countdown = 0;
+                            if muted {
+                                let fallback = LedAnimation::Solid { r: 181, g: 3, b: 3 };
+                                self.broadcast_led(&fallback);
+                                if let Some(frames) = cache.get("L_301_d_micoff") {
+                                    bin_playback = Some(BinPlayer {
+                                        frames: frames.clone(),
+                                        position: 0,
+                                        repeat: true,
+                                        is_first_batch: true,
+                                    });
+                                } else {
+                                    bin_playback = None;
+                                    animation = fallback;
+                                    frame_num = 0;
+                                    is_first_frame = true;
+                                }
+                            } else {
+                                bin_playback = None;
+                                animation = LedAnimation::Off;
+                                frame_num = 0;
+                                is_first_frame = true;
+                                self.broadcast_led(&animation);
+                            }
+                        }
+                        Some(LedCmd::VoiceDone) => {
+                            vol_arc_countdown = 0;
+                            if mic_muted {
+                                let fallback = LedAnimation::Solid { r: 181, g: 3, b: 3 };
+                                self.broadcast_led(&fallback);
+                                if let Some(frames) = cache.get("L_301_d_micoff") {
+                                    bin_playback = Some(BinPlayer {
+                                        frames: frames.clone(),
+                                        position: 0,
+                                        repeat: true,
+                                        is_first_batch: true,
+                                    });
+                                } else {
+                                    bin_playback = None;
+                                    animation = fallback;
+                                    frame_num = 0;
+                                    is_first_frame = true;
+                                }
+                            } else {
+                                bin_playback = None;
+                                animation = LedAnimation::Off;
+                                frame_num = 0;
+                                is_first_frame = true;
+                                self.broadcast_led(&animation);
                             }
                         }
                         Some(LedCmd::SetVolStep(step)) => {
@@ -624,6 +735,95 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
                 frame[12 * 3 + 1] = scale_byte(96, s);
                 frame[12 * 3 + 2] = scale_byte(255, s);
             }
+        }
+
+        LedAnimation::CortanaListening => {
+            // Iconic Cortana electric cyan/azure breathing halo + bright pulsing center.
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let breath = ((t_ms / 1800.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let wave_phase = (t_ms / 2400.0) * std::f32::consts::TAU;
+            for i in 0..12usize {
+                let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
+                let shimmer = (angle - wave_phase).sin() * 0.12 + 0.88;
+                let intensity = scale * (0.48 + 0.52 * breath) * shimmer;
+                frame[i * 3] = scale_byte(12, intensity);
+                frame[i * 3 + 1] = scale_byte(195, intensity);
+                frame[i * 3 + 2] = scale_byte(255, intensity);
+            }
+            let c_breath = ((t_ms / 1200.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            frame[12 * 3] = scale_byte((50.0 + 90.0 * c_breath) as u8, scale);
+            frame[12 * 3 + 1] = scale_byte((205.0 + 45.0 * c_breath) as u8, scale);
+            frame[12 * 3 + 2] = scale_byte(255, scale);
+        }
+
+        LedAnimation::CortanaThinking => {
+            // Signature Cortana dual-arc orbital spin in cyan/cobalt.
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let pos = (t_ms / 800.0 * 12.0) % 12.0;
+            let opp = (pos + 6.0) % 12.0;
+            for i in 0..12usize {
+                let fi = i as f32;
+                let d1 = {
+                    let d = (fi - pos).rem_euclid(12.0);
+                    d.min(12.0 - d)
+                };
+                let d2 = {
+                    let d = (fi - opp).rem_euclid(12.0);
+                    d.min(12.0 - d)
+                };
+                let d = d1.min(d2);
+                let arc = (1.0 - d / 2.8).max(0.0);
+                let intensity = 0.16 + 0.84 * arc * arc;
+                frame[i * 3] = scale_byte((8.0 + 42.0 * arc) as u8, scale);
+                frame[i * 3 + 1] = scale_byte((40.0 + 185.0 * intensity) as u8, scale);
+                frame[i * 3 + 2] = scale_byte((145.0 + 110.0 * intensity) as u8, scale);
+            }
+            let core = ((t_ms / 900.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            frame[12 * 3] = scale_byte((10.0 + 35.0 * core) as u8, scale);
+            frame[12 * 3 + 1] = scale_byte((110.0 + 110.0 * core) as u8, scale);
+            frame[12 * 3 + 2] = scale_byte((200.0 + 55.0 * core) as u8, scale);
+        }
+
+        LedAnimation::CortanaSpeaking { level } => {
+            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level.
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let env = (*level as f32 / 100.0).clamp(0.0, 1.0);
+            let idle_wave = ((t_ms / 750.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let energy = (env * 0.85 + idle_wave * 0.25).clamp(0.15, 1.0);
+            let spin = (t_ms / 1400.0) * std::f32::consts::TAU;
+            for i in 0..12usize {
+                let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
+                let lobe = (2.0 * angle + spin).sin() * 0.18 + 0.82;
+                let v = (energy * lobe).clamp(0.0, 1.0);
+                frame[i * 3] = scale_byte((20.0 + 140.0 * v * v) as u8, scale);
+                frame[i * 3 + 1] = scale_byte((130.0 + 120.0 * v) as u8, scale);
+                frame[i * 3 + 2] = scale_byte(255, scale);
+            }
+            frame[12 * 3] = scale_byte((80.0 + 165.0 * energy) as u8, scale);
+            frame[12 * 3 + 1] = scale_byte((215.0 + 40.0 * energy) as u8, scale);
+            frame[12 * 3 + 2] = scale_byte(255, scale);
+        }
+
+        LedAnimation::CortanaError => {
+            // Warm coral/violet double pulse over 900ms.
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let phase = (t_ms % 900.0) / 900.0;
+            let pulse = if phase < 0.22 {
+                (phase / 0.22 * std::f32::consts::PI).sin()
+            } else if (0.32..0.54).contains(&phase) {
+                ((phase - 0.32) / 0.22 * std::f32::consts::PI).sin()
+            } else {
+                0.08
+            };
+            let s = scale * pulse;
+            for i in 0..12usize {
+                frame[i * 3] = scale_byte(255, s);
+                frame[i * 3 + 1] = scale_byte(70, s);
+                frame[i * 3 + 2] = scale_byte(95, s);
+            }
+            frame[12 * 3] = scale_byte(170, s);
+            frame[12 * 3 + 1] = scale_byte(40, s);
+            frame[12 * 3 + 2] = scale_byte(225, s);
         }
 
         LedAnimation::Custom { ref frames } => {

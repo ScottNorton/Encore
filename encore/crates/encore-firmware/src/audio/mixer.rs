@@ -32,6 +32,8 @@ pub struct MixerSlot {
     gain: AtomicU32,
     /// Marks the voice/TTS slot: it is never ducked, and its activity ducks others.
     is_voice: AtomicBool,
+    /// Explicit duck request (e.g. while listening after wake word / PTT, before TTS starts).
+    duck_requested: AtomicBool,
 }
 
 // Safety: SPSC discipline — producer and consumer access disjoint regions,
@@ -48,6 +50,7 @@ impl MixerSlot {
             active: AtomicBool::new(false),
             gain: AtomicU32::new(GAIN_UNITY),
             is_voice: AtomicBool::new(false),
+            duck_requested: AtomicBool::new(false),
         })
     }
 
@@ -156,6 +159,16 @@ impl MixerSlot {
     /// Whether this slot is the voice/TTS source.
     pub fn is_voice(&self) -> bool {
         self.is_voice.load(Ordering::Relaxed)
+    }
+
+    /// Request ducking of non-voice slots (e.g. while listening for a voice command).
+    pub fn set_duck_requested(&self, duck: bool) {
+        self.duck_requested.store(duck, Ordering::Release);
+    }
+
+    /// Whether this slot is currently requesting ducking of other sources.
+    pub fn is_duck_requested(&self) -> bool {
+        self.duck_requested.load(Ordering::Acquire)
     }
 
     /// Clear the buffer and reset positions.

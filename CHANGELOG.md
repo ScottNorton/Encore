@@ -12,6 +12,14 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.11` — 2026-12-16
+
+### Added
+- **Wyoming Multi-Turn Follow-Up Listening** (`feat/voice-assistant-cortana`):
+  - Handled Home Assistant `run-pipeline` requests with `start_stage: "asr"` (used by `continue_conversation` and `assist_satellite.ask_question`) by immediately entering `listening`, lighting `CortanaListening`, ducking music, arming the 20 s watchdog, and streaming mic audio (`audio-start`) without requiring a wake word, then re-arming the hands-free wake-word pipeline afterward.
+
+---
+
 ## `0.1.0-cf.10` — 2026-12-16
 
 ### Added

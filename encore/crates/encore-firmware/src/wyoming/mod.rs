@@ -539,6 +539,10 @@ struct Session {
     phase_deadline: Option<Instant>,
     /// Shared flag set while TTS or a timer alert is active.
     interruptible: Arc<std::sync::atomic::AtomicBool>,
+    /// True while a synthesized timer alert chime is looping on `self.slot`.
+    timer_chime_active: bool,
+    /// Auto-stop deadline for an unattended timer alert (60 s).
+    timer_deadline: Option<Instant>,
     /// Local VAD state (used only when `local_vad == true`).
     vad: LocalVad,
 }
@@ -586,7 +590,35 @@ impl Session {
             error_clear_at: None,
             phase_deadline: None,
             interruptible,
+            timer_chime_active: false,
+            timer_deadline: None,
             vad: LocalVad::new(),
+        }
+    }
+
+    fn start_timer_chime(&mut self) {
+        self.timer_chime_active = true;
+        self.timer_deadline = Some(Instant::now() + Duration::from_secs(60));
+        self.slot.set_active(true);
+        self.slot.set_duck_requested(true);
+        if !self.tts_active {
+            self.tts_queue.clear();
+            self.tts_queue.extend(generate_timer_chime_cycle());
+            self.pump_tts();
+        }
+    }
+
+    fn stop_timer_chime(&mut self) {
+        if !self.timer_chime_active {
+            return;
+        }
+        self.timer_chime_active = false;
+        self.timer_deadline = None;
+        if !self.tts_active {
+            self.tts_queue.clear();
+            self.slot.clear();
+            self.slot.set_active(false);
+            self.slot.set_duck_requested(false);
         }
     }
 
@@ -904,6 +936,9 @@ impl Session {
                     if let Some(cmd) = cmd {
                         match cmd {
                             WyomingCmd::Trigger => {
+                                if self.timer_chime_active {
+                                    self.stop_timer_chime();
+                                }
                                 if self.tts_active {
                                     info!("Wyoming: TTS interrupted by Push-to-Talk");
                                     self.finish_tts(writer).await;
@@ -919,6 +954,7 @@ impl Session {
                                     self.finish_tts(writer).await;
                                 } else if self.phase == "timer" {
                                     info!("Wyoming: timer alert cancelled by button");
+                                    self.stop_timer_chime();
                                     self.phase = "idle".to_string();
                                     self.send_led(LedCmd::VoiceDone);
                                     self.broadcast_status(true);
@@ -952,6 +988,24 @@ impl Session {
                         // so any tail < 512 samples will never be consumed.
                         if self.tts_eof && self.tts_queue.is_empty() && self.slot.available() < 512 {
                             self.finish_tts(writer).await;
+                        }
+                    } else if self.timer_chime_active {
+                        if let Some(deadline) = self.timer_deadline {
+                            if Instant::now() >= deadline {
+                                info!("Wyoming: timer alert auto-stopped after 60s");
+                                self.stop_timer_chime();
+                                if self.phase == "timer" {
+                                    self.phase = "idle".to_string();
+                                    self.send_led(LedCmd::VoiceDone);
+                                    self.broadcast_status(true);
+                                }
+                            } else {
+                                // Keep at least ~100ms queued so the chime loops gaplessly.
+                                if self.tts_queue.len() < 9600 {
+                                    self.tts_queue.extend(generate_timer_chime_cycle());
+                                }
+                                self.pump_tts();
+                            }
                         }
                     }
                     if let Some(clear_at) = self.error_clear_at {
@@ -1108,6 +1162,7 @@ impl Session {
                     width * 8,
                     channels
                 );
+                self.stop_timer_chime();
                 self.muted = true;
                 self.error_clear_at = None;
                 self.phase = "speaking".to_string();
@@ -1154,14 +1209,16 @@ impl Session {
             }
 
             "timer-finished" => {
-                info!("Wyoming: timer finished");
+                info!("Wyoming: timer finished — starting audible chime");
                 self.phase = "timer".to_string();
+                self.start_timer_chime();
                 self.send_voice_led("L_112_c_timer", true, LedAnimation::CortanaError);
                 self.broadcast_status(true);
             }
 
             "timer-cancelled" => {
                 debug!("Wyoming: timer cancelled");
+                self.stop_timer_chime();
                 if self.phase == "timer" {
                     self.phase = "idle".to_string();
                     self.send_led(LedCmd::VoiceDone);
@@ -1337,6 +1394,41 @@ impl Session {
     }
 }
 
+/// Synthesize one 1.5-second stereo 48 kHz S32_LE timer chime cycle:
+/// three warm ascending notes (C5 → E5 → G5, 120 ms each with smooth attack,
+/// exponential decay, and a soft second harmonic) followed by 1.14 s of silence.
+#[cfg(target_os = "linux")]
+fn generate_timer_chime_cycle() -> Vec<i32> {
+    const RATE: usize = MIXER_RATE as usize;
+    const CYCLE_FRAMES: usize = RATE * 3 / 2; // 1.5 s = 72,000 stereo frames
+    const NOTE_FRAMES: usize = RATE * 12 / 100; // 120 ms = 5,760 frames per note
+    const ATTACK_FRAMES: usize = RATE * 6 / 1000; // 6 ms linear fade-in
+    const NOTES_HZ: [f64; 3] = [523.25, 659.25, 783.99]; // C5, E5, G5
+                                                         // Comfortable ~35% full-scale S32_LE amplitude (matches S16 << 16 mixer scale)
+    const AMP: f64 = 0.35 * 32767.0 * 65536.0;
+
+    let mut out = vec![0i32; CYCLE_FRAMES * 2];
+    for (idx, &freq) in NOTES_HZ.iter().enumerate() {
+        let start = idx * NOTE_FRAMES;
+        for i in 0..NOTE_FRAMES {
+            let t = i as f64 / RATE as f64;
+            let attack = if i < ATTACK_FRAMES {
+                i as f64 / ATTACK_FRAMES as f64
+            } else {
+                1.0
+            };
+            let decay = (-t * 14.0).exp();
+            let wave = (2.0 * std::f64::consts::PI * freq * t).sin()
+                + 0.20 * (2.0 * std::f64::consts::PI * freq * 2.0 * t).sin();
+            let sample = (wave * (1.0 / 1.2) * attack * decay * AMP) as i32;
+            let pos = (start + i) * 2;
+            out[pos] = sample;
+            out[pos + 1] = sample;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,5 +1488,23 @@ mod tests {
         assert_eq!(out_stereo.len(), 4);
         assert_eq!(out_stereo[0], 1000 << 16);
         assert_eq!(out_stereo[1], (-1000) << 16);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generate_timer_chime_cycle_produces_expected_stereo_length_and_signal() {
+        let cycle = generate_timer_chime_cycle();
+        // 1.5 s at 48 kHz stereo = 144,000 i32 samples
+        assert_eq!(cycle.len(), 48000 * 3);
+        // Active note region (first 360 ms) has non-zero L/R-matched signal
+        let peak = cycle[..48000 * 36 / 100 * 2]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 100_000_000, "chime should be clearly audible");
+        assert_eq!(cycle[200], cycle[201]);
+        // Trailing silence region is zeroed
+        assert!(cycle[48000 * 2..].iter().all(|&s| s == 0));
     }
 }

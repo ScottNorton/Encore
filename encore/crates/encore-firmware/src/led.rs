@@ -71,6 +71,21 @@ struct AnimationCache {
     files: HashMap<String, Vec<[u8; LED_FRAME_SIZE]>>,
 }
 
+/// Brightness scale applied to persistent looping `.bin` animations (such as
+/// `L_301_d_micoff` while the mic is muted). Running all 13 LEDs continuously
+/// at stock brightness (~71-100% PWM) heats the top PCB beneath the capacitive
+/// touch dome and causes the MSP430 MCU to fire phantom touch events.
+const PERSISTENT_BIN_THERMAL_SCALE: f32 = 0.35;
+
+/// Scale every RGB byte in a raw LED frame by `scale` (0.0..=1.0).
+fn scale_bin_frame(frame: &[u8; LED_FRAME_SIZE], scale: f32) -> [u8; LED_FRAME_SIZE] {
+    let mut out = [0u8; LED_FRAME_SIZE];
+    for (dst, &src) in out.iter_mut().zip(frame.iter()) {
+        *dst = scale_byte(src, scale);
+    }
+    out
+}
+
 impl AnimationCache {
     fn load(dir: &Path) -> Self {
         let mut files = HashMap::new();
@@ -401,13 +416,37 @@ impl Subsystem for LedSubsystem {
                         }
                         Some(LedCmd::PlayBin { name, repeat }) => {
                             if let Some(frames) = cache.get(&name) {
-                                info!("LED: playing {} ({} frames, repeat={})", name, frames.len(), repeat);
+                                info!(
+                                    "LED: playing {} ({} frames, repeat={})",
+                                    name,
+                                    frames.len(),
+                                    repeat
+                                );
+                                // Cap persistent looping .bin animations (e.g. L_301_d_micoff)
+                                // so sustained LED heat does not drift the capacitive touch dome
+                                // into firing phantom presses.
+                                let scaled_frames = if repeat {
+                                    frames
+                                        .iter()
+                                        .map(|f| scale_bin_frame(f, PERSISTENT_BIN_THERMAL_SCALE))
+                                        .collect()
+                                } else {
+                                    frames.clone()
+                                };
                                 bin_playback = Some(BinPlayer {
-                                    frames: frames.clone(),
+                                    frames: scaled_frames,
                                     position: 0,
                                     repeat,
                                     is_first_batch: true,
                                 });
+                            } else if name == "L_301_d_micoff" {
+                                // Fallback dim red indicator when stock .bin is absent.
+                                let fallback = LedAnimation::Solid { r: 64, g: 2, b: 2 };
+                                self.broadcast_led(&fallback);
+                                animation = fallback;
+                                frame_num = 0;
+                                bin_playback = None;
+                                is_first_frame = true;
                             } else {
                                 info!("LED: animation '{}' not found in cache", name);
                             }
@@ -1054,5 +1093,20 @@ mod tests {
         // At full volume + full brightness, the first ring LED carries the red color.
         let frame = render_frame(&LedAnimation::VolumeArc { level: 100 }, 0, 100);
         assert_eq!((frame[0], frame[1], frame[2]), volume_color(100));
+    }
+
+    #[test]
+    fn scale_bin_frame_caps_persistent_micoff_brightness() {
+        // Stock L_301_d_micoff uses (0xB5, 0x03, 0x03) across all 13 LEDs.
+        let mut frame = [0u8; LED_FRAME_SIZE];
+        for i in 0..LED_COUNT {
+            frame[i * 3] = 0xB5;
+            frame[i * 3 + 1] = 0x03;
+            frame[i * 3 + 2] = 0x03;
+        }
+        let scaled = scale_bin_frame(&frame, PERSISTENT_BIN_THERMAL_SCALE);
+        assert!(scaled[0] > 0 && scaled[0] <= 64);
+        assert_eq!(scaled[0], scale_byte(0xB5, PERSISTENT_BIN_THERMAL_SCALE));
+        assert_eq!(scaled[1], scale_byte(0x03, PERSISTENT_BIN_THERMAL_SCALE));
     }
 }

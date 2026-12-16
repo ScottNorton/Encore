@@ -12,6 +12,21 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.9` — 2026-12-16
+
+### Added
+- **Voice Assistant Timer Audible Chime** (`feat/voice-assistant-cortana`):
+  - Synthesizes a warm 3-note ascending chime (`C5 → E5 → G5`, 1.5 s loop) through the Wyoming mixer slot when `timer-finished` fires, ducking active music, stopping immediately on tap / PTT / TTS / `timer-cancelled`, and auto-stopping after 60 s if unattended.
+
+### Fixed
+- **Mute Red LED Thermal Cap** (`fix/mute-led-thermal-cap`):
+  - Capped persistent looping `.bin` animations (such as `L_301_d_micoff` when the mic is muted) to **35% PWM** to prevent top-PCB heating from triggering phantom capacitive touches, with a dim red (`#400202`) fallback if `L_301_d_micoff` is not cached.
+- **WebUI Health Panel & Logs Page** (`fix/webui-logs-and-health`):
+  - Fixed the **Health** panel (`panels/health.rs` + `ws.rs`) so subsystem rows render immediately on mount and live-update whenever `SubsystemStatus` arrives over WebSocket.
+  - Fixed the **Logs** page (`pages/logs.rs`) so it renders directly on mount, checks `resp.ok()`, only latches `HISTORY_LOADED` after a successful load (auto-retrying on transient failures), and adds a **Refresh** button next to **Clear**.
+
+---
+
 ## `0.1.0-cf.8` — 2026-12-15
 
 ### Fixed (Backported from Upstream Community PRs)

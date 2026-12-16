@@ -1237,7 +1237,42 @@ impl Session {
                     .get("end_stage")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
-                debug!("Wyoming: pipeline {} -> {}", start, end);
+                let restart_on_end = event
+                    .data
+                    .get("restart_on_end")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                info!(
+                    "Wyoming: HA requested pipeline {} -> {} (restart_on_end={})",
+                    start, end, restart_on_end
+                );
+                // Multi-turn follow-up (`continue_conversation` / `assist_satellite.ask_question`):
+                // Home Assistant sends `run-pipeline` with `start_stage: "asr"` right after
+                // `played` to listen for the user's reply without requiring a wake word.
+                if start == "asr" {
+                    self.stop_timer_chime();
+                    self.muted = false;
+                    self.streaming = true;
+                    // Re-arm hands-free wake-word pipeline after this follow-up turn ends
+                    // unless HA explicitly requested `restart_on_end: true`.
+                    self.ptt_active = !restart_on_end;
+                    self.error_clear_at = None;
+                    self.phase = "listening".to_string();
+                    self.phase_deadline = Some(Instant::now() + Duration::from_secs(20));
+                    self.slot.set_duck_requested(true);
+                    self.send_voice_cmd(VoiceCmd::PipelineStarted);
+                    self.send_voice_led("L_101_c_listening", true, LedAnimation::CortanaListening);
+                    self.broadcast_status(true);
+                    let audio_start = WyomingEvent::new(
+                        "audio-start",
+                        json!({
+                            "rate": MIC_RATE,
+                            "width": MIC_WIDTH,
+                            "channels": MIC_CHANNELS,
+                        }),
+                    );
+                    write_event(writer, &audio_start).await?;
+                }
             }
 
             "ping" => {

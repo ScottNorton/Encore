@@ -604,6 +604,19 @@ fn handle_file(file: web_sys::File) {
             return;
         }
 
+        let label = if endpoint == "/api/update" {
+            let detected = match JsFuture::from(file.array_buffer()).await {
+                Ok(buf) => {
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                    extract_encore_version(&bytes)
+                }
+                Err(_) => None,
+            };
+            format_encore_upload_label(encore_common::VERSION, detected.as_deref())
+        } else {
+            label.to_string()
+        };
+
         let size_mb = size / (1024.0 * 1024.0);
         let warning = if endpoint == "/api/firmware/flash" {
             "This will flash the root filesystem and reboot."
@@ -618,7 +631,6 @@ fn handle_file(file: web_sys::File) {
         };
 
         let endpoint = endpoint.to_string();
-        let label = label.to_string();
 
         Modal::confirm(
             &msg,
@@ -813,5 +825,87 @@ fn reset_upload_ui() {
     set_progress(0);
     if let Some(fill) = dom::get_el("upload-fill") {
         dom::set_style(&fill, "background", "var(--accent)");
+    }
+}
+
+/// Scan an Encore ELF binary for its embedded `"version": "<semver>"` JSON entry
+/// (emitted by `encore/web/pkg/package.json` embedded inside `encore-firmware`).
+fn extract_encore_version(bytes: &[u8]) -> Option<String> {
+    const MARKER: &[u8] = b"\"version\": \"";
+    let mut pos = 0;
+    while pos + MARKER.len() < bytes.len() {
+        let rel = bytes[pos..]
+            .windows(MARKER.len())
+            .position(|w| w == MARKER)?;
+        let start = pos + rel + MARKER.len();
+        let max_end = (start + 48).min(bytes.len());
+        if let Some(end_rel) = bytes[start..max_end].iter().position(|&b| b == b'"') {
+            if let Ok(candidate) = std::str::from_utf8(&bytes[start..start + end_rel]) {
+                if is_semver_like(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        pos = start;
+    }
+    None
+}
+
+fn is_semver_like(s: &str) -> bool {
+    let core = s.split('-').next().unwrap_or("");
+    let mut parts = core.split('.');
+    let valid_core = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|x| x.is_ascii_digit())
+                && b.bytes().all(|x| x.is_ascii_digit())
+                && c.bytes().all(|x| x.is_ascii_digit())
+    );
+    valid_core
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+fn format_encore_upload_label(current: &str, target: Option<&str>) -> String {
+    match target {
+        Some(ver) if ver == current => format!("Encore v{} (reinstall)", ver),
+        Some(ver) => format!("Encore v{} \u{2192} v{}", current, ver),
+        None => "Encore binary".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_encore_version_finds_embedded_semver() {
+        let blob = b"\x7fELF...some binary...  \"version\": \"0.1.0-cf.9\",\n...tail";
+        assert_eq!(extract_encore_version(blob).as_deref(), Some("0.1.0-cf.9"));
+    }
+
+    #[test]
+    fn extract_encore_version_skips_non_semver_matches() {
+        let blob = b"\"version\": \"not-a-ver\" ... \"version\": \"1.2.3\"";
+        assert_eq!(extract_encore_version(blob).as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn format_encore_upload_label_handles_upgrade_reinstall_and_unknown() {
+        assert_eq!(
+            format_encore_upload_label("0.1.0-cf.8", Some("0.1.0-cf.9")),
+            "Encore v0.1.0-cf.8 \u{2192} v0.1.0-cf.9"
+        );
+        assert_eq!(
+            format_encore_upload_label("0.1.0-cf.9", Some("0.1.0-cf.9")),
+            "Encore v0.1.0-cf.9 (reinstall)"
+        );
+        assert_eq!(
+            format_encore_upload_label("0.1.0-cf.9", None),
+            "Encore binary"
+        );
     }
 }

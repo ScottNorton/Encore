@@ -242,10 +242,12 @@ impl Subsystem for LedSubsystem {
                         LedAnimation::CortanaListening
                             | LedAnimation::CortanaThinking
                             | LedAnimation::CortanaSpeaking { .. }
-                            | LedAnimation::CortanaError
                     ) {
                         cortana_touch_guard_until =
                             Some(std::time::Instant::now() + Duration::from_secs(5));
+                    } else if matches!(animation, LedAnimation::CortanaError) {
+                        // Allow immediate tap-to-dismiss on blinking timer/error alerts.
+                        cortana_touch_guard_until = None;
                     }
                     // Poll MCU events FIRST so volume changes affect this tick's frame.
                     if let Ok(mut mcu) = self.mcu.lock() {

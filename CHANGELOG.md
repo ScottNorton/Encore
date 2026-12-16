@@ -12,6 +12,18 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.10` — 2026-12-16
+
+### Added
+- **Firmware Updater Target Version Display** (`feat/update-page-target-version`):
+  - Scans selected `encore` ELF binaries in the browser before uploading and displays `Encore v<current> → v<target>` (or `Encore v<ver> (reinstall)`) in both the confirmation dialog and upload progress status.
+
+### Fixed
+- **Timer Alert Tap-to-Dismiss** (`feat/voice-assistant-cortana`):
+  - Excluded `LedAnimation::CortanaError` (blinking timer alert) from the 5-second capacitive touch thermal guard so tapping the top dome immediately silences a ringing timer.
+
+---
+
 ## `0.1.0-cf.9` — 2026-12-16
 
 ### Added

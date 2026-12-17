@@ -162,6 +162,7 @@ pub fn render(container: &web_sys::Element) {
     let subsystems = [
         "audio",
         "spotify",
+        "sendspin",
         "bluetooth",
         "wyoming",
         "network",

@@ -51,6 +51,13 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring",
 time = "0.3"
 # Already in the build through rcgen; used directly to read certificate dates.
 x509-parser = { version = "0.18", default-features = false }
+# Pure-Rust Noise KKpsk2_25519_ChaChaPoly_SHA256 primitives for Sendspin RC1
+# (all already present in Cargo.lock — zero new external crates).
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+curve25519-dalek = { version = "4.1", default-features = false }
+getrandom = "0.2"
 
 [profile.dev]
 panic = "unwind"

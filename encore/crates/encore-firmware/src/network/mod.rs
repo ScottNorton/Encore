@@ -45,6 +45,12 @@ pub enum NetworkCmd {
     /// removes the `_spotify-connect._tcp` advert entirely (follower disappears
     /// from the picker); `advertise=true` (re)advertises it under `name`.
     SetSpotifyZone { advertise: bool, name: String },
+    /// Enable, disable, or update the `_sendspin._tcp` mDNS service live.
+    SetSendspinService {
+        advertise: bool,
+        name: String,
+        port: u16,
+    },
 }
 
 /// Internal state machine states.
@@ -942,24 +948,38 @@ impl Subsystem for NetworkSubsystem {
                         }
                         Some(NetworkCmd::SetDeviceName(name)) => {
                             let new_hostname = sanitize_hostname(&name);
-                            if new_hostname != self.hostname {
-                                info!("Network: hostname changed {} -> {}", self.hostname, new_hostname);
-                                self.hostname = new_hostname;
+                            let mut sendspin_renamed = false;
+                            for svc in &mut self.mdns_services {
+                                if svc.service_type == "_sendspin._tcp" && svc.instance_name != name {
+                                    svc.instance_name = name.clone();
+                                    svc.txt.retain(|t| !t.starts_with("name="));
+                                    svc.txt.push(format!("name={name}"));
+                                    sendspin_renamed = true;
+                                }
+                            }
+                            if new_hostname != self.hostname || sendspin_renamed {
+                                let hostname_changed = new_hostname != self.hostname;
+                                if hostname_changed {
+                                    info!("Network: hostname changed {} -> {}", self.hostname, new_hostname);
+                                    self.hostname = new_hostname;
+                                }
                                 // Re-register mDNS with new name
                                 self.unregister_mdns();
                                 if matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. }) {
                                     self.register_mdns();
                                 }
-                                // Renew DHCP lease with new hostname
-                                let hn = dhcp_name(&self.hostname);
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = std::process::Command::new("dhcpcd")
-                                        .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
-                                        .status();
-                                });
-                                // Broadcast updated state (hostname appears in NetworkState)
-                                let proto = self.to_protocol_state(&state);
-                                self.broadcast_state(&proto);
+                                if hostname_changed {
+                                    // Renew DHCP lease with new hostname
+                                    let hn = dhcp_name(&self.hostname);
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = std::process::Command::new("dhcpcd")
+                                            .args(["wlan0", "--noarp", "-h", &hn, "--timeout", "5"])
+                                            .status();
+                                    });
+                                    // Broadcast updated state (hostname appears in NetworkState)
+                                    let proto = self.to_protocol_state(&state);
+                                    self.broadcast_state(&proto);
+                                }
                             }
                         }
                         Some(NetworkCmd::SetSpotifyZone { advertise, name }) => {
@@ -988,6 +1008,50 @@ impl Subsystem for NetworkSubsystem {
                                 }
                                 self.unregister_mdns();
                                 if matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. }) {
+                                    self.register_mdns();
+                                }
+                            }
+                        }
+                        Some(NetworkCmd::SetSendspinService {
+                            advertise,
+                            name,
+                            port,
+                        }) => {
+                            let svc_type = "_sendspin._tcp";
+                            let effective_port = if port == 0 {
+                                crate::sendspin::DEFAULT_PORT
+                            } else {
+                                port
+                            };
+                            let current = self
+                                .mdns_services
+                                .iter()
+                                .find(|s| s.service_type == svc_type)
+                                .map(|s| (s.instance_name.clone(), s.port));
+                            let desired = if advertise {
+                                Some((name.clone(), effective_port))
+                            } else {
+                                None
+                            };
+                            if current != desired {
+                                info!("Network: sendspin mDNS {:?} -> {:?}", current, desired);
+                                self.mdns_services.retain(|s| s.service_type != svc_type);
+                                if let Some((n, p)) = desired {
+                                    self.mdns_services.push(mdns::MdnsService {
+                                        service_type: svc_type.into(),
+                                        instance_name: n.clone(),
+                                        port: p,
+                                        txt: vec![
+                                            format!("path={}", crate::sendspin::WS_PATH),
+                                            format!("name={n}"),
+                                        ],
+                                    });
+                                }
+                                self.unregister_mdns();
+                                if matches!(
+                                    state,
+                                    NetState::ApConnected { .. } | NetState::WifiOnly { .. }
+                                ) {
                                     self.register_mdns();
                                 }
                             }

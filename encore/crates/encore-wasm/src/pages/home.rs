@@ -2,18 +2,18 @@
 //! (reused from the Spotify page; the standalone Spotify tab folds into Home).
 
 use crate::dom;
-use encore_common::protocol::{BtAction, ClientMsg, LedAnimation};
+use encore_common::protocol::{BtAction, ClientMsg, LedAnimation, SendspinAction};
 
 pub fn render(container: &web_sys::Element) {
-    // Pull current BT status so the Stage BT card resolves immediately.
+    // Pull current BT and Sendspin status so Stage cards resolve immediately.
     crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::RequestStatus));
+    crate::ws::send_msg(&ClientMsg::SendspinControl(SendspinAction::RequestStatus));
 
     // Single centered theatre column (CSS .stage caps width on desktop).
     let stage = dom::el("div", "stage", None);
     stage.set_id("stage");
 
     // ── Source Tuner: backlit dial, active source derived from playback. ──
-    // Indicator + navigation, not a switch (no source-switch protocol message).
     let tuner_wrap = crate::components::section_header::section_header("Source");
     let tuner_host = dom::el("div", "stage-tuner", None);
     tuner_host.set_id("stage-tuner");
@@ -21,12 +21,17 @@ pub fn render(container: &web_sys::Element) {
     dom::append(&stage, &tuner_wrap);
     dom::append(&stage, &tuner_host);
 
-    // ── Ovation now-playing (rings + transport + player volume + settings). ──
+    // ── Ovation now-playing (Spotify rings + transport + volume + settings). ──
     // spotify::render builds the rings and keeps every sp-* id update() drives.
-    let spotify_enabled =
-        crate::state::with(|s| s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true));
-    // Wrap the Spotify card so it can yield to the BT now-playing card when
-    // Bluetooth is the active source.
+    let (spotify_enabled, sendspin_enabled) = crate::state::with(|s| {
+        (
+            s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true),
+            s.config
+                .as_ref()
+                .map(|c| c.sendspin_enabled)
+                .unwrap_or(true),
+        )
+    });
     let sp_wrap = dom::el("div", "", None);
     sp_wrap.set_id("stage-spotify-wrap");
     if spotify_enabled {
@@ -39,6 +44,20 @@ pub fn render(container: &web_sys::Element) {
     }
     dom::append(&stage, &sp_wrap);
 
+    // ── Sendspin (Music Assistant) now-playing card. ──
+    let ss_wrap = dom::el("div", "", None);
+    ss_wrap.set_id("stage-sendspin-wrap");
+    dom::set_style(&ss_wrap, "display", "none");
+    if sendspin_enabled {
+        crate::pages::sendspin::render(&ss_wrap);
+    } else {
+        let es = crate::components::async_state::empty(
+            "Sendspin is off. Turn it on in Settings \u{203a} Integrations.",
+        );
+        dom::append(&ss_wrap, &es);
+    }
+    dom::append(&stage, &ss_wrap);
+
     // ── Bluetooth now-playing — shown when BT is the active source. ──
     render_bt_nowplaying(&stage);
 
@@ -50,16 +69,37 @@ pub fn render(container: &web_sys::Element) {
 }
 
 pub fn update() {
-    let spotify_enabled =
-        crate::state::with(|s| s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true));
-    // When Bluetooth is the active source, surface its now-playing card and let
-    // the Spotify card step aside.
-    let bt_active = crate::state::with(crate::state::active_source) == "bluetooth";
+    crate::graphics::tuner::update();
+
+    let (spotify_enabled, sendspin_enabled, active) = crate::state::with(|s| {
+        (
+            s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true),
+            s.config
+                .as_ref()
+                .map(|c| c.sendspin_enabled)
+                .unwrap_or(true),
+            crate::state::active_source(s),
+        )
+    });
+
+    let bt_active = active == "bluetooth";
+    let ss_active = active == "sendspin";
+    let sp_active = !bt_active && !ss_active;
+
     if let Some(w) = dom::get_el("stage-spotify-wrap") {
-        dom::set_style(&w, "display", if bt_active { "none" } else { "" });
+        dom::set_style(&w, "display", if sp_active { "" } else { "none" });
     }
-    if spotify_enabled && !bt_active {
+    if let Some(w) = dom::get_el("stage-sendspin-wrap") {
+        dom::set_style(&w, "display", if ss_active { "" } else { "none" });
+    }
+
+    if spotify_enabled && sp_active {
         crate::pages::spotify::update();
+    }
+    if sendspin_enabled && ss_active {
+        crate::pages::sendspin::update();
+    } else {
+        crate::pages::sendspin::stop_position_timer();
     }
     update_bt_nowplaying(bt_active);
     refresh_glance();

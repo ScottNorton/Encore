@@ -57,6 +57,39 @@ pub const DEFAULT_PORT: u16 = 8928;
 /// WebSocket endpoint path advertised in mDNS TXT `path=/sendspin`.
 pub const WS_PATH: &str = "/sendspin";
 
+/// Latest raw Sendspin `artwork_url` (e.g. `http://192.168.1.104:8095/imageproxy/...`),
+/// served by `GET /api/sendspin/artwork` so HTTPS WebUI clients never hit mixed-content blocks.
+static CURRENT_ARTWORK_URL: Mutex<String> = Mutex::new(String::new());
+
+/// Return the current raw Sendspin artwork URL for the same-origin proxy handler.
+pub fn current_artwork_url() -> Option<String> {
+    CURRENT_ARTWORK_URL
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .filter(|s| !s.is_empty())
+}
+
+/// Update `CURRENT_ARTWORK_URL` and return the URL to broadcast to WebUI clients.
+/// Plain `http://` URLs are rewritten to `/api/sendspin/artwork?v=<fnv1a64>` so they
+/// load cleanly over HTTPS without mixed-content errors or stale browser cache.
+fn set_and_proxy_artwork_url(raw: &str) -> String {
+    if let Ok(mut guard) = CURRENT_ARTWORK_URL.lock() {
+        guard.clear();
+        guard.push_str(raw);
+    }
+    if raw.starts_with("http://") {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in raw.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("/api/sendspin/artwork?v={h:016x}")
+    } else {
+        raw.to_string()
+    }
+}
+
 const IDENTITY_PATH: &str = "/lsync/encore/sendspin_key";
 const LAST_SERVER_PATH: &str = "/lsync/encore/sendspin_last_server";
 const CONFIG_PATH: &str = "/lsync/encore/config.toml";
@@ -174,7 +207,7 @@ impl SharedState {
             st.title.clear();
             st.artist.clear();
             st.album.clear();
-            st.artwork_url.clear();
+            st.artwork_url = set_and_proxy_artwork_url("");
             st.position_ms = 0;
             st.duration_ms = 0;
             st.playback_speed = 0;
@@ -895,7 +928,7 @@ fn apply_metadata_to_status(
         st.title = meta.title.clone().unwrap_or_default();
         st.artist = artist;
         st.album = meta.album.clone().unwrap_or_default();
-        st.artwork_url = meta.artwork_url.clone().unwrap_or_default();
+        st.artwork_url = set_and_proxy_artwork_url(meta.artwork_url.as_deref().unwrap_or(""));
         st.position_ms = pos_ms;
         st.duration_ms = dur_ms;
         st.playback_speed = speed;
@@ -1209,7 +1242,8 @@ async fn handle_connection(
                                                         s.title.clear();
                                                         s.artist.clear();
                                                         s.album.clear();
-                                                        s.artwork_url.clear();
+                                                        s.artwork_url =
+                                                            set_and_proxy_artwork_url("");
                                                         s.position_ms = 0;
                                                         s.duration_ms = 0;
                                                         s.playback_speed = 0;

@@ -739,7 +739,7 @@ impl Session {
                     "has_vad": false,
                     "active_wake_words": null,
                     "max_active_wake_words": null,
-                    "supports_trigger": false,
+                    "supports_trigger": true,
                 },
                 "asr": [],
                 "tts": [],

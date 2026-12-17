@@ -12,6 +12,14 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.12` — 2026-12-16
+
+### Fixed
+- **Wyoming `START_CONVERSATION` Advertisement** (`feat/voice-assistant-cortana`):
+  - Advertised `"supports_trigger": true` in the Wyoming satellite `info` response so Home Assistant enables `assist_satellite.ask_question`, `assist_satellite.start_conversation`, and LLM `continue_conversation` multi-turn follow-ups.
+
+---
+
 ## `0.1.0-cf.11` — 2026-12-16
 
 ### Added

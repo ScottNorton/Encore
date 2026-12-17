@@ -42,7 +42,7 @@ the device works and pick up where the current work stops.
 | Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware |
 | Multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
 | Home Assistant (MQTT) | Proof of concept: tested against a live Home Assistant instance with a single speaker. Group entities untested |
-| Wyoming voice satellite | Implemented, **not yet validated end-to-end against a live instance** |
+| Wyoming voice satellite | Working end-to-end with Home Assistant Assist (`openWakeWord`, `assist_satellite.announce`, mDNS discovery, Cortana LED ring). See [docs/voice-assistant.md](docs/voice-assistant.md) |
 | Wake word detection | Framework only. The built-in detector is a stub that never triggers; it needs a real engine |
 | Linux 6.1 kernel via kexec | Research in progress, documented in [docs/kernel-porting.md](docs/kernel-porting.md) |
 

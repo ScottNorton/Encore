@@ -343,15 +343,24 @@ fn save_config() {
             s.config.as_ref().and_then(|c| c.mqtt_password.clone())
         }),
         wyoming_enabled: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.wyoming_enabled)
-                .unwrap_or(false)
+            s.config.as_ref().map(|c| c.wyoming_enabled).unwrap_or(true)
         }),
         wyoming_host: crate::state::with(|s| {
             s.config.as_ref().and_then(|c| c.wyoming_host.clone())
         }),
         wyoming_port: crate::state::with(|s| s.config.as_ref().and_then(|c| c.wyoming_port)),
+        wyoming_led_style: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.wyoming_led_style.clone())
+                .unwrap_or_else(|| "cortana".into())
+        }),
+        wyoming_local_vad: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.wyoming_local_vad)
+                .unwrap_or(false)
+        }),
         wifi_ssid: {
             let v = get_input_value("cfg-wifi-ssid");
             if v.is_empty() {

@@ -183,6 +183,7 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::BootMode { .. } => "BootMode",
         ServerMsg::AudioPowerState { .. } => "AudioPowerState",
         ServerMsg::MicLevels { .. } => "MicLevels",
+        ServerMsg::VoiceStatus(_) => "VoiceStatus",
     };
     match msg {
         ServerMsg::SystemStatus(snap) => {
@@ -444,6 +445,11 @@ fn dispatch(msg: ServerMsg) {
                 s.mic_right_peak = right_peak;
             });
         }
+        ServerMsg::VoiceStatus(status) => {
+            crate::state::with_mut(|s| {
+                s.voice_status = Some(status);
+            });
+        }
     }
 
     // Mini now-playing bar: surgical update independent of the page `cares` gate,
@@ -506,6 +512,7 @@ fn dispatch(msg: ServerMsg) {
         {
             true
         }
+        ("settings", "VoiceStatus") if leaf == Some("integrations") => true,
         ("settings", "LogEntries") if leaf == Some("logs") => true,
         ("settings", "SystemStatus" | "SubsystemStatus") if leaf == Some("status") => true,
         // Setup wizard cares about WiFi join results.

@@ -12,6 +12,14 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.13` — 2026-12-16
+
+### Fixed
+- **Sendspin Same-Origin Album Art Proxy** (`feat/sendspin`):
+  - Added `GET /api/sendspin/artwork` in `web/api.rs` and rewrote plain `http://` Sendspin `artwork_url`s (e.g. Music Assistant's `/imageproxy/...`) to `/api/sendspin/artwork?v=<hash>`, eliminating HTTPS mixed-content blocks in both Firefox and Chrome.
+
+---
+
 ## `0.1.0-cf.12` — 2026-12-16
 
 ### Fixed

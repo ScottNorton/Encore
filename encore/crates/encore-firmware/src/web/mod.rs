@@ -255,6 +255,7 @@ impl Subsystem for WebSubsystem {
             .route("/api/setup", get(api::setup_handler))
             .route("/api/setup/complete", post(api::setup_complete_handler))
             .route("/api/logs", get(api::logs_handler))
+            .route("/api/sendspin/artwork", get(api::sendspin_artwork_handler))
             .route("/api/crashes", get(api::crashes_handler))
             .route(
                 "/api/crashes/{subsystem}",
@@ -613,6 +614,7 @@ async fn run_http_portal(
         .route("/api/setup", get(api::setup_handler))
         .route("/api/setup/complete", post(api::setup_complete_handler))
         .route("/api/logs", get(api::logs_handler))
+        .route("/api/sendspin/artwork", get(api::sendspin_artwork_handler))
         .route("/api/crashes", get(api::crashes_handler))
         .route(
             "/api/crashes/{subsystem}",

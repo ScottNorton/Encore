@@ -12,6 +12,14 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.14` — 2026-12-16
+
+### Improved
+- **Smooth Volume LED Arc** (`feat/smooth-volume-led-arc`):
+  - Added 30 fps exponential glide (`display_volume`), sub-LED fractional anti-aliasing on the leading edge, and a smooth 330 ms fade-out when the volume overlay expires.
+
+---
+
 ## `0.1.0-cf.13` — 2026-12-16
 
 ### Fixed

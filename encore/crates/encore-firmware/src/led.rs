@@ -228,6 +228,7 @@ impl Subsystem for LedSubsystem {
         let mut animation = LedAnimation::BootSurge;
         let mut frame_num: u32 = 0;
         let mut vol_arc_countdown: u32 = 0;
+        let mut display_volume: f32 = self.volume as f32;
         let mut is_first_frame: bool = true;
         let mut bin_playback: Option<BinPlayer> = None;
         let mut mic_muted: bool = false;
@@ -332,10 +333,18 @@ impl Subsystem for LedSubsystem {
                         }
                     }
 
-                    // Volume arc overlay — render colored arc while countdown active
+                    // Volume arc overlay — smooth 30 fps glide, sub-LED fade, and 330 ms fade-out
                     if vol_arc_countdown > 0 {
                         vol_arc_countdown -= 1;
-                        let frame = render_frame(&LedAnimation::VolumeArc { level: self.volume }, frame_num, self.brightness);
+                        let target = self.volume as f32;
+                        let diff = target - display_volume;
+                        if diff.abs() < 0.15 {
+                            display_volume = target;
+                        } else {
+                            display_volume += diff * 0.35;
+                        }
+                        let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
+                        let frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
                         if let Ok(mut mcu) = self.mcu.lock() {
                             if let Err(e) = mcu.set_led_frames(&[frame], is_first_frame) {
                                 debug!("LED: I2C write failed: {}", e);
@@ -343,6 +352,7 @@ impl Subsystem for LedSubsystem {
                             is_first_frame = false;
                         }
                         if vol_arc_countdown == 0 {
+                            display_volume = target;
                             self.broadcast_led(&animation);
                         }
                     } else {
@@ -941,6 +951,37 @@ fn volume_color(level: u8) -> (u8, u8, u8) {
     }
 }
 
+/// Render a smooth, sub-LED anti-aliased volume arc across the 12 outer ring
+/// LEDs plus a subtle center LED, scaled by `brightness` (0-100) and `fade` (0.0..=1.0).
+fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_FRAME_SIZE] {
+    let mut frame = [0u8; LED_FRAME_SIZE];
+    let clamped = level.clamp(0.0, 100.0);
+    let scale = (brightness.min(100) as f32 / 100.0) * fade.clamp(0.0, 1.0);
+    if scale <= 0.0 {
+        return frame;
+    }
+
+    let exact = (clamped / 100.0) * 12.0; // 0.0..=12.0
+    let (r, g, b) = volume_color(clamped.round() as u8);
+
+    for i in 0..12usize {
+        let led_fill = (exact - i as f32).clamp(0.0, 1.0);
+        if led_fill > 0.0 {
+            let s = scale * led_fill;
+            frame[i * 3] = scale_byte(r, s);
+            frame[i * 3 + 1] = scale_byte(g, s);
+            frame[i * 3 + 2] = scale_byte(b, s);
+        }
+    }
+
+    // Center LED at reduced brightness
+    let cs = scale * 0.3;
+    frame[12 * 3] = scale_byte(r, cs);
+    frame[12 * 3 + 1] = scale_byte(g, cs);
+    frame[12 * 3 + 2] = scale_byte(b, cs);
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,5 +1151,21 @@ mod tests {
         assert!(scaled[0] > 0 && scaled[0] <= 64);
         assert_eq!(scaled[0], scale_byte(0xB5, PERSISTENT_BIN_THERMAL_SCALE));
         assert_eq!(scaled[1], scale_byte(0x03, PERSISTENT_BIN_THERMAL_SCALE));
+    }
+
+    #[test]
+    fn render_volume_arc_smooth_fades_leading_edge_and_fade_out() {
+        // 50% -> 6.0 LEDs: LEDs 0..6 full, LED 6 dark.
+        let f50 = render_volume_arc_smooth(50.0, 100, 1.0);
+        assert!(f50[5 * 3] > 0);
+        assert_eq!((f50[6 * 3], f50[6 * 3 + 1], f50[6 * 3 + 2]), (0, 0, 0));
+
+        // 54.16% -> ~6.5 LEDs: LED 6 is partially lit (~50% of LED 5).
+        let f54 = render_volume_arc_smooth(54.16, 100, 1.0);
+        assert!(f54[6 * 3] > 0 && f54[6 * 3] < f54[5 * 3]);
+
+        // fade = 0.0 -> completely dark.
+        let f_off = render_volume_arc_smooth(50.0, 100, 0.0);
+        assert_eq!(f_off, [0u8; LED_FRAME_SIZE]);
     }
 }

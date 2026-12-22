@@ -179,8 +179,8 @@ it; you shouldn't either.
 
 Encore is one statically linked ARM binary (musl) that manages a set of async subsystems
 on the Invoke's dual-core Cortex-A7. Measured on the developer's device, idle usage sits
-around 40 MB of RAM and a few percent CPU, and Spotify playback at maximum quality averages
-about 20% across both cores.
+around 40 MB of RAM and a few percent CPU. Spotify's player is a program of its own and comes
+on top of that while Spotify is set up.
 
 | Subsystem | Purpose | Auto-Restart |
 |-----------|---------|:---:|
@@ -207,6 +207,8 @@ encore/                   Rust workspace
   crates/
     encore-firmware/      On-device binary (ARM musl)
     encore-common/        Shared types: config schema, WebSocket protocol
+    encore-pulse/         The sound library that Spotify's player finds, leading to Encore
+    encore-audio-link/    What that library and Encore say to each other
     encore-wasm/          WASM dashboard, served from the device or wrapped by the app
     encore-app/           Desktop/mobile app, Tauri v2 wrapper
   web/                    PWA shell: HTML, manifest, service worker, icons

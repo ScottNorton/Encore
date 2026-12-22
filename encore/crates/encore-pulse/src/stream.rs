@@ -28,8 +28,9 @@ pub const OUTPUT_USEC: pa_usec_t = 85_000;
 /// moment, and little enough that skipping feels immediate.
 const TARGET_MS: std::ops::RangeInclusive<u32> = 300..=500;
 
-/// Anything written beyond this is dropped. PulseAudio has a limit of a few megabytes too.
-const MOST_QUEUED_MS: u32 = 10_000;
+/// Anything written beyond this is dropped. PulseAudio's own limit comes to 12 seconds of stereo,
+/// and Encore's to 20.
+const MOST_QUEUED_MS: u32 = 15_000;
 
 /// Encore reads at once. If it takes this long, it is gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);

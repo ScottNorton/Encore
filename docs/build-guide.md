@@ -72,7 +72,10 @@ make encore
 
 This builds both the WASM web dashboard and the ARM binary:
 1. `wasm-pack` compiles `encore-wasm` to WebAssembly
-2. `cargo-zigbuild` cross-compiles `encore-firmware` for `armv7-unknown-linux-musleabihf`
+2. `build_spotify_runtime.py` packs the libraries that [Spotify's player](spotify.md) needs. The
+   first time, it fetches five Debian packages and checks them against pinned checksums.
+   `SKIP_SPOTIFY=1 make encore` leaves this out, and Spotify with it
+3. `cargo-zigbuild` cross-compiles `encore-firmware` for `armv7-unknown-linux-musleabihf`
 
 The binary is statically linked against musl libc — no shared library dependencies on the device.
 
@@ -189,6 +192,9 @@ staging + reboot and let the supervisor manage the process.
 ```bash
 make test
 ```
+
+On Linux, `make test-spotify` also tries out the sandbox for Spotify's player, with a stand-in
+for the player. It needs root and asks for it through `sudo`.
 
 ### Verify No Credential Leaks
 

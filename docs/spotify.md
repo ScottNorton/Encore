@@ -91,14 +91,23 @@ Soloist is closed source, replaces itself every few weeks and listens on the net
 everything else on the speaker runs as root. So Encore trusts it with as little as possible
 (`spotify/room.rs`):
 
-- It has a user of its own (5317) without any rights, and can't get any
-  (`no_new_privs`).
+- It has a user of its own (5317) without any rights, and can't get any (`no_new_privs`).
 - It sees a root folder with nothing in it but itself, its libraries, and a few harmless devices.
   It can't change any of that, and nothing can be started from where it can write.
 - It can't see or touch other processes, and gets no open files from Encore.
-- Its memory is limited, and if the speaker runs out of memory, it is the first to go.
-- It can't use the dashboard's API, which trusts everyone on the home network.
-- What it writes to its log is cleaned of names, titles and codes before Encore logs it.
+- Its memory, processes, open files and number of files are limited, and if the speaker runs out
+  of memory, it is the first to go.
+- It can't use the dashboard's API, which trusts everyone on the home network. Nothing can keep it
+  from connecting to other services on the speaker, such as SSH, but Encore looks for that ten
+  times a second and ends the player when it finds it.
+- Ending it ends every process of its user at the same moment, whatever they do to hide.
+- Its own messages only reach the log when they are about a problem, without anything in quotes,
+  and not more than a dozen in five minutes. Once someone has signed in, only known technical words
+  are taken from them, because any other could be the name of a song.
+
+These walls have a weak spot: the speaker's kernel is from 2013, and nobody fixes its holes any
+more. They make it much harder to get from Spotify's player to the rest of the speaker, but not
+impossible.
 
 ### Sound
 

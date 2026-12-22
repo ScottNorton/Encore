@@ -11,7 +11,7 @@ Run `make` with no arguments to see the target list.
 
 | Target | Environment | Dependencies | Output | Description |
 |--------|-------------|-------------|--------|-------------|
-| `make encore` | Any (Rust) | `wasm` | `build/encore` | WASM dashboard + ARM binary — the main firmware binary |
+| `make encore` | Any (Rust, Python) | `wasm` | `build/encore` | WASM dashboard + ARM binary — the main firmware binary. The first run fetches five pinned Debian packages for [Spotify's player](spotify.md#the-libraries); `SKIP_SPOTIFY=1` builds without them, and without Spotify |
 | `make wasm` | Any (Rust) | — | `encore/web/pkg/` | WASM dashboard only (via `wasm-pack`) |
 | `make firmware` | Linux/WSL | `encore` | `build/firmware/83_IMAGE`, `build/firmware/rootfs.squashfs` | Full flashable firmware image (extracts stock, merges overlay, packages SquashFS) |
 | `make tls` | Any (openssl) | — | `build/tls/cert.pem`, `build/tls/key.pem` | Create the TLS fallback pair if it is not there yet. `make firmware` does this too; see [TLS fallback pair](build-guide.md#tls-fallback-pair) |
@@ -51,6 +51,15 @@ building to prevent stale frontend content.
 |--------|-------------|-------------|--------|-------------|
 | `make download` | Linux/WSL | — | `firmware/83_IMAGE_stock` | Download the stock Harman firmware image (~69 MB) |
 | `make verify` | Any | — | — | Fail if the repository tracks a private key, key or certificate file, vendor PDF, firmware image, oversized file, or shell script with CRLF line endings. `make verify VERIFY_ARGS=--history` also checks every commit |
+
+### Tests
+
+| Target | Environment | Description |
+|--------|-------------|-------------|
+| `make test` | Any (Rust) | Unit tests. A few only exist on Linux |
+| `make lint` | Any (Rust) | rustfmt and clippy, warnings denied |
+| `make test-spotify` | Linux, as root through `sudo` | Runs a stand-in for Spotify's player in the real sandbox, from the first key to the last song |
+| `make test-spotify-arm` | Linux with QEMU | The same on emulated 32-bit ARM, with the libraries that ship in the binary |
 
 ### Clean Targets
 
@@ -122,7 +131,8 @@ Runs on pull requests to `main`, every Monday at 06:00 UTC, and on manual dispat
 
 | Job | What it runs | Purpose |
 |-----|-------------|---------|
-| **Test** | `make test`, then `make lint` | Unit tests (host-only), rustfmt and clippy |
+| **Test** | `make test`, `make test-spotify`, then `make lint` | Unit tests (host-only), the sandbox for Spotify's player, rustfmt and clippy |
+| **Spotify on 32-bit ARM** | `make test-spotify-arm` | Proves that the libraries for Spotify's player work on the speaker's kind of processor |
 | **Desktop app** | `make lint-app`, with a placeholder `build/app-dist` | Proves the Tauri app still compiles, clippy-clean |
 | **Build ARM binary** | `wasm-pack build` → `cargo zigbuild --release` → `llvm-strip` | Verify ARM binary compiles, upload as artifact |
 | **Build firmware image** | Downloads stock image → `build_firmware.sh` | Proves the combined image builds; nothing is uploaded |

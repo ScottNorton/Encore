@@ -894,7 +894,7 @@ fn is_captive_portal_probe(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{on_local_link, origin_allowed};
+    use super::*;
 
     #[test]
     fn origin_allowed_same_host_any_scheme_or_port() {
@@ -924,6 +924,39 @@ mod tests {
             "http://127.0.0.1:8765",
             Some("192.168.1.50")
         ));
+    }
+
+    /// What a browser is told when it asks whether a page may use `method`.
+    async fn asked_first(origin: &str, method: &str) -> (Option<String>, Option<String>) {
+        let app = Router::new()
+            .route("/api/spotify", post(|| async {}).delete(|| async {}))
+            .layer(cors_layer());
+        let request = axum::extract::Request::builder()
+            .method("OPTIONS")
+            .uri("/api/spotify")
+            .header(header::HOST, "192.168.1.50")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, method)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let app = hyper_util::service::TowerToHyperService::new(app);
+        let answer = hyper::service::Service::call(&app, request).await.unwrap();
+        let header = |name| Some(answer.headers().get(name)?.to_str().ok()?.to_string());
+        (
+            header(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            header(header::ACCESS_CONTROL_ALLOW_METHODS),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_app_may_set_spotify_up_and_remove_it() {
+        for method in ["POST", "DELETE"] {
+            let (origin, methods) = asked_first("tauri://localhost", method).await;
+            assert_eq!(origin.as_deref(), Some("tauri://localhost"));
+            assert!(methods.is_some_and(|m| m.split(',').any(|m| m == method)));
+        }
+        let (origin, _) = asked_first("https://evil.example", "DELETE").await;
+        assert_eq!(origin, None);
     }
 
     #[test]

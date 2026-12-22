@@ -740,41 +740,31 @@ mod tests {
 
     #[test]
     fn concurrent_push_and_read() {
-        // Verify SPSC safety: one producer thread, one consumer thread
+        // One thread fills the ring while another empties it. It goes around several times, so
+        // both also meet a full and an empty ring.
+        const ALL: i32 = RING_SIZE as i32 * 5;
         let slot = MixerSlot::new();
-        let slot2 = slot.clone();
-
+        let from = slot.clone();
         let producer = std::thread::spawn(move || {
-            let mut total = 0usize;
-            for i in 0..1000 {
-                let samples = vec![i % 100; 48];
-                total += slot2.push(&samples);
-                // Small yield to interleave
-                if i % 10 == 0 {
-                    std::thread::yield_now();
-                }
-            }
-            total
-        });
-
-        let consumer = std::thread::spawn(move || {
-            let mut total = 0usize;
-            let mut buf = [0i32; 96];
-            for _ in 0..10000 {
-                total += slot.read_copy(&mut buf);
+            let mut next = 0;
+            while next < ALL {
+                let samples: Vec<i32> = (next..ALL.min(next + 480)).collect();
+                next += slot.push(&samples) as i32;
                 std::thread::yield_now();
             }
-            total
         });
-
-        let pushed = producer.join().unwrap();
-        // Let consumer drain remaining
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let read = consumer.join().unwrap();
-
-        // All pushed samples should eventually be readable
-        // (consumer may not drain all before joining, but no panics/UB)
-        assert!(pushed > 0, "producer should have pushed samples");
-        assert!(read > 0, "consumer should have read samples");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut next = 0;
+        let mut buf = [0i32; 512];
+        while next < ALL {
+            let n = from.read_copy(&mut buf);
+            for sample in &buf[..n] {
+                assert_eq!(*sample, next, "every sample arrives once and in order");
+                next += 1;
+            }
+            assert!(std::time::Instant::now() < limit, "stuck at {next}");
+        }
+        producer.join().unwrap();
+        assert_eq!(from.available(), 0);
     }
 }

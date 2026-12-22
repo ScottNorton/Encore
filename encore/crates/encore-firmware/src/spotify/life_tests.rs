@@ -305,6 +305,8 @@ fn sound(slot: &MixerSlot, periods: usize) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root"]
 async fn from_a_key_to_music_and_out_again() {
+    let before = FETCHED.load(SeqCst);
+    let fetched = || FETCHED.load(SeqCst) - before;
     let mut h = House::new(site("music"));
     h.stage(Stage::NeedsKey, None).await;
     h.bluetooth.set_active(true);
@@ -403,7 +405,7 @@ async fn from_a_key_to_music_and_out_again() {
         h.status().signed_in.then_some(())
     })
     .await;
-    assert_eq!(FETCHED.load(SeqCst), 1, "the program was still there");
+    assert_eq!(fetched(), 1, "the program was still there");
 
     // Another speaker of the group takes the lead.
     choose_speaker(door);
@@ -433,11 +435,7 @@ async fn from_a_key_to_music_and_out_again() {
     let mut h = House::new(site);
     h.announced("Encore").await;
     until("signed in", 5, || h.status().signed_in.then_some(())).await;
-    assert_eq!(
-        FETCHED.load(SeqCst),
-        2,
-        "fetched again, because it lives in RAM"
-    );
+    assert_eq!(fetched(), 2, "fetched again, because it lives in RAM");
 
     // A new name takes effect once it is quiet.
     h.config.device.name = "Kitchen".into();
@@ -539,7 +537,7 @@ async fn a_hostile_player_gets_nowhere() {
 
     // It hides, and multiplies.
     h.use_key("spak_ghost").await;
-    h.stage(Stage::Ready, None).await;
+    h.announced("Encore").await;
     until("ghosts", 5, || (anyone() > 5).then_some(())).await;
     h.door = None;
     h.use_key("spak_good").await;

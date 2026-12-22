@@ -379,8 +379,10 @@ impl Watch {
                 }
             };
             if breach {
+                // Before it ends, so that nobody takes this for a crash and starts it again.
+                let first = !self.caught.swap(true, Ordering::AcqRel);
                 let stopped = signal_all(libc::SIGKILL);
-                if !self.caught.swap(true, Ordering::AcqRel) {
+                if first {
                     let how = if stopped.is_ok() { "stopped" } else { "found" };
                     tracing::warn!("Spotify: {how} Soloist reaching for the rest of the speaker");
                 }

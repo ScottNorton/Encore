@@ -2,7 +2,7 @@
 
 mod about;
 mod config;
-mod health;
+pub mod health;
 mod theme;
 mod update;
 

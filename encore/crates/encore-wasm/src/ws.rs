@@ -251,6 +251,7 @@ fn dispatch(msg: ServerMsg) {
             crate::state::with_mut(|s| {
                 s.subsystems.insert(snap.name.clone(), snap);
             });
+            crate::panels::health::refresh_health();
         }
         ServerMsg::TrackChanged(track) => {
             crate::state::with_mut(|s| s.track = Some(track));

@@ -427,11 +427,14 @@ impl SpotifySubsystem {
             }
             self.leave();
             let at = room.clone();
-            if !matches!(blocking(move || Ok(at.stop_all(PATIENCE))).await, Ok(true)) {
+            let stopped = blocking(move || Ok(at.stop_all(PATIENCE))).await;
+            let stopped = matches!(stopped, Ok(true));
+            if !stopped {
                 warn!("Spotify: Soloist can't be stopped");
-                return Break::Trouble(Trouble::Other);
             }
-            if room.was_breached() {
+            // When Encore ends, this has to end too, whatever else has happened.
+            let leaving = matches!(over, Over::Break(Break::Shutdown));
+            if !leaving && (!stopped || room.was_breached()) {
                 return Break::Trouble(Trouble::Other);
             }
             match over {
@@ -445,8 +448,10 @@ impl SpotifySubsystem {
                 }
                 Over::Break(b) => {
                     // The folder goes, so this is the last chance to keep what is in it.
-                    let login = settled_login(room.data()).await;
-                    self.store(login, false);
+                    if !room.was_breached() {
+                        let login = settled_login(room.data()).await;
+                        self.store(login, false);
+                    }
                     return b;
                 }
                 Over::Ended(Ended::Expired) if moved_in.elapsed() < STABLE => {

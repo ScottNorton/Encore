@@ -552,21 +552,15 @@ async fn a_hostile_player_gets_nowhere() {
     // It tries to get into something else that runs on this speaker, and ignores being asked to
     // stop. Once while it plays, and once before Encore even has a connection to it.
     for how in ["spak_burglar", "spak_early_burglar"] {
-        let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = service.local_addr().unwrap().port();
-        let visitor = std::thread::spawn(move || {
-            let (mut link, from) = service.accept().unwrap();
-            let (since, welcome) = (Instant::now(), room::is_welcome(from));
-            // Like any service, it goes on listening.
-            let _ = link.read(&mut [0]);
-            (service, from, welcome, since.elapsed())
-        });
+        let (port, visitor) = service();
         h.use_key(&format!("{how}_{port}")).await;
+        until("a new start", 10, || {
+            (h.setup().stage != Stage::Stopped).then_some(())
+        })
+        .await;
         h.stage(Stage::Stopped, Some(Trouble::Other)).await;
         assert_eq!(anyone(), 0);
-        let (_service, from, welcome, stayed) = visitor.join().unwrap();
-        assert!(!welcome, "Encore's own servers would have turned it away");
-        assert!(!room::is_welcome(from), "and still do when it is gone");
+        let stayed = visitor.join().unwrap();
         assert!(stayed < Duration::from_secs(1), "{how} had {stayed:?}");
     }
 
@@ -576,5 +570,26 @@ async fn a_hostile_player_gets_nowhere() {
     let (_link, from) = server.accept().unwrap();
     assert!(room::is_welcome(from));
     assert!(room::is_welcome("192.0.2.7:50000".parse().unwrap()));
+
+    // Encore ends at the same moment.
+    let (port, visitor) = service();
+    h.use_key(&format!("spak_early_burglar_{port}")).await;
+    visitor.join().unwrap();
     h.leave().await;
+}
+
+/// Something else that runs on this speaker. Tells how long its only visitor could stay.
+fn service() -> (u16, std::thread::JoinHandle<Duration>) {
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    let visitor = std::thread::spawn(move || {
+        let (mut link, from) = service.accept().unwrap();
+        let (since, welcome) = (Instant::now(), room::is_welcome(from));
+        let _ = link.read(&mut [0]);
+        let stayed = since.elapsed();
+        assert!(!welcome, "Encore's own servers would have turned it away");
+        assert!(!room::is_welcome(from), "and still do when it is gone");
+        stayed
+    });
+    (port, visitor)
 }

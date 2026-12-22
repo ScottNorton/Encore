@@ -46,6 +46,7 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `web/` | Axum HTTPS server, REST API, WebSocket, embedded WASM dashboard | yes |
 | `watchdog.rs` | SoC `/dev/watchdog` (10s pet) — MCU has no watchdog | yes |
 | `spotify.rs` | librespot-core integration, mDNS discovery | no |
+| `sendspin/` | Music Assistant Sendspin RC1 audio player (port 8928, Noise `KKpsk2`, clock sync) | no |
 | `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ) | no |
 | `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
@@ -91,7 +92,7 @@ The AP is kept active for remote access.
 | Mount Point | Filesystem | Purpose |
 |-------------|-----------|---------|
 | `/factory_setting` | yaffs2 | Factory calibration data (read-only in practice) |
-| `/lsync` | yaffs2 | User data: config, logs, WiFi credentials, Encore binary |
+| `/lsync` | yaffs2 | User data: config, logs, WiFi credentials, Sendspin Noise key (`sendspin_key`), Encore binary |
 | `/data` | tmpfs | Runtime data: Spotify cache, WiFi state |
 
 Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at startup).
@@ -101,7 +102,7 @@ Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at start
 The firewall (`S01firewall` + Encore's `network/firewall.rs`) implements:
 - **Outbound**: ALLOW ALL — needed for Spotify CDN, MQTT broker, NTP
 - **Inbound**: DROP by default, ACCEPT from LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
-- **DHCP and mDNS**: Always allowed (Spotify Connect discovery)
+- **DHCP and mDNS**: Always allowed (Spotify Connect, Sendspin, and group discovery)
 
 **Note**: The `iptables` binary is missing from the stock rootfs. Firewall rules in `S01firewall` and Encore's `firewall.rs` silently fail if iptables is not present. The device still benefits from having no listening services on non-LAN ports, but active packet filtering is not enforced without iptables.
 
@@ -139,12 +140,13 @@ Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](t
 The WebSocket at `/api/ws` carries bidirectional messages:
 
 - **ServerMsg** (firmware → dashboard): system status, subsystem health, audio levels,
-  spectrum/waveform data, track changes, Bluetooth events, LED state, crash reports,
-  EQ/DRC state, DSP info, group sync status, boot mode, WiFi connect results,
-  time sync status, network info with signal quality
-- **ClientMsg** (dashboard → firmware): volume control, Spotify playback, Bluetooth
-  management, LED animations, WiFi config, EQ/DRC parameters, DSP register access,
-  speaker group settings, group channel assignment, debug mode, subsystem restart
+  spectrum/waveform data, track changes, Spotify and Sendspin playback/metadata status,
+  Bluetooth events, LED state, crash reports, EQ/DRC state, DSP info, group sync status,
+  boot mode, WiFi connect results, time sync status, network info with signal quality
+- **ClientMsg** (dashboard → firmware): volume control, Spotify and Sendspin playback
+  controls, Bluetooth management, LED animations, WiFi config, EQ/DRC parameters, DSP
+  register access, speaker group settings, group channel assignment, debug mode,
+  subsystem restart
 
 Messages use JSON encoding. See `encore-common/src/protocol.rs` for the complete
 type definitions.
@@ -209,7 +211,7 @@ For cross-subnet discovery (where mDNS doesn't reach), static bootstrap peers ca
 
 ### Leader Election
 
-When audio starts playing on a speaker, it triggers a leader election. The election uses RTT-based scoring — the speaker with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Only Spotify and Bluetooth audio sources trigger elections; Wyoming TTS playback does not.
+When audio starts playing on a speaker, it triggers a leader election. The election uses RTT-based scoring — the speaker with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Only Spotify and Bluetooth audio sources trigger elections; Wyoming TTS and Sendspin playback do not (Music Assistant synchronizes multiple Sendspin speakers natively, and Encore suspends Sendspin when acting as a local group follower).
 
 ### Audio Streaming
 

@@ -162,6 +162,14 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 3. Check config: Spotify must be enabled in the web dashboard settings
 4. Restart the Spotify subsystem from the dashboard, or reboot the device
 
+### Music Assistant (Sendspin) not appearing
+
+1. Check Encore log: `grep -i sendspin /lsync/encore/encore.log`
+2. Verify WiFi is connected and the speaker is on the same LAN/VLAN as Music Assistant (`_sendspin._tcp` uses mDNS discovery)
+3. Check `[sendspin]` in `/lsync/encore/config.toml`: both `enabled = true` and `unpaired_access = true` are off by default and must be turned on for unpaired Music Assistant servers
+4. Verify port `8928` (or your configured Sendspin port) is reachable from the Music Assistant host
+5. See [docs/sendspin.md](sendspin.md) for full setup and sync-delay details
+
 ### Web dashboard not loading
 
 1. Check Encore log: `cat /lsync/encore/encore.log`

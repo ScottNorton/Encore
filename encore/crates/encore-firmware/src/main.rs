@@ -25,6 +25,8 @@ mod mcu;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
+mod sendspin;
+#[cfg(target_os = "linux")]
 mod sense;
 #[cfg(target_os = "linux")]
 mod spotify;
@@ -257,11 +259,13 @@ async fn main() -> anyhow::Result<()> {
 
         // Create MixerSlots for each audio consumer BEFORE starting audio subsystem
         let spotify_slot = audio.add_source().slot;
+        let spotify_slot_btn = spotify_slot.clone();
         let bt_slot = audio.add_source().slot;
         let wyoming_slot = audio.add_source().slot;
         // Mark Wyoming as the voice/TTS source so the mixer ducks music while it plays.
         wyoming_slot.set_voice(true);
         let network_slot = audio.add_source().slot; // group follower writes here
+        let sendspin_slot = audio.add_source().slot;
 
         // Network tap: mixer writes post-EQ/DRC audio here when active (leader reads)
         let network_tap = crate::audio::mixer::MixerSlot::new();
@@ -401,7 +405,7 @@ async fn main() -> anyhow::Result<()> {
                     _ => group::wire::ChannelAssignment::Stereo,
                 },
             );
-            vec![
+            let mut services = vec![
                 network::mdns::MdnsService {
                     service_type: "_encore._tcp".into(),
                     instance_name: cfg.device.name.clone(),
@@ -420,7 +424,24 @@ async fn main() -> anyhow::Result<()> {
                     port: group::peer::GROUP_PORT,
                     txt: group_txt,
                 },
-            ]
+            ];
+            if cfg.sendspin.enabled {
+                let port = if cfg.sendspin.port == 0 {
+                    sendspin::DEFAULT_PORT
+                } else {
+                    cfg.sendspin.port
+                };
+                services.push(network::mdns::MdnsService {
+                    service_type: "_sendspin._tcp".into(),
+                    instance_name: cfg.device.name.clone(),
+                    port,
+                    txt: vec![
+                        format!("path={}", sendspin::WS_PATH),
+                        format!("name={}", cfg.device.name),
+                    ],
+                });
+            }
+            services
         };
         // Discovery channels: mDNS → forwarding task → group subsystem
         let (mdns_discovery_tx, mut mdns_discovery_rx) =
@@ -486,6 +507,7 @@ async fn main() -> anyhow::Result<()> {
         let (spotify_suspend_tx, spotify_suspend_rx) = tokio::sync::watch::channel(false);
         let (bt_suspend_tx, bt_suspend_rx) = tokio::sync::watch::channel(false);
         let (wyoming_suspend_tx, wyoming_suspend_rx) = tokio::sync::watch::channel(false);
+        let (sendspin_suspend_tx, sendspin_suspend_rx) = tokio::sync::watch::channel(false);
         // Mesh signal: group → BT (advertised name + coordinator-only
         // discoverability when meshed).
         let (bt_name_tx, bt_name_rx) = mpsc::channel::<group::BtMeshSignal>(8);
@@ -526,6 +548,7 @@ async fn main() -> anyhow::Result<()> {
             group_sub.add_suspend_tx(spotify_suspend_tx);
             group_sub.add_suspend_tx(bt_suspend_tx);
             group_sub.add_suspend_tx(wyoming_suspend_tx);
+            group_sub.add_suspend_tx(sendspin_suspend_tx);
             // BT mesh: the group tells the BT subsystem the mesh name to advertise.
             group_sub.set_bt_name_tx(bt_name_tx);
             group_sub.set_mesh_enabled(cfg.bluetooth.mesh_enabled);
@@ -604,6 +627,43 @@ async fn main() -> anyhow::Result<()> {
                 info!("Bluetooth: disabled in config, skipping");
             }
         }
+
+        // ── Sendspin (Music Assistant synchronized audio player) ──
+        // Always spawn the subsystem so toggling Sendspin on/off in the dashboard
+        // takes effect live without a reboot (idles cleanly when disabled).
+        let (sendspin_cmd_tx, sendspin_cmd_rx) = mpsc::channel::<sendspin::SendspinCmd>(16);
+        let sendspin_playing = {
+            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
+                "/lsync/encore/config.toml",
+            ))
+            .unwrap_or_default();
+            let mut ss_sub = sendspin::SendspinSubsystem::new(
+                cfg.sendspin,
+                cfg.device.name.clone(),
+                cfg.audio.master_volume,
+                sendspin_slot,
+                Some(sendspin_cmd_rx),
+            );
+            let playing_flag = ss_sub.playing_flag();
+            ss_sub.set_ws_tx(ws_tx.clone());
+            ss_sub.set_suspend_rx(sendspin_suspend_rx);
+            // Forward Sendspin server/command volume updates to Encore's volume authority.
+            let (ss_vol_tx, mut ss_vol_rx) = mpsc::channel::<u8>(8);
+            let led_tx_ss = led_tx.clone();
+            let audio_tx_ss = audio_cmd_tx.clone();
+            tokio::spawn(async move {
+                while let Some(level) = ss_vol_rx.recv().await {
+                    if let Some(ref ltx) = led_tx_ss {
+                        let _ = ltx.try_send(led::LedCmd::SetVolume(level));
+                    } else {
+                        let _ = audio_tx_ss.try_send(audio::subsystem::AudioCmd::SetVolume(level));
+                    }
+                }
+            });
+            ss_sub.set_vol_tx(ss_vol_tx);
+            mgr.start(Box::new(ss_sub));
+            playing_flag
+        };
 
         // ── LED ring ──
         let vol_step = {
@@ -787,46 +847,101 @@ async fn main() -> anyhow::Result<()> {
         // ── Button routing task ──
         if let Some(mut button_rx) = button_rx {
             let spotify_tx_btn = spotify_cmd_tx.clone();
+            let sendspin_tx_btn = sendspin_cmd_tx.clone();
+            let sendspin_playing_btn = sendspin_playing.clone();
+            let mut btn_ws_rx = ws_tx.subscribe();
+            let initial_spotify_enabled = encore_common::config::EncoreConfigFile::load(
+                std::path::Path::new("/lsync/encore/config.toml"),
+            )
+            .map(|c| c.spotify.enabled)
+            .unwrap_or(true);
             let audio_tx_btn = audio_cmd_tx.clone();
             let led_tx_btn = led_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
             let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
-                use encore_common::protocol::SpotifyAction;
-                while let Some(action) = button_rx.recv().await {
-                    match action {
-                        led::ButtonAction::PlayPause => {
-                            info!("Button: play/pause");
-                            let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
-                            let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
-                                action: "play".into(),
-                            });
-                        }
-                        led::ButtonAction::VoiceTrigger => {
-                            info!("Button: voice trigger (push-to-talk)");
-                            if let Some(ref tx) = led_tx_btn {
-                                let _ = tx.try_send(led::LedCmd::PlayBin {
-                                    name: "L_101_c_listening".into(),
-                                    repeat: true,
-                                });
+                use encore_common::protocol::{ServerMsg, SpotifyAction};
+                let mut last_playing = ActiveMusicSource::None;
+                let mut sendspin_connected = false;
+                let mut spotify_enabled = initial_spotify_enabled;
+                loop {
+                    tokio::select! {
+                        ws_res = btn_ws_rx.recv() => {
+                            if let Ok(json) = ws_res {
+                                match serde_json::from_str::<ServerMsg>(&json) {
+                                    Ok(ServerMsg::SendspinStatus(st)) => {
+                                        sendspin_connected = st.connected;
+                                        if st.is_playing {
+                                            last_playing = ActiveMusicSource::Sendspin;
+                                        }
+                                    }
+                                    Ok(ServerMsg::SpotifyStatus(st)) => {
+                                        if st.is_playing {
+                                            last_playing = ActiveMusicSource::Spotify;
+                                        }
+                                    }
+                                    Ok(ServerMsg::ConfigLoaded(cfg)) => {
+                                        spotify_enabled = cfg.spotify_enabled;
+                                    }
+                                    _ => {}
+                                }
                             }
-                            let _ = wyoming_trigger_tx.try_send(());
+                            continue;
                         }
-                        led::ButtonAction::MicToggle => {
-                            let current = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
-                            let toggled = !current;
-                            mic_muted.store(toggled, std::sync::atomic::Ordering::Relaxed);
-                            info!("Button: mic mute = {}", toggled);
-                            let _ = audio_tx_btn
-                                .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
-                        }
-                        led::ButtonAction::WifiSetup => {
-                            info!("Button: WiFi setup requested");
-                            let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
-                        }
-                        led::ButtonAction::BluetoothToggle => {
-                            info!("Button: BT pairing not available on this hardware");
+                        maybe_action = button_rx.recv() => {
+                            let Some(action) = maybe_action else {
+                                break;
+                            };
+                            match action {
+                                led::ButtonAction::PlayPause => {
+                                    let target = select_play_pause_target(
+                                        sendspin_playing_btn.load(std::sync::atomic::Ordering::Acquire),
+                                        spotify_slot_btn.is_active(),
+                                        sendspin_connected,
+                                        spotify_enabled,
+                                        last_playing,
+                                    );
+                                    match target {
+                                        PlayPauseTarget::Sendspin => {
+                                            info!("Button: play/pause (Sendspin)");
+                                            let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);
+                                        }
+                                        PlayPauseTarget::SpotifyAndGroup => {
+                                            info!("Button: play/pause (Spotify)");
+                                            let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
+                                            let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
+                                                action: "play".into(),
+                                            });
+                                        }
+                                    }
+                                }
+                                led::ButtonAction::VoiceTrigger => {
+                                    info!("Button: voice trigger (push-to-talk)");
+                                    if let Some(ref tx) = led_tx_btn {
+                                        let _ = tx.try_send(led::LedCmd::PlayBin {
+                                            name: "L_101_c_listening".into(),
+                                            repeat: true,
+                                        });
+                                    }
+                                    let _ = wyoming_trigger_tx.try_send(());
+                                }
+                                led::ButtonAction::MicToggle => {
+                                    let current = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
+                                    let toggled = !current;
+                                    mic_muted.store(toggled, std::sync::atomic::Ordering::Relaxed);
+                                    info!("Button: mic mute = {}", toggled);
+                                    let _ = audio_tx_btn
+                                        .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
+                                }
+                                led::ButtonAction::WifiSetup => {
+                                    info!("Button: WiFi setup requested");
+                                    let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
+                                }
+                                led::ButtonAction::BluetoothToggle => {
+                                    info!("Button: BT pairing not available on this hardware");
+                                }
+                            }
                         }
                     }
                 }
@@ -883,6 +998,14 @@ async fn main() -> anyhow::Result<()> {
                                         encore_common::protocol::SpotifyAction::SetVolume { level },
                                     );
                                 }
+                                encore_common::protocol::SourceId::Sendspin => {
+                                    let _ =
+                                        sendspin_cmd_tx.try_send(sendspin::SendspinCmd::Control(
+                                            encore_common::protocol::SendspinAction::SetVolume {
+                                                level,
+                                            },
+                                        ));
+                                }
                                 _ => {
                                     // BT/Wyoming/System: no per-source volume yet
                                     info!(
@@ -906,6 +1029,7 @@ async fn main() -> anyhow::Result<()> {
                                     .unwrap_or_default();
                             let old_spotify_enabled = existing.spotify.enabled;
                             let old_mesh_enabled = existing.bluetooth.mesh_enabled;
+                            let old_sendspin = existing.sendspin.clone();
                             let mesh_enabled = config.bluetooth_mesh_enabled;
                             let cfg = config.to_file_merge(&existing);
                             if let Err(e) = cfg.save(config_path) {
@@ -916,9 +1040,31 @@ async fn main() -> anyhow::Result<()> {
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));
                                 }
-                                // Notify network subsystem if device name changed
-                                let _ = network_cmd_tx
-                                    .try_send(network::NetworkCmd::SetDeviceName(device_name));
+                                // Notify network and Sendspin subsystems if device name changed
+                                let _ = sendspin_cmd_tx.try_send(
+                                    sendspin::SendspinCmd::SetDeviceName(device_name.clone()),
+                                );
+                                let _ = network_cmd_tx.try_send(
+                                    network::NetworkCmd::SetDeviceName(device_name.clone()),
+                                );
+                                // Apply Sendspin config changes live (enable/disable, port, unpaired, delay)
+                                if cfg.sendspin != old_sendspin {
+                                    let _ = sendspin_cmd_tx.try_send(
+                                        sendspin::SendspinCmd::UpdateConfig {
+                                            enabled: cfg.sendspin.enabled,
+                                            port: cfg.sendspin.port,
+                                            unpaired_access: cfg.sendspin.unpaired_access,
+                                            output_delay_ms: cfg.sendspin.output_delay_ms,
+                                        },
+                                    );
+                                    let _ = network_cmd_tx.try_send(
+                                        network::NetworkCmd::SetSendspinService {
+                                            advertise: cfg.sendspin.enabled,
+                                            name: device_name,
+                                            port: cfg.sendspin.port,
+                                        },
+                                    );
+                                }
                                 // Notify Spotify subsystem if enabled state changed
                                 if spotify_enabled != old_spotify_enabled {
                                     let _ = spotify_cmd_tx.try_send(
@@ -942,6 +1088,25 @@ async fn main() -> anyhow::Result<()> {
                         ClientMsg::SpotifyControl(action) => {
                             info!("ClientMsg: SpotifyControl({:?})", action);
                             let _ = spotify_cmd_tx.try_send(action);
+                        }
+                        ClientMsg::SendspinControl(action) => {
+                            tracing::debug!("ClientMsg: SendspinControl({:?})", action);
+                            if let encore_common::protocol::SendspinAction::SetEnabled { enabled } =
+                                action
+                            {
+                                let cur =
+                                    encore_common::config::EncoreConfigFile::load(config_path)
+                                        .unwrap_or_default();
+                                let _ = network_cmd_tx.try_send(
+                                    network::NetworkCmd::SetSendspinService {
+                                        advertise: enabled,
+                                        name: cur.device.name,
+                                        port: cur.sendspin.port,
+                                    },
+                                );
+                            }
+                            let _ =
+                                sendspin_cmd_tx.try_send(sendspin::SendspinCmd::Control(action));
                         }
                         ClientMsg::BluetoothControl(action) => {
                             info!("ClientMsg: BluetoothControl({:?})", action);
@@ -1270,4 +1435,86 @@ fn load_ha_config() -> Option<(String, Option<u16>, Option<String>, Option<Strin
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     Some((host, port, user, password))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMusicSource {
+    None,
+    Spotify,
+    Sendspin,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayPauseTarget {
+    Sendspin,
+    SpotifyAndGroup,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_play_pause_target(
+    sendspin_playing: bool,
+    spotify_active: bool,
+    sendspin_connected: bool,
+    spotify_enabled: bool,
+    last_playing: ActiveMusicSource,
+) -> PlayPauseTarget {
+    if sendspin_playing {
+        PlayPauseTarget::Sendspin
+    } else if spotify_active {
+        PlayPauseTarget::SpotifyAndGroup
+    } else if last_playing == ActiveMusicSource::Sendspin && sendspin_connected {
+        PlayPauseTarget::Sendspin
+    } else if last_playing == ActiveMusicSource::Spotify {
+        PlayPauseTarget::SpotifyAndGroup
+    } else if !spotify_enabled && sendspin_connected {
+        PlayPauseTarget::Sendspin
+    } else {
+        PlayPauseTarget::SpotifyAndGroup
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_play_pause_target, ActiveMusicSource, PlayPauseTarget};
+
+    #[test]
+    fn play_pause_target_follows_active_or_last_source() {
+        // 1. Sendspin actively playing wins.
+        assert_eq!(
+            select_play_pause_target(true, true, true, true, ActiveMusicSource::Spotify),
+            PlayPauseTarget::Sendspin
+        );
+        // 2. Spotify actively playing wins over connected idle Sendspin.
+        assert_eq!(
+            select_play_pause_target(false, true, true, true, ActiveMusicSource::Sendspin),
+            PlayPauseTarget::SpotifyAndGroup
+        );
+        // 3. Last playing was Sendspin and still connected -> resume Sendspin.
+        assert_eq!(
+            select_play_pause_target(false, false, true, true, ActiveMusicSource::Sendspin),
+            PlayPauseTarget::Sendspin
+        );
+        // 3b. Last playing was Sendspin but disconnected -> fall through to Spotify.
+        assert_eq!(
+            select_play_pause_target(false, false, false, true, ActiveMusicSource::Sendspin),
+            PlayPauseTarget::SpotifyAndGroup
+        );
+        // 4. Last playing was Spotify -> Spotify even when Sendspin is connected.
+        assert_eq!(
+            select_play_pause_target(false, false, true, true, ActiveMusicSource::Spotify),
+            PlayPauseTarget::SpotifyAndGroup
+        );
+        // 5. Spotify disabled and Sendspin connected -> Sendspin.
+        assert_eq!(
+            select_play_pause_target(false, false, true, false, ActiveMusicSource::None),
+            PlayPauseTarget::Sendspin
+        );
+        // 6. Default when idle with Spotify enabled -> Spotify (never both).
+        assert_eq!(
+            select_play_pause_target(false, false, true, true, ActiveMusicSource::None),
+            PlayPauseTarget::SpotifyAndGroup
+        );
+    }
 }

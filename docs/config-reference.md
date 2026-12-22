@@ -55,6 +55,12 @@ normalisation_type = "auto"
 normalisation_pregain_db = 0.0
 # cache_path is unset by default
 
+[sendspin]
+enabled = false
+port = 8928
+unpaired_access = false
+output_delay_ms = 0
+
 [bluetooth]
 enabled = true
 discoverable = true
@@ -238,6 +244,23 @@ Some Spotify changes require a reboot. Disabling Spotify removes the Spotify tab
 
 ---
 
+### `[sendspin]`
+
+Music Assistant synchronized audio player via the Sendspin RC1 protocol. See
+[sendspin.md](sendspin.md) for setup and protocol details.
+
+| Field             | Type | Default | Description |
+|-------------------|------|---------|-------------|
+| `enabled`         | bool | `false` | Enable the Sendspin WebSocket listener and `_sendspin._tcp` mDNS service. |
+| `port`            | u16  | `8928`  | TCP port for the `/sendspin` WebSocket endpoint. |
+| `unpaired_access` | bool | `false` | Admit Music Assistant servers without pairing (Sentinel PSK guest access). |
+| `output_delay_ms` | u16  | `0`     | Output sync delay offset in milliseconds (`0–5000`). Persisted when updated via Music Assistant or the API. |
+
+Both `enabled` and `unpaired_access` default to `false`; enable both to connect an
+unpaired Music Assistant server on your LAN.
+
+---
+
 ### `[bluetooth]`
 
 Bluetooth A2DP sink (aptX HD, aptX, SBC). Uses raw kernel sockets.
@@ -368,6 +391,7 @@ Debug changes take effect on reboot.
 ## Related Documentation
 
 - [architecture.md](architecture.md) -- subsystem overview, boot process, and system design
+- [sendspin.md](sendspin.md) -- Music Assistant (Sendspin RC1) setup, controls, and sync tuning
 - [home-assistant.md](home-assistant.md) -- MQTT broker setup and Home Assistant integration guide
 - [build-guide.md](build-guide.md) -- building firmware and deploying to the device
 - [troubleshooting.md](troubleshooting.md) -- common issues and recovery procedures

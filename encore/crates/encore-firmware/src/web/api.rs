@@ -994,6 +994,27 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
     )
 }
 
+/// `GET /api/sendspin/artwork` — serves the latest validated in-memory image received
+/// over the encrypted Sendspin `artwork@v1` channel (`image/jpeg` or `image/png` only).
+pub async fn sendspin_artwork_handler() -> impl axum::response::IntoResponse {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let Some((content_type, body)) = crate::sendspin::cached_artwork() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{keep_existing_secret, redact_secrets, validate_arm_elf};

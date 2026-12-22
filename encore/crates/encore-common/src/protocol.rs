@@ -28,6 +28,7 @@ pub enum SourceId {
     Bluetooth,
     Wyoming,
     System,
+    Sendspin,
 }
 
 /// Spotify playback actions
@@ -44,6 +45,41 @@ pub enum SpotifyAction {
     Repeat { enabled: bool },
     RepeatTrack { enabled: bool },
     SetEnabled { enabled: bool },
+}
+
+/// Sendspin (Music Assistant) playback and configuration actions
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind")]
+pub enum SendspinAction {
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    SetVolume {
+        level: u8,
+    },
+    SetMute {
+        muted: bool,
+    },
+    Shuffle {
+        enabled: bool,
+    },
+    /// Repeat mode: "off", "one", or "all".
+    Repeat {
+        mode: String,
+    },
+    Seek {
+        position_ms: u32,
+    },
+    SetEnabled {
+        enabled: bool,
+    },
+    SetOutputDelay {
+        delay_ms: u16,
+    },
+    /// Ask the firmware to broadcast its current SendspinStatus immediately.
+    RequestStatus,
 }
 
 /// Bluetooth control actions
@@ -353,6 +389,61 @@ pub struct SpotifyStatus {
     pub track: Option<TrackInfo>,
     #[serde(default)]
     pub connected_user: Option<String>,
+}
+
+/// Sendspin (Music Assistant) live player, metadata, and sync status.
+#[derive(
+    Archive,
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct SendspinStatus {
+    pub enabled: bool,
+    pub connected: bool,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub group_name: String,
+    pub is_playing: bool,
+    pub muted: bool,
+    pub volume: u8,
+    #[serde(default)]
+    pub output_delay_ms: u16,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub artwork_url: String,
+    #[serde(default)]
+    pub position_ms: u32,
+    #[serde(default)]
+    pub duration_ms: u32,
+    /// Playback speed multiplier * 1000 (1000 = 1.0x, 0 = paused).
+    #[serde(default)]
+    pub playback_speed: i32,
+    /// Repeat mode: "off", "one", or "all".
+    #[serde(default)]
+    pub repeat: String,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub supported_commands: Vec<String>,
+    #[serde(default)]
+    pub clock_synced: bool,
+    #[serde(default)]
+    pub clock_offset_us: i64,
+    /// Human-readable active audio format (e.g. "PCM 48 kHz · 24-bit · Stereo").
+    #[serde(default)]
+    pub format: String,
 }
 
 /// Bluetooth event
@@ -687,6 +778,7 @@ pub enum ServerMsg {
         left_peak: f32,
         right_peak: f32,
     },
+    SendspinStatus(SendspinStatus),
 }
 
 /// Dashboard -> Firmware messages
@@ -699,6 +791,7 @@ pub enum ClientMsg {
     },
     SetMasterVolume(u8),
     SpotifyControl(SpotifyAction),
+    SendspinControl(SendspinAction),
     BluetoothControl(BtAction),
     SetLed(LedAnimation),
     SetWifi(WifiCredentials),
@@ -771,6 +864,10 @@ pub enum ClientMsg {
     StopMicTest,
 }
 
+fn default_sendspin_port() -> u16 {
+    8928
+}
+
 /// Full config mirror for dashboard editor
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncoreConfig {
@@ -792,6 +889,14 @@ pub struct EncoreConfig {
     pub spotify_normalisation: bool,
     pub spotify_normalisation_type: String,
     pub spotify_normalisation_pregain_db: f32,
+    #[serde(default)]
+    pub sendspin_enabled: bool,
+    #[serde(default = "default_sendspin_port")]
+    pub sendspin_port: u16,
+    #[serde(default)]
+    pub sendspin_unpaired_access: bool,
+    #[serde(default)]
+    pub sendspin_output_delay_ms: u16,
     pub bluetooth_enabled: bool,
     pub bluetooth_discoverable: bool,
     pub bluetooth_mesh_enabled: bool,
@@ -848,6 +953,10 @@ impl EncoreConfig {
             spotify_normalisation: cfg.spotify.normalisation,
             spotify_normalisation_type: cfg.spotify.normalisation_type.clone(),
             spotify_normalisation_pregain_db: cfg.spotify.normalisation_pregain_db,
+            sendspin_enabled: cfg.sendspin.enabled,
+            sendspin_port: cfg.sendspin.port,
+            sendspin_unpaired_access: cfg.sendspin.unpaired_access,
+            sendspin_output_delay_ms: cfg.sendspin.output_delay_ms,
             bluetooth_enabled: cfg.bluetooth.enabled,
             bluetooth_discoverable: cfg.bluetooth.discoverable,
             bluetooth_mesh_enabled: cfg.bluetooth.mesh_enabled,
@@ -1013,6 +1122,16 @@ impl EncoreConfig {
             },
             // Sense is not dashboard-editable; preserve whatever is on disk.
             sense: existing.sense.clone(),
+            sendspin: SendspinConfig {
+                enabled: self.sendspin_enabled,
+                port: if self.sendspin_port == 0 {
+                    default_sendspin_port()
+                } else {
+                    self.sendspin_port
+                },
+                unpaired_access: self.sendspin_unpaired_access,
+                output_delay_ms: self.sendspin_output_delay_ms.min(5000),
+            },
         }
     }
 }
@@ -1130,6 +1249,7 @@ mod tests {
             SourceId::Bluetooth,
             SourceId::Wyoming,
             SourceId::System,
+            SourceId::Sendspin,
         ] {
             let rt: SourceId = rkyv_rt!(&id, SourceId);
             assert_eq!(rt, id);
@@ -1729,6 +1849,7 @@ mod tests {
                 ..Default::default()
             },
             sense: crate::config::SenseConfig::default(),
+            sendspin: crate::config::SendspinConfig::default(),
         };
 
         let proto = EncoreConfig::from_file(&file_cfg);
@@ -2372,6 +2493,10 @@ mod tests {
             spotify_normalisation: true,
             spotify_normalisation_type: "album".into(),
             spotify_normalisation_pregain_db: -3.5,
+            sendspin_enabled: false,
+            sendspin_port: 8999,
+            sendspin_unpaired_access: false,
+            sendspin_output_delay_ms: 120,
             bluetooth_enabled: false,
             bluetooth_discoverable: false,
             bluetooth_mesh_enabled: true,
@@ -2409,5 +2534,63 @@ mod tests {
             format!("{proto2:?}"),
             "an editable field was dropped in from_file or to_file_merge"
         );
+    }
+
+    #[test]
+    fn sendspin_status_and_action_round_trip() {
+        let status = SendspinStatus {
+            enabled: true,
+            connected: true,
+            server_name: "Music Assistant".into(),
+            group_name: "Living Room".into(),
+            is_playing: true,
+            muted: false,
+            volume: 65,
+            output_delay_ms: 40,
+            title: "Time".into(),
+            artist: "Pink Floyd".into(),
+            album: "The Dark Side of the Moon".into(),
+            artwork_url: "http://ma.local:8095/imageproxy?id=1".into(),
+            position_ms: 42_000,
+            duration_ms: 413_000,
+            playback_speed: 1000,
+            repeat: "all".into(),
+            shuffle: true,
+            supported_commands: vec!["play".into(), "pause".into(), "next".into(), "seek".into()],
+            clock_synced: true,
+            clock_offset_us: -1250,
+            format: "PCM 48 kHz · 24-bit · Stereo".into(),
+        };
+        let msg = ServerMsg::SendspinStatus(status.clone());
+        let rt: ServerMsg = rkyv_rt!(&msg, ServerMsg);
+        match rt {
+            ServerMsg::SendspinStatus(s) => assert_eq!(s, status),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let jrt: ServerMsg = json_rt!(&msg, ServerMsg);
+        match jrt {
+            ServerMsg::SendspinStatus(s) => assert_eq!(s, status),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        for act in [
+            SendspinAction::Play,
+            SendspinAction::Pause,
+            SendspinAction::Stop,
+            SendspinAction::Next,
+            SendspinAction::Previous,
+            SendspinAction::SetVolume { level: 55 },
+            SendspinAction::SetMute { muted: true },
+            SendspinAction::Shuffle { enabled: true },
+            SendspinAction::Repeat { mode: "one".into() },
+            SendspinAction::Seek { position_ms: 12000 },
+            SendspinAction::SetEnabled { enabled: false },
+            SendspinAction::SetOutputDelay { delay_ms: 85 },
+            SendspinAction::RequestStatus,
+        ] {
+            let cm = ClientMsg::SendspinControl(act);
+            let _rt: ClientMsg = rkyv_rt!(&cm, ClientMsg);
+            let _jrt: ClientMsg = json_rt!(&cm, ClientMsg);
+        }
     }
 }

@@ -327,6 +327,27 @@ fn save_config() {
                 .map(|c| c.spotify_normalisation_pregain_db)
                 .unwrap_or(0.0)
         }),
+        sendspin_enabled: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.sendspin_enabled)
+                .unwrap_or(false)
+        }),
+        sendspin_port: crate::state::with(|s| {
+            s.config.as_ref().map(|c| c.sendspin_port).unwrap_or(8928)
+        }),
+        sendspin_unpaired_access: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.sendspin_unpaired_access)
+                .unwrap_or(false)
+        }),
+        sendspin_output_delay_ms: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.sendspin_output_delay_ms)
+                .unwrap_or(0)
+        }),
         bluetooth_enabled: get_checkbox("cfg-bt-en"),
         bluetooth_discoverable: get_checkbox("cfg-bt-disc"),
         bluetooth_mesh_enabled: get_checkbox("cfg-bt-mesh"),

@@ -7,11 +7,23 @@
 //! [M bytes of binary payload]
 //! ```
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+/// Longest header line accepted. Home Assistant's are around 100 bytes.
+const MAX_HEADER_LEN: usize = 8 * 1024;
+/// Most JSON data accepted per event. The largest is a spoken reply's text.
+const MAX_DATA_LEN: usize = 64 * 1024;
+/// Most binary payload accepted per event. Home Assistant sends 2 KiB chunks.
+const MAX_PAYLOAD_LEN: usize = 64 * 1024;
+
+/// Sample rates accepted for speech playback. Resampling makes audio longer the
+/// lower its rate is, so the lower bound also limits memory use.
+const TTS_RATES: std::ops::RangeInclusive<u64> = 8_000..=192_000;
+const DEFAULT_TTS_RATE: u64 = 22_050;
 
 /// A Wyoming protocol event.
 #[derive(Debug, Clone)]
@@ -63,11 +75,25 @@ impl WyomingEvent {
     }
 }
 
+/// Sample rate announced by an `audio-start` event.
+pub fn tts_rate(data: &Value) -> Result<u32> {
+    let rate = data
+        .get("rate")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_TTS_RATE);
+    ensure!(TTS_RATES.contains(&rate), "unsupported sample rate {rate}");
+    Ok(rate as u32)
+}
+
 /// Read a single event from the TCP stream.
+///
+/// The lengths come from the other end, so each is checked before anything is
+/// allocated for it.
 pub async fn read_event(reader: &mut BufReader<OwnedReadHalf>) -> Result<Option<WyomingEvent>> {
     // Read header line
     let mut header_line = String::new();
-    let n = reader
+    let n = (&mut *reader)
+        .take(MAX_HEADER_LEN as u64)
         .read_line(&mut header_line)
         .await
         .context("read header")?;
@@ -75,8 +101,22 @@ pub async fn read_event(reader: &mut BufReader<OwnedReadHalf>) -> Result<Option<
     if n == 0 {
         return Ok(None); // connection closed
     }
+    ensure!(
+        n < MAX_HEADER_LEN || header_line.ends_with('\n'),
+        "header line is too long"
+    );
 
     let header: Header = serde_json::from_str(header_line.trim()).context("parse header JSON")?;
+    ensure!(
+        header.data_length <= MAX_DATA_LEN,
+        "event data is too large ({} bytes)",
+        header.data_length
+    );
+    ensure!(
+        header.payload_length <= MAX_PAYLOAD_LEN,
+        "event payload is too large ({} bytes)",
+        header.payload_length
+    );
 
     // Read data JSON
     let data = if header.data_length > 0 {
@@ -313,6 +353,64 @@ mod tests {
         assert_eq!(ev3.event_type, "run-satellite");
 
         writer_task.await.unwrap();
+    }
+
+    /// Send raw bytes, then try to read one event from them.
+    async fn read_raw(bytes: Vec<u8>) -> Result<Option<WyomingEvent>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let writer = tokio::spawn(async move {
+            // The reader may hang up before taking it all.
+            client.write_all(&bytes).await.ok();
+            client.shutdown().await.ok();
+            client
+        });
+        let mut reader = BufReader::new(stream.into_split().0);
+        let result = read_event(&mut reader).await;
+        drop(reader);
+        writer.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn header_line_length_is_capped() {
+        let err = read_raw(vec![b'a'; MAX_HEADER_LEN * 4]).await.unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn data_and_payload_sizes_are_capped() {
+        let cases = [
+            ("data_length", MAX_DATA_LEN, "data is too large"),
+            ("payload_length", MAX_PAYLOAD_LEN, "payload is too large"),
+        ];
+        for (field, max, message) in cases {
+            for size in [max + 1, usize::MAX] {
+                let header = format!("{{\"type\":\"x\",\"{field}\":{size}}}\n");
+                let err = read_raw(header.into_bytes()).await.unwrap_err();
+                assert!(err.to_string().contains(message), "{field}={size}: {err:#}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn largest_allowed_payload_is_read() {
+        let event = WyomingEvent::with_payload("audio-chunk", json!({}), vec![7; MAX_PAYLOAD_LEN]);
+        let bytes = serialize_event(&event).unwrap();
+        let read = read_raw(bytes).await.unwrap().unwrap();
+        assert_eq!(read.payload.len(), MAX_PAYLOAD_LEN);
+    }
+
+    #[test]
+    fn tts_rate_is_limited_to_real_audio_rates() {
+        assert_eq!(tts_rate(&json!({})).unwrap(), 22050);
+        assert_eq!(tts_rate(&json!({"rate": 16000})).unwrap(), 16000);
+        assert_eq!(tts_rate(&json!({"rate": 48000})).unwrap(), 48000);
+        for rate in [0, 1, 7_999, 192_001, (1u64 << 32) + 16_000] {
+            assert!(tts_rate(&json!({ "rate": rate })).is_err(), "rate {rate}");
+        }
     }
 
     /// Connection close returns None.

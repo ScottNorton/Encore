@@ -65,7 +65,11 @@ pub struct AppState {
     pub wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state for reconnecting clients (set by network subsystem).
     pub network_state_cache: crate::network::NetworkStateCache,
+    /// Updated when settings are saved, so voice opens or closes at once.
+    pub voice_access_tx: VoiceAccessTx,
 }
+
+type VoiceAccessTx = tokio::sync::watch::Sender<Option<std::net::Ipv4Addr>>;
 
 /// Web server subsystem.
 pub struct WebSubsystem {
@@ -90,6 +94,8 @@ pub struct WebSubsystem {
     wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state (shared with network subsystem).
     network_state_cache: crate::network::NetworkStateCache,
+    /// Who may use the voice satellite (read by the Wyoming subsystem).
+    voice_access_tx: VoiceAccessTx,
 }
 
 impl WebSubsystem {
@@ -107,6 +113,7 @@ impl WebSubsystem {
             boot_source: "unknown".to_string(),
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
+            voice_access_tx: tokio::sync::watch::channel(None).0,
         }
     }
 
@@ -130,6 +137,11 @@ impl WebSubsystem {
     /// to route dashboard commands to subsystem channels.
     pub fn take_client_rx(&mut self) -> Option<mpsc::Receiver<encore_common::protocol::ClientMsg>> {
         self.client_rx.take()
+    }
+
+    /// Set the channel that tells the Wyoming subsystem who may connect.
+    pub fn set_voice_access_tx(&mut self, tx: VoiceAccessTx) {
+        self.voice_access_tx = tx;
     }
 
     /// Set safe mode flag (OTA binary crashed, running fallback).
@@ -181,6 +193,7 @@ impl Subsystem for WebSubsystem {
             boot_source: self.boot_source.clone(),
             wifi_result_cache: self.wifi_result_cache.clone(),
             network_state_cache: self.network_state_cache.clone(),
+            voice_access_tx: self.voice_access_tx.clone(),
         });
 
         // Spawn 1Hz system status broadcaster

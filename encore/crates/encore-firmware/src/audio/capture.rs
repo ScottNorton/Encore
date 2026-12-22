@@ -68,10 +68,12 @@ impl CaptureManager {
 
     /// Spawn the capture thread. Returns the thread join handle.
     /// The thread reads from ALSA, processes, and distributes to consumers.
+    /// While `muted` is set, consumers get silence.
     pub fn start(
         self,
         card: u32,
         device: u32,
+        muted: Arc<AtomicBool>,
     ) -> Result<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
         let running = self.running.clone();
         running.store(true, Ordering::Release);
@@ -82,7 +84,7 @@ impl CaptureManager {
         let handle = std::thread::Builder::new()
             .name("encore-capture".into())
             .spawn(move || {
-                if let Err(e) = capture_thread(card, device, consumers, &running2) {
+                if let Err(e) = capture_thread(card, device, consumers, &running2, &muted) {
                     warn!("Capture thread exited with error: {}", e);
                 }
                 running2.store(false, Ordering::Release);
@@ -93,6 +95,18 @@ impl CaptureManager {
     }
 }
 
+/// Throw away the samples just read while the mic is muted, leaving silence.
+///
+/// All mic audio enters the firmware here, so this covers every consumer and
+/// doesn't depend on the DSP's own mute.
+/// Consumers get silence rather than nothing because Home Assistant ends a voice
+/// command when it hears quiet.
+fn silence_if_muted(muted: &AtomicBool, samples: &mut [i32]) {
+    if muted.load(Ordering::Acquire) {
+        samples.fill(0);
+    }
+}
+
 /// Capture thread entry point. Opens ALSA capture device, reads periods,
 /// processes and distributes to consumers.
 fn capture_thread(
@@ -100,6 +114,7 @@ fn capture_thread(
     device: u32,
     consumers: Vec<(CaptureChannel, mpsc::Sender<Vec<i16>>)>,
     running: &AtomicBool,
+    muted: &AtomicBool,
 ) -> Result<()> {
     let path = format!("/dev/snd/pcmC{}D{}c", card, device);
     info!("Capture: opening {}", path);
@@ -237,6 +252,8 @@ fn capture_thread(
             continue;
         }
 
+        silence_if_muted(muted, &mut read_buf);
+
         // Deinterleave stereo S32 → two mono channels + downsample 3:1 + scale S32→S16
         let out_count = frames_read / 3;
         for i in 0..out_count {
@@ -329,6 +346,18 @@ mod tests {
         // Right: avg(2,4,6) = 4, avg(8,10,12) = 10
         assert_eq!(right[0], 4);
         assert_eq!(right[1], 10);
+    }
+
+    #[test]
+    fn muted_samples_become_silence_until_unmuted() {
+        let muted = AtomicBool::new(false);
+        let mut samples = [5, -6, i32::MAX, i32::MIN];
+        silence_if_muted(&muted, &mut samples);
+        assert_eq!(samples, [5, -6, i32::MAX, i32::MIN]);
+
+        muted.store(true, Ordering::Release);
+        silence_if_muted(&muted, &mut samples);
+        assert_eq!(samples, [0; 4]);
     }
 
     #[test]

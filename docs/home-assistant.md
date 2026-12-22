@@ -49,14 +49,20 @@ Copy the relevant sections into your HA `configuration.yaml`.
 
 ## Wyoming Voice Satellite
 
-The Encore runs a Wyoming protocol satellite on port 10700, enabling voice assistant pipelines through Home Assistant.
+The Encore can run a Wyoming protocol satellite on port 10700, enabling voice assistant pipelines through Home Assistant. It is off by default, and only the Home Assistant address you enter can connect.
 
 ### Setup
 
-1. In Home Assistant, go to Settings → Devices & Services
-2. Add integration: **Wyoming Protocol**
-3. Host: your device IP
-4. Port: 10700
+1. In the Encore dashboard, open the Wyoming Voice Satellite settings
+2. Enter your **Home Assistant IP Address**, turn on **Enabled**, and save
+3. In Home Assistant, go to Settings → Devices & Services
+4. Add integration: **Wyoming Protocol**
+5. Host: your device IP
+6. Port: 10700
+
+Give Home Assistant a fixed IP address in your router, because voice stops working if it changes. If Home Assistant can't connect, the speaker's Logs page shows the address that was refused.
+
+The address check is not a password. The dashboard has no login, so anyone who can open it can change this setting. While voice is on, Home Assistant receives microphone audio continuously. Muting the mic replaces that audio with silence.
 
 ### Features
 

@@ -803,6 +803,11 @@ pub struct EncoreConfig {
     pub wyoming_enabled: bool,
     pub wyoming_host: Option<String>,
     pub wyoming_port: Option<u16>,
+    /// The Home Assistant address allowed to use voice. `None` (an older
+    /// dashboard or app that doesn't know the field) keeps the stored value;
+    /// an empty string clears it.
+    #[serde(default)]
+    pub wyoming_allowed_ip: Option<String>,
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
     pub ap_keep_alive: bool,
@@ -859,6 +864,7 @@ impl EncoreConfig {
             wyoming_enabled: cfg.wyoming.enabled,
             wyoming_host: cfg.wyoming.server_host.clone(),
             wyoming_port: cfg.wyoming.server_port,
+            wyoming_allowed_ip: cfg.wyoming.allowed_ip.clone(),
             wifi_ssid: cfg.network.wifi_ssid.clone(),
             wifi_password: cfg.network.wifi_password.clone(),
             ap_keep_alive: cfg.network.ap_keep_alive,
@@ -960,6 +966,11 @@ impl EncoreConfig {
                 enabled: self.wyoming_enabled,
                 server_host: self.wyoming_host.clone(),
                 server_port: self.wyoming_port,
+                allowed_ip: self
+                    .wyoming_allowed_ip
+                    .clone()
+                    .or_else(|| existing.wyoming.allowed_ip.clone())
+                    .filter(|ip| !ip.trim().is_empty()),
             },
             network: NetworkConfig {
                 // Preserve existing WiFi credentials if the config panel sends None.
@@ -1712,6 +1723,7 @@ mod tests {
                 enabled: true,
                 server_host: Some("ha.local".into()),
                 server_port: Some(10300),
+                allowed_ip: None,
             },
             network: crate::config::NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
@@ -2351,6 +2363,24 @@ mod tests {
     }
 
     #[test]
+    fn older_clients_keep_the_allowed_voice_address_and_blank_clears_it() {
+        let mut existing = crate::config::EncoreConfigFile::default();
+        existing.wyoming.allowed_ip = Some("192.168.1.10".into());
+
+        // A client built before the field existed doesn't send it at all.
+        let mut json = serde_json::to_value(EncoreConfig::from_file(&existing)).unwrap();
+        json.as_object_mut().unwrap().remove("wyoming_allowed_ip");
+        let mut proto: EncoreConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            proto.to_file_merge(&existing).wyoming.allowed_ip.as_deref(),
+            Some("192.168.1.10")
+        );
+
+        proto.wyoming_allowed_ip = Some(String::new());
+        assert_eq!(proto.to_file_merge(&existing).wyoming.allowed_ip, None);
+    }
+
+    #[test]
     fn every_editable_field_survives_proto_file_proto_round_trip() {
         // EncoreConfig <-> EncoreConfigFile is 40+ fields hand-wired through both
         // from_file and to_file_merge. Forgetting either side silently drops a
@@ -2383,6 +2413,7 @@ mod tests {
             wyoming_enabled: true,
             wyoming_host: Some("wyo.host".into()),
             wyoming_port: Some(10301),
+            wyoming_allowed_ip: Some("192.168.1.10".into()),
             wifi_ssid: Some("wifi-ssid".into()),
             wifi_password: Some("wifi-pass".into()),
             ap_keep_alive: false,

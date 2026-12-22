@@ -23,7 +23,10 @@ pub fn render(container: &web_sys::Element) {
     let wy_desc = dom::el(
         "div",
         "text-muted text-sm",
-        Some("Connect to a Wyoming voice server for wake word detection and voice commands."),
+        Some(
+            "Home Assistant connects to this speaker and receives its microphone audio. \
+             Only the address below can connect.",
+        ),
     );
     dom::set_style(&wy_desc, "margin-bottom", "12px");
     dom::append(&wy_card, &wy_desc);
@@ -35,10 +38,10 @@ pub fn render(container: &web_sys::Element) {
     dom::append(
         &wy_card,
         &TextField::create(
-            "ast-wy-host",
-            "Server Host",
-            cfg.wyoming_host.as_deref().unwrap_or(""),
-            "homeassistant.local",
+            "ast-wy-allowed-ip",
+            "Home Assistant IP Address",
+            cfg.wyoming_allowed_ip.as_deref().unwrap_or(""),
+            "192.168.1.10",
         ),
     );
     dom::append(
@@ -122,7 +125,10 @@ pub fn render(container: &web_sys::Element) {
 pub fn update() {
     crate::state::with(|s| {
         if let Some(ref cfg) = s.config {
-            populate_field("ast-wy-host", cfg.wyoming_host.as_deref().unwrap_or(""));
+            populate_field(
+                "ast-wy-allowed-ip",
+                cfg.wyoming_allowed_ip.as_deref().unwrap_or(""),
+            );
             populate_field(
                 "ast-wy-port",
                 &cfg.wyoming_port.map(|p| p.to_string()).unwrap_or_default(),
@@ -211,10 +217,18 @@ fn set_checkbox(id: &str, checked: bool) {
 }
 
 fn save_assistant_config() {
+    let allowed_ip = get_input_value("ast-wy-allowed-ip");
+    if get_checkbox("ast-wy-en") && encore_common::config::parse_client_ip(&allowed_ip).is_none() {
+        crate::components::toast::error(
+            "Not saved. Voice needs your Home Assistant's IP address, such as 192.168.1.10",
+        );
+        return;
+    }
     let config = crate::state::with(|s| {
         let mut cfg = s.config.clone().unwrap_or_default();
         cfg.wyoming_enabled = get_checkbox("ast-wy-en");
-        cfg.wyoming_host = opt_input("ast-wy-host");
+        // Sent even when blank: leaving it out means "keep the stored one".
+        cfg.wyoming_allowed_ip = Some(allowed_ip.trim().to_string());
         cfg.wyoming_port = get_input_value("ast-wy-port").parse().ok();
         cfg.homeassistant_enabled = get_checkbox("ast-ha-en");
         cfg.mqtt_host = opt_input("ast-mqtt-host");

@@ -233,7 +233,12 @@ impl SpotifySubsystem {
             }
             SetupRequest::Forget(answer) => {
                 info!("Spotify: removed from this speaker");
-                (self.safe.forget(), answer)
+                let forgotten = self.safe.forget();
+                if forgotten.is_ok() {
+                    // At once, although it takes a moment to clear up.
+                    self.show(Stage::NeedsKey, None);
+                }
+                (forgotten, answer)
             }
         };
         if let Err(e) = &result {
@@ -403,6 +408,9 @@ impl SpotifySubsystem {
             let started = Instant::now();
             let version = (moved_in, tag.as_deref());
             let over = self.play(room, version, shutdown).await;
+            if !matches!(over, Over::Break(_)) {
+                self.show(Stage::Starting, None);
+            }
             self.leave();
             let at = room.clone();
             let stopped = blocking(move || {
@@ -621,6 +629,7 @@ impl SpotifySubsystem {
                 Ok(()) = self.links.settings.changed() => {
                     let new = self.links.settings.borrow_and_update().clone();
                     if !new.enabled {
+                        self.show(Stage::Off, None);
                         return Over::Break(Break::Again);
                     }
                     restart = new != *settings;

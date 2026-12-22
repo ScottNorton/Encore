@@ -389,9 +389,13 @@ async fn from_a_key_to_music_and_out_again() {
         matches!(h.network.try_recv(), Ok(NetworkCmd::SetSpotifyDoor(None))).then_some(())
     })
     .await;
-    h.stage(Stage::Ready, None).await;
+    h.door = None;
     let door = h.announced("Encore").await;
-    assert!(h.status().signed_in, "still knows who it belongs to");
+    h.stage(Stage::Ready, None).await;
+    until("it still knows who it belongs to", 5, || {
+        h.status().signed_in.then_some(())
+    })
+    .await;
     assert_eq!(FETCHED.load(SeqCst), 1, "the program was still there");
 
     // Another speaker of the group takes the lead.
@@ -437,7 +441,10 @@ async fn from_a_key_to_music_and_out_again() {
     h.config.spotify.enabled = false;
     super::super::publish_settings(&h.settings, &h.config);
     h.stage(Stage::Off, None).await;
-    assert!(!Path::new(h.site.room).exists() && processes().is_empty());
+    until("nothing is left of it", 10, || {
+        (!Path::new(h.site.room).exists() && processes().is_empty()).then_some(())
+    })
+    .await;
     h.config.spotify.enabled = true;
     super::super::publish_settings(&h.settings, &h.config);
     h.stage(Stage::Ready, None).await;

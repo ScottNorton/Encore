@@ -5,6 +5,7 @@
 //! here for restore-on-boot.
 
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncoreConfigFile {
@@ -351,9 +352,34 @@ pub struct HomeAssistantConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WyomingConfig {
+    #[serde(default)]
     pub enabled: bool,
     pub server_host: Option<String>,
     pub server_port: Option<u16>,
+    /// IPv4 address of the Home Assistant that may use the voice satellite.
+    /// Home Assistant stores only a host and port for a Wyoming device, so its
+    /// address is the one thing the speaker can check.
+    pub allowed_ip: Option<String>,
+}
+
+impl WyomingConfig {
+    /// The one address that may connect, or `None` when the voice port must
+    /// stay closed: voice is off, or no usable address is set.
+    pub fn allowed_client(&self) -> Option<Ipv4Addr> {
+        if !self.enabled {
+            return None;
+        }
+        parse_client_ip(self.allowed_ip.as_deref()?)
+    }
+}
+
+/// Parse the address of a single IPv4 host. Host names, ranges and addresses
+/// that can never be one host (such as `0.0.0.0`) are rejected, so nothing a
+/// user types can come to mean "anyone".
+pub fn parse_client_ip(text: &str) -> Option<Ipv4Addr> {
+    let ip: Ipv4Addr = text.trim().parse().ok()?;
+    let one_host = !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast();
+    one_host.then_some(ip)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -757,6 +783,7 @@ mqtt_port = 1883
                 enabled: true,
                 server_host: Some("ha.local".into()),
                 server_port: Some(10300),
+                allowed_ip: Some("192.168.1.10".into()),
             },
             network: NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
@@ -793,6 +820,7 @@ mqtt_port = 1883
         );
         assert!(parsed.wyoming.enabled);
         assert_eq!(parsed.wyoming.server_port, Some(10300));
+        assert_eq!(parsed.wyoming.allowed_ip.as_deref(), Some("192.168.1.10"));
         assert_eq!(parsed.network.wifi_ssid.as_deref(), Some("MyWifi"));
         assert!(!parsed.network.ap_keep_alive);
         assert_eq!(parsed.debug.default_mode, "trace");
@@ -994,6 +1022,48 @@ ap_keep_alive = false
         let def = SenseConfig::default();
         assert!(!def.enabled);
         assert_eq!(def.channels, "left");
+    }
+
+    #[test]
+    fn wyoming_section_from_before_allowed_ip_still_loads() {
+        let cfg: EncoreConfigFile = toml::from_str(
+            "[device]\nname = \"Den\"\n[wyoming]\nenabled = true\nserver_host = \"ha.local\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.device.name, "Den");
+        assert!(cfg.wyoming.enabled);
+        // On, but with no address set nobody may connect.
+        assert_eq!(cfg.wyoming.allowed_client(), None);
+        // A section without `enabled` is off, not a parse error.
+        let cfg: EncoreConfigFile =
+            toml::from_str("[wyoming]\nallowed_ip = \"192.168.1.10\"\n").unwrap();
+        assert_eq!(cfg.wyoming.allowed_client(), None);
+    }
+
+    #[test]
+    fn wyoming_allows_one_valid_address_only_while_enabled() {
+        let mut cfg = WyomingConfig {
+            enabled: true,
+            allowed_ip: Some(" 192.168.1.10 ".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.allowed_client(), Some(Ipv4Addr::new(192, 168, 1, 10)));
+        cfg.enabled = false;
+        assert_eq!(cfg.allowed_client(), None);
+
+        for bad in [
+            "",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.251",
+            "192.168.1.0/24",
+            "192.168.1.10:10700",
+            "homeassistant.local",
+            "*",
+            "::1",
+        ] {
+            assert_eq!(parse_client_ip(bad), None, "accepted {bad:?}");
+        }
     }
 
     #[test]

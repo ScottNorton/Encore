@@ -150,6 +150,11 @@ fn parse_rtp_aptx(buf: &[u8], has_rtp: &mut Option<bool>) -> usize {
     0
 }
 
+/// The codec data after the header, or `None` if the packet ends before it.
+fn aptx_payload(packet: &[u8], payload_offset: usize) -> Option<&[u8]> {
+    packet.get(payload_offset..)
+}
+
 /// Handle to a running A2DP reader thread.
 #[derive(Clone)]
 pub struct ReaderHandle {
@@ -374,7 +379,10 @@ fn reader_loop_aptx(
             );
         }
 
-        let payload = &packet[payload_offset..];
+        let Some(payload) = aptx_payload(packet, payload_offset) else {
+            debug!("BT A2DP {}: skipped a {}-byte packet", codec_name, n);
+            continue;
+        };
 
         total_packets += 1;
         match decoder.decode(payload, &mut pcm_buf) {
@@ -542,6 +550,21 @@ mod tests {
         let raw = vec![0x00u8; 2];
         assert_eq!(parse_rtp_aptx(&raw, &mut has_rtp), RTP_HEADER_SIZE);
         assert_eq!(has_rtp, Some(true));
+    }
+
+    #[test]
+    fn aptx_packet_shorter_than_its_header_is_skipped() {
+        let mut has_rtp: Option<bool> = None;
+        let mut pkt = vec![0u8; RTP_HEADER_SIZE + 4];
+        pkt[0] = RTP_V2_BYTE0;
+        let offset = parse_rtp_aptx(&pkt, &mut has_rtp);
+        assert_eq!(aptx_payload(&pkt, offset), Some(&[0u8; 4][..]));
+
+        for len in 0..RTP_HEADER_SIZE {
+            let short = &pkt[..len];
+            let offset = parse_rtp_aptx(short, &mut has_rtp);
+            assert_eq!(aptx_payload(short, offset), None, "{len} bytes");
+        }
     }
 
     #[test]

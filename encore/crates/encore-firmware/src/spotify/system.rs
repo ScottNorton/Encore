@@ -320,8 +320,8 @@ mod tests {
         let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
             \x20  0: 0100007F:A1B2 00000000:0000 0A 00000000:00000000 00:00000000 00000000  5317        0 11 1 0 100 0 0 10 0\n\
             \x20  1: 00000000:BC10 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12 1 0 100 0 0 10 0\n\
-            \x20  2: 6501A8C0:9C41 00000000:0000 0A 00000000:00000000 00:00000000 00000000  5317        0 13 1 0 100 0 0 10 0\n\
-            \x20  3: 6501A8C0:9C42 01020304:01BB 01 00000000:00000000 00:00000000 00000000  5317        0 14 1 0 100 0 0 10 0\n";
+            \x20  2: 0F02000A:9C41 00000000:0000 0A 00000000:00000000 00:00000000 00000000  5317        0 13 1 0 100 0 0 10 0\n\
+            \x20  3: 0F02000A:9C42 01020304:01BB 01 00000000:00000000 00:00000000 00000000  5317        0 14 1 0 100 0 0 10 0\n";
         assert_eq!(listening_ports(tcp, 5317), [0x9C41, 0xA1B2]);
         let tcp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
             \x20  0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  5317        0 15 1 0 100 0 0 10 0\n";
@@ -333,7 +333,7 @@ mod tests {
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
         \x20  0: 0100007F:C350 0100007F:01BB 01 00000000:00000000 00:00000000 00000000  5317        0 11 1 0 100 0 0 10 0\n\
         \x20  1: 0100007F:C351 0100007F:01BB 01 00000000:00000000 00:00000000 00000000     0        0 12 1 0 100 0 0 10 0\n\
-        \x20  2: 6501A8C0:C352 08080808:01BB 01 00000000:00000000 00:00000000 00000000  5317        0 13 1 0 100 0 0 10 0\n\
+        \x20  2: 0F02000A:C352 08080808:01BB 01 00000000:00000000 00:00000000 00000000  5317        0 13 1 0 100 0 0 10 0\n\
         \x20  3: 0100007F:C353 0100007F:0050 05 00000000:00000000 00:00000000 00000000     0        0 0 1 0 100 0 0 10 0\n\
         \x20  4: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 14 1 0 100 0 0 10 0\n\
         \x20  5: 00000000:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 15 1 0 100 0 0 10 0\n\
@@ -346,7 +346,7 @@ mod tests {
         let another = |peer: &str| made_by_another(&tables, peer.parse().unwrap(), 5317);
         assert!(another("127.0.0.1:50001"));
         assert!(!another("127.0.0.1:50000"), "that is Soloist");
-        assert!(!another("192.168.1.101:50002") && !another("[::ffff:192.168.1.101]:50002"));
+        assert!(!another("10.0.2.15:50002") && !another("[::ffff:10.0.2.15]:50002"));
         assert!(!another("127.0.0.1:50003"), "closed before anyone looked");
         assert!(!another("127.0.0.1:9"), "nobody knows");
         let peer = "127.0.0.1:50001".parse().unwrap();
@@ -366,14 +366,14 @@ mod tests {
 
     #[test]
     fn reaching_for_other_parts_of_the_speaker_is_noticed() {
-        let ours = |a: IpAddr| a.is_loopback() || a.to_string() == "192.168.1.101";
+        let ours = |a: IpAddr| a.is_loopback() || a.to_string() == "10.0.2.15";
         let line = |to: &str, uid: u32| {
             format!("{TCP}   9: 0100007F:D000 {to} 02 00000000:00000000 00:00000000 00000000 {uid} 0 99 1 0 100 0 0 10 0\n")
         };
         assert!(!trespasses(TCP, 5317, ours), "443 isn't open here");
         assert!(trespasses(&line("0100007F:0016", 5317), 5317, ours), "SSH");
         assert!(
-            trespasses(&line("6501A8C0:0016", 5317), 5317, ours),
+            trespasses(&line("0F02000A:0016", 5317), 5317, ours),
             "at the other address"
         );
         assert!(

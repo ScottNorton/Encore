@@ -10,8 +10,9 @@ use axum::extract::{ConnectInfo, Request};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
+use encore_common::config::parse_host_name;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::RwLock;
 
 /// The dashboard's address on the speaker's own setup Wi-Fi.
 pub const AP_DASHBOARD: &str = "http://192.168.43.1/";
@@ -30,23 +31,41 @@ const HOME_SUFFIXES: [&str; 6] = [
 const REFUSAL: &str = "This speaker doesn't answer to the name you used.\n\
 Open the dashboard by the speaker's IP address instead, for example https://192.168.1.50.\n\
 Your router's list of devices shows the address. On the speaker's own setup Wi-Fi it is \
-http://192.168.43.1.\n";
+http://192.168.43.1.\n\
+To use a name of your own, add it in the dashboard's settings under System > Advanced > Extra Host Names.\n";
 
 static REFUSED: LogLimit = LogLimit::new();
 
 /// The names this speaker answers to.
-#[derive(Clone)]
+pub static HOST_NAMES: HostNames = HostNames::new();
+
 pub struct HostNames {
-    /// The device name from the config, for owners who use a domain of their own.
-    configured: Arc<str>,
+    /// `allowed_hosts` from the config, for owners who use a name of their own.
+    extra: RwLock<Vec<String>>,
 }
 
 impl HostNames {
-    pub fn new(device_name: &str) -> Self {
-        let name = device_name.trim().to_ascii_lowercase();
+    const fn new() -> Self {
         Self {
-            configured: without_trailing_dot(&name).into(),
+            extra: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Replace the extra names. Call whenever the config is loaded or saved.
+    pub fn set_extra(&self, allowed_hosts: &[String]) {
+        let mut names = Vec::new();
+        for entry in allowed_hosts {
+            match parse_host_name(entry) {
+                Some(name) => names.push(name),
+                None => tracing::warn!("Web: ignoring the allowed host name {:?}", entry),
+            }
+        }
+        *self.extra.write().unwrap_or_else(|e| e.into_inner()) = names;
+    }
+
+    fn is_extra(&self, name: &str) -> bool {
+        let extra = self.extra.read().unwrap_or_else(|e| e.into_inner());
+        extra.iter().any(|n| n == name)
     }
 
     /// Can this `Host` value (`name`, `name:port`, `[v6]` or `[v6]:port`) belong to
@@ -60,16 +79,15 @@ impl HostNames {
                 .strip_suffix(']')
                 .is_some_and(|a| a.parse::<Ipv6Addr>().is_ok());
         }
-        let name = without_trailing_dot(name).to_ascii_lowercase();
-        if !is_host_name(&name) {
+        let Some(name) = parse_host_name(name) else {
             return false;
-        }
+        };
         name.parse::<Ipv4Addr>().is_ok()
             // `localhost`, and short names, which only the local network resolves.
             || !name.contains('.')
             || name == "tauri.localhost"
             || HOME_SUFFIXES.iter().any(|s| name.ends_with(s))
-            || name == *self.configured
+            || self.is_extra(&name)
     }
 
     /// Checks every name the request carries. A request without one is refused:
@@ -100,26 +118,12 @@ fn name_without_port(host: &str) -> Option<&str> {
     }
 }
 
-fn without_trailing_dot(name: &str) -> &str {
-    name.strip_suffix('.').unwrap_or(name)
-}
-
-/// Non-empty labels of letters, digits, hyphens and underscores.
-fn is_host_name(name: &str) -> bool {
-    name.split('.').all(|label| {
-        !label.is_empty()
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    })
-}
-
 /// Outermost layer of both servers: requests for a foreign name never reach a route.
 ///
 /// On the setup Wi-Fi every name leads to the speaker, so that phones find the setup
 /// page. Their probes arrive with foreign names and are sent on to the dashboard's
 /// address, as is anything else that opens a page there.
-pub async fn host_gate(names: HostNames, req: Request, next: Next) -> Response {
+pub async fn host_gate(names: &HostNames, req: Request, next: Next) -> Response {
     if names.accepts_request(req.uri(), req.headers()) {
         return next.run(req).await;
     }
@@ -157,7 +161,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn accepts(host: &str) -> bool {
-        HostNames::new("Encore").accepts(host)
+        HostNames::new().accepts(host)
     }
 
     #[test]
@@ -228,6 +232,7 @@ mod tests {
             "evil.example#.local",
             "user@encore.local",
             "evil.example .local",
+            " encore.evil.example",
             "[]",
             "[::1",
             "[::1]evil.example",
@@ -240,20 +245,31 @@ mod tests {
     }
 
     #[test]
-    fn accepts_the_configured_name_only_as_a_whole() {
-        let names = HostNames::new(" Speaker.Example.com. ");
+    fn accepts_extra_names_only_as_a_whole() {
+        let names = HostNames::new();
+        assert!(!names.accepts("speaker.example.com"));
+        names.set_extra(&[
+            "*".into(),
+            "".into(),
+            ".example.org".into(),
+            " Speaker.Example.com. ".into(),
+        ]);
         assert!(names.accepts("speaker.example.com"));
         assert!(names.accepts("SPEAKER.example.com.:443"));
         assert!(!names.accepts("example.com"));
         assert!(!names.accepts("other.example.com"));
         assert!(!names.accepts("speaker.example.com.evil.example"));
-        assert!(!HostNames::new("").accepts(""));
-        assert!(!HostNames::new("Encore").accepts("encore.example.com"));
+        assert!(!names.accepts("speaker.example.org"));
+        assert!(!names.accepts(""));
+        assert!(names.accepts("encore.local"));
+
+        names.set_extra(&[]);
+        assert!(!names.accepts("speaker.example.com"));
     }
 
     #[test]
     fn every_name_in_a_request_must_be_accepted() {
-        let names = HostNames::new("Encore");
+        let names = HostNames::new();
         let check = |uri: &str, hosts: &[&str]| {
             let mut headers = HeaderMap::new();
             for host in hosts {
@@ -271,7 +287,7 @@ mod tests {
 
     /// Send one request through the gate over a real connection, as if from `peer`.
     async fn answer(peer: [u8; 4], request: &str, host: &str, extra: &str) -> String {
-        let names = HostNames::new("Encore");
+        static NAMES: HostNames = HostNames::new();
         let app = Router::new()
             .route(
                 "/api/system",
@@ -280,7 +296,7 @@ mod tests {
             .route("/ws", get(|| async { "reached" }))
             .fallback(|| async { "reached" })
             .layer(axum::middleware::from_fn(move |req, next| {
-                host_gate(names.clone(), req, next)
+                host_gate(&NAMES, req, next)
             }))
             .layer(axum::Extension(ConnectInfo(SocketAddr::from((peer, 5000)))));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

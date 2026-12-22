@@ -159,6 +159,7 @@ pub async fn config_save_handler(
     }
     match config.save(path) {
         Ok(()) => {
+            crate::web::host::HOST_NAMES.set_extra(&config.network.allowed_hosts);
             info!("API: config saved to {}", CONFIG_PATH);
             (StatusCode::OK, Json(json!({ "status": "saved" })))
         }

@@ -911,6 +911,7 @@ async fn main() -> anyhow::Result<()> {
                             if let Err(e) = cfg.save(config_path) {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
+                                web::host::HOST_NAMES.set_extra(&cfg.network.allowed_hosts);
                                 info!("ClientMsg: config saved");
                                 broadcast_config(&ws_tx_route);
                                 if let Some(ref tx) = led_tx_clone {

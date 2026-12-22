@@ -12,7 +12,7 @@
 pub mod api;
 mod certstore;
 mod fallback;
-mod host;
+pub mod host;
 mod log_limit;
 pub mod tls;
 
@@ -292,18 +292,15 @@ impl Subsystem for WebSubsystem {
             .layer(axum::middleware::from_fn(origin_gate))
             .layer(cors_layer());
 
-        // Read device name from config for the host name check and TLS cert generation
-        let device_name = std::fs::read_to_string(CONFIG_PATH)
-            .ok()
-            .and_then(|s| toml::from_str::<encore_common::config::EncoreConfigFile>(&s).ok())
-            .map(|c| c.device.name)
-            .unwrap_or_else(|| "Encore".into());
+        let config =
+            encore_common::config::EncoreConfigFile::load(CONFIG_PATH.as_ref()).unwrap_or_default();
+        host::HOST_NAMES.set_extra(&config.network.allowed_hosts);
+        // For TLS cert generation
+        let device_name = config.device.name;
 
         // Outermost, so nothing above answers to a name that isn't the speaker's.
-        let host_names = host::HostNames::new(&device_name);
-        let portal_host_names = host_names.clone();
-        let app = app.layer(axum::middleware::from_fn(move |req, next| {
-            host::host_gate(host_names.clone(), req, next)
+        let app = app.layer(axum::middleware::from_fn(|req, next| {
+            host::host_gate(&host::HOST_NAMES, req, next)
         }));
 
         // Build TLS config: try the runtime CA-signed cert, then the build-provided
@@ -336,9 +333,7 @@ impl Subsystem for WebSubsystem {
             let shutdown_redir = ctx.shutdown.resubscribe();
             let http_state = state;
             tokio::spawn(async move {
-                if let Err(e) =
-                    run_http_portal(https_port, shutdown_redir, http_state, portal_host_names).await
-                {
+                if let Err(e) = run_http_portal(https_port, shutdown_redir, http_state).await {
                     warn!("HTTP portal server failed: {}", e);
                 }
             });
@@ -612,7 +607,6 @@ async fn run_http_portal(
     https_port: u16,
     mut shutdown: broadcast::Receiver<()>,
     app_state: Arc<AppState>,
-    host_names: host::HostNames,
 ) -> Result<()> {
     // Build the full app router (same as HTTPS but over HTTP). The
     // http_local_gate layer below keeps these routes off the LAN.
@@ -662,8 +656,8 @@ async fn run_http_portal(
         }))
         .layer(axum::middleware::from_fn(origin_gate))
         .layer(cors_layer())
-        .layer(axum::middleware::from_fn(move |req, next| {
-            host::host_gate(host_names.clone(), req, next)
+        .layer(axum::middleware::from_fn(|req, next| {
+            host::host_gate(&host::HOST_NAMES, req, next)
         }));
 
     let socket = tokio::net::TcpSocket::new_v4().context("create HTTP portal socket")?;

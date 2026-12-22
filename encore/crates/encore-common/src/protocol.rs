@@ -808,6 +808,9 @@ pub struct EncoreConfig {
     pub ap_keep_alive: bool,
     pub ap_ssid: Option<String>,
     pub ap_password: Option<String>,
+    /// `None` from a dashboard that doesn't know the setting: keep what is stored.
+    #[serde(default)]
+    pub allowed_hosts: Option<Vec<String>>,
     pub vpn_enabled: bool,
     pub vpn_private_key: Option<String>,
     pub vpn_address: Option<String>,
@@ -827,7 +830,12 @@ pub struct EncoreConfig {
 impl Default for EncoreConfig {
     /// Matches EncoreConfigFile::default() — the canonical source of truth.
     fn default() -> Self {
-        Self::from_file(&crate::config::EncoreConfigFile::default())
+        Self {
+            // Dashboards use this before the config has arrived. Saving it must not
+            // clear the stored names.
+            allowed_hosts: None,
+            ..Self::from_file(&crate::config::EncoreConfigFile::default())
+        }
     }
 }
 
@@ -864,6 +872,7 @@ impl EncoreConfig {
             ap_keep_alive: cfg.network.ap_keep_alive,
             ap_ssid: cfg.network.ap_ssid.clone(),
             ap_password: cfg.network.ap_password.clone(),
+            allowed_hosts: Some(cfg.network.allowed_hosts.clone()),
             vpn_enabled: cfg.vpn.enabled,
             vpn_private_key: cfg.vpn.private_key.clone(),
             vpn_address: cfg.vpn.address.clone(),
@@ -981,6 +990,10 @@ impl EncoreConfig {
                     .ap_password
                     .clone()
                     .or_else(|| existing.network.ap_password.clone()),
+                allowed_hosts: self
+                    .allowed_hosts
+                    .clone()
+                    .unwrap_or_else(|| existing.network.allowed_hosts.clone()),
             },
             vpn: VpnConfig {
                 enabled: self.vpn_enabled,
@@ -2178,6 +2191,23 @@ mod tests {
     }
 
     #[test]
+    fn allowed_hosts_survive_a_dashboard_that_does_not_know_them() {
+        let mut existing = EncoreConfigFile::default();
+        existing.network.allowed_hosts = vec!["speaker.example.com".into()];
+        let mut json = serde_json::to_value(EncoreConfig::from_file(&existing)).unwrap();
+        json.as_object_mut().unwrap().remove("allowed_hosts");
+        let mut proto: EncoreConfig = serde_json::from_value(json).unwrap();
+        let kept = proto.to_file_merge(&existing).network.allowed_hosts;
+        assert_eq!(kept, ["speaker.example.com"]);
+        let kept = EncoreConfig::default().to_file_merge(&existing).network;
+        assert_eq!(kept.allowed_hosts, ["speaker.example.com"]);
+
+        proto.allowed_hosts = Some(Vec::new());
+        let cleared = proto.to_file_merge(&existing).network.allowed_hosts;
+        assert!(cleared.is_empty());
+    }
+
+    #[test]
     fn to_file_merge_preserves_all_secrets_when_none() {
         use crate::config::*;
         // On-file config carries every kind of secret this device stores.
@@ -2388,6 +2418,7 @@ mod tests {
             ap_keep_alive: false,
             ap_ssid: Some("ap-ssid".into()),
             ap_password: Some("ap-pass".into()),
+            allowed_hosts: Some(vec!["speaker.example.com".into()]),
             vpn_enabled: true,
             vpn_private_key: Some("vpn-pk".into()),
             vpn_address: Some("10.9.0.2/32".into()),

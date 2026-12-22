@@ -2,6 +2,7 @@
 
 use crate::components::TextField;
 use crate::dom;
+use encore_common::config::parse_host_name;
 use encore_common::protocol::{ClientMsg, EncoreConfig};
 
 pub fn render(container: &web_sys::Element) {
@@ -88,6 +89,17 @@ pub fn render(container: &web_sys::Element) {
                 "",
             ),
             field_toggle("cfg-ap-keep-alive", "Keep AP Alive", cfg.ap_keep_alive),
+            TextField::create(
+                "cfg-allowed-hosts",
+                "Extra Host Names",
+                &cfg.allowed_hosts.unwrap_or_default().join(", "),
+                "speaker.example.com",
+            ),
+            field_note(
+                "Only needed to open this dashboard under a name of your own. \
+                 The IP address, .local and the usual home network names always work. \
+                 Separate several names with commas.",
+            ),
         ],
     );
 
@@ -276,6 +288,17 @@ fn get_input_value(id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Has the user changed this text field since it was drawn or last saved?
+fn take_edit(id: &str) -> bool {
+    use wasm_bindgen::JsCast;
+    let input = dom::get_el(id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+    input.is_some_and(|input| {
+        let edited = input.value() != input.default_value();
+        input.set_default_value(&input.value());
+        edited
+    })
+}
+
 fn get_checkbox(id: &str) -> bool {
     use wasm_bindgen::JsCast;
     dom::get_el(id)
@@ -286,7 +309,26 @@ fn get_checkbox(id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The extra host names as typed, or the first one that isn't a host name.
+fn parse_host_names(text: &str) -> Result<Vec<String>, String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| parse_host_name(entry).ok_or_else(|| entry.to_string()))
+        .collect()
+}
+
 fn save_config() {
+    let allowed_hosts = match parse_host_names(&get_input_value("cfg-allowed-hosts")) {
+        Ok(names) => names,
+        Err(entry) => {
+            crate::components::toast::error(&format!(
+                "Not saved. \"{entry}\" isn't a host name. Enter names like \
+                 speaker.example.com, without https:// or a port."
+            ));
+            return;
+        }
+    };
     let config = EncoreConfig {
         device_name: get_input_value("cfg-name"),
         master_volume: get_input_value("cfg-master-vol").parse().unwrap_or(70),
@@ -371,6 +413,9 @@ fn save_config() {
         ap_keep_alive: get_checkbox("cfg-ap-keep-alive"),
         ap_ssid: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_ssid.clone())),
         ap_password: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_password.clone())),
+        // The form may be older than what is stored, or was drawn before the config
+        // arrived. Only an edit may replace the stored names.
+        allowed_hosts: take_edit("cfg-allowed-hosts").then_some(allowed_hosts),
         vpn_enabled: get_checkbox("cfg-vpn-en"),
         vpn_private_key: {
             let v = get_input_value("cfg-vpn-key");

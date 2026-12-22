@@ -181,7 +181,8 @@ If your router gives devices another ending, or you use a domain of your own, ei
 - set the speaker's name in the dashboard to the full name you want to use, such as
   `speaker.example.com`, and reboot the speaker. Only that exact name is then accepted in
   addition. It also becomes the name shown in Spotify and Bluetooth, and the `.local` name
-  changes with it (here to `speakerexamplecom.local`).
+  changes with it (here to `speakerexamplecom.local`). The speaker's certificate doesn't
+  cover a name like this, so the browser keeps warning about it even with the CA installed.
 
 ### Can't SSH into device
 

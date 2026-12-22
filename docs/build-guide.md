@@ -74,7 +74,8 @@ This builds both the WASM web dashboard and the ARM binary:
 1. `wasm-pack` compiles `encore-wasm` to WebAssembly
 2. `build_spotify_runtime.py` packs the libraries that [Spotify's player](spotify.md) needs. The
    first time, it fetches five Debian packages and checks them against pinned checksums.
-   `SKIP_SPOTIFY=1 make encore` leaves this out, and Spotify with it
+   `fetch_spotify_logos.py` gets [Spotify's logo](spotify.md#the-logo) for the dashboard.
+   `SKIP_SPOTIFY=1 make encore` leaves both out, and Spotify with them
 3. `cargo-zigbuild` cross-compiles `encore-firmware` for `armv7-unknown-linux-musleabihf`
 
 The binary is statically linked against musl libc — no shared library dependencies on the device.

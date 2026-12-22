@@ -170,6 +170,19 @@ of their own and accepted the terms shown in the dashboard. Spotify's
 [Terms of Use](https://www.spotify.com/legal/end-user-agreement/) and
 [Developer Terms](https://developer.spotify.com/terms) apply to it.
 
+### Spotify's logo
+
+The dashboard shows Spotify's logo wherever it shows something from Spotify, because Spotify
+requires that. It says where the music comes from, and nothing about Spotify approving of Encore.
+
+The logo belongs to Spotify. Encore's license doesn't cover it, and this project can't give anyone
+a right to it. That is why the files aren't in this repository.
+[`scripts/build/fetch_spotify_logos.py`](scripts/build/fetch_spotify_logos.py) fetches them from
+Spotify, unchanged, and they become part of the binary. Whoever builds Encore with them or passes
+it on does that under Spotify's [Developer Terms](https://developer.spotify.com/terms) and
+[Branding Guidelines](https://developer.spotify.com/documentation/design).
+`SKIP_SPOTIFY=1 make encore` builds without them.
+
 ### Libraries for Spotify's player
 
 Release binaries contain these files from Debian 13 for `armhf`, unmodified. Encore itself does

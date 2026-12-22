@@ -75,8 +75,14 @@ jobs:
           path: build/spotify-runtime/cache
           key: spotify-runtime-${{ hashFiles('scripts/build/build_spotify_runtime.py') }}
 
+      - name: Cache Spotify's logo
+        uses: actions/cache@v6
+        with:
+          path: encore/web/branding/spotify-*.svg
+          key: spotify-logo-${{ hashFiles('scripts/build/fetch_spotify_logos.py') }}
+
       - name: Build Encore
-        run: BUILD_VERSION="${GITHUB_REF_NAME}" make encore
+        run: RELEASE=1 BUILD_VERSION="${GITHUB_REF_NAME}" make encore
 
       - name: Upload Encore binary
         uses: actions/upload-artifact@v6
@@ -183,7 +189,7 @@ jobs:
 
             ## Libraries inside
 
-            For Spotify, the binary contains unmodified libraries from Debian 13 (glibc, libgcc, libstdc++, libatomic and the certificate list). [LEGAL.md](https://github.com/ScottNorton/Encore/blob/${{ github.ref_name }}/LEGAL.md) lists the exact versions, their licenses, and where to get their source code. Spotify's own player is not included: a speaker fetches it from Spotify once its owner sets it up.
+            For Spotify, the binary contains unmodified libraries from Debian 13 (glibc, libgcc, libstdc++, libatomic and the certificate list). [LEGAL.md](https://github.com/ScottNorton/Encore/blob/${{ github.ref_name }}/LEGAL.md) lists the exact versions, their licenses, and where to get their source code. Spotify's own player is not included: a speaker fetches it from Spotify once its owner sets it up. Spotify's logo in the dashboard belongs to Spotify and is not covered by Encore's license.
 
             ## Building a full firmware image
 

@@ -13,6 +13,9 @@ buildroot/
 rootfs/usr/bin/encore
 branding-kit/
 
+# Spotify's logo belongs to Spotify. The build fetches it, and it must never be published here.
+encore/web/branding/spotify-*
+
 # Downloaded/built artifacts (not source)
 firmware/*.cpio.gz
 firmware/initramfs/

@@ -127,6 +127,19 @@ unmodified, from Debian packages with fixed checksums, adds the PulseAudio stand
 everything fits together, and packs it. `make encore` runs it and makes the result part of the
 binary. That adds 2 MB. `SKIP_SPOTIFY=1 make encore` builds without it.
 
+### The logo
+
+Spotify wants its logo next to everything that comes from it. But its permission can't be passed
+on, so the files can't be in a repository that lets everyone copy and change what is in it.
+`scripts/build/fetch_spotify_logos.py` gets them from Spotify instead, and Git ignores them. If that
+fails, the build goes on, and the dashboard shows the word "Spotify". A build that others get needs
+the logo: `RELEASE=1 make encore` insists on it.
+
+If you change the dashboard, keep to Spotify's
+[guidelines](https://developer.spotify.com/documentation/design): the logo at least 70 pixels wide
+or the icon at least 21, half the icon's height free on every side, white on dark and black on
+light, and never changed, animated, covered or next to another brand's logo.
+
 ### The API
 
 | Request | Does |

@@ -22,7 +22,7 @@ else
   RUN_LINUX = bash -lc "cd '$(CURDIR)' && $(1)"
 endif
 
-.PHONY: help test test-spotify test-spotify-arm lint lint-app tls firmware wasm encore app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
+.PHONY: help test test-spotify test-spotify-arm lint lint-app tls firmware wasm encore spotify-logos app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
 
 # Default target — show usage
 .DEFAULT_GOAL := help
@@ -126,8 +126,13 @@ wasm:
 encore: wasm
 	bash scripts/build/build_encore.sh
 
+# The dashboard shows Spotify's logo, as Spotify requires. The files are Spotify's, so they aren't in
+# this repository and have to be fetched. `make encore` does that by itself.
+spotify-logos:
+	python3 -c '' 2>/dev/null && P=python3 || P=python; $$P scripts/build/fetch_spotify_logos.py
+
 # Assemble web dashboard + branding into build/app-dist/ for Tauri
-app-dist: wasm
+app-dist: wasm spotify-logos
 	@echo "=== Assembling app-dist ==="
 	rm -rf build/app-dist
 	mkdir -p build/app-dist/branding

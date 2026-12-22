@@ -74,6 +74,17 @@ class OnlyHttps(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def download(url):
+    problem = None
+    for _ in range(3):
+        try:
+            with urllib.request.build_opener(OnlyHttps).open(url, timeout=60) as r:
+                return r.read(16 * MB + 1)
+        except OSError as e:
+            problem = e
+    raise Refused(f"{url} can't be fetched: {problem}")
+
+
 def fetch(archive, path, checksum):
     """A Debian package, from the cache or from Debian. Its checksum always decides."""
     name = path.rsplit("/", 1)[1]
@@ -83,22 +94,14 @@ def fetch(archive, path, checksum):
             data = f.read()
         if hashlib.sha256(data).hexdigest() == checksum:
             return data
-    problem = None
-    for _ in range(3):
-        try:
-            with urllib.request.build_opener(OnlyHttps).open(SNAPSHOT.format(archive, path), timeout=60) as r:
-                data = r.read(16 * MB + 1)
-        except OSError as e:
-            problem = e
-            continue
-        if hashlib.sha256(data).hexdigest() != checksum:
-            raise Refused(f"{name} doesn't match Debian's checksum")
-        print(f"  fetched {name}")
-        os.makedirs(os.path.dirname(cached), exist_ok=True)
-        with open(cached, "wb") as f:
-            f.write(data)
-        return data
-    raise Refused(f"{name} can't be fetched: {problem}")
+    data = download(SNAPSHOT.format(archive, path))
+    if hashlib.sha256(data).hexdigest() != checksum:
+        raise Refused(f"{name} doesn't match Debian's checksum")
+    print(f"  fetched {name}")
+    os.makedirs(os.path.dirname(cached), exist_ok=True)
+    with open(cached, "wb") as f:
+        f.write(data)
+    return data
 
 
 def deb_files(deb):

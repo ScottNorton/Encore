@@ -362,8 +362,8 @@ hardware discoveries. See [CONTRIBUTING.md](CONTRIBUTING.md). Areas where help m
 ## Legal
 
 This is an independent community project. It is not affiliated with, endorsed by, or
-associated with Harman International, Samsung, or Microsoft. No proprietary firmware is
-distributed in this repository; the build process requires the user's own copy of the stock
+associated with Harman International, Samsung, Microsoft, or Spotify. No proprietary firmware
+is distributed in this repository; the build process requires the user's own copy of the stock
 firmware image. See [LEGAL.md](LEGAL.md) for trademark notices, reverse engineering
 disclosures, and third-party attribution.
 
@@ -378,6 +378,6 @@ that it will be useful, but without any warranty. The documentation in `docs/` i
 under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 The stock firmware itself (the kernel image, the bootloader, and the vendor's userland) is not
-in this repository. A few pieces from other projects are, each under its own license: the
+in this repository, and neither are Spotify's player and logo. A few pieces from other projects are, each under its own license: the
 Bluetooth codecs, the dashboard font, the USB gadget kernel modules, and some Marvell WLAN
 configuration files. [LEGAL.md](LEGAL.md) lists them and says where their source is.

@@ -32,6 +32,8 @@ fn main() {
     // Rerun when the code changes so the stamp tracks the build (the C compile below
     // adds its own rerun rules, which would otherwise be the only ones).
     println!("cargo:rerun-if-changed=src");
+    // Spotify's logo is fetched into this folder. New files go unnoticed otherwise.
+    println!("cargo:rerun-if-changed=../../web/branding");
 
     include_spotify_runtime();
 

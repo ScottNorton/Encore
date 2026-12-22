@@ -1761,7 +1761,8 @@ canvas {
 .sp-open:hover { color: var(--accent); }
 .spotify-logo { display: inline-flex; flex-shrink: 0; }
 .spotify-logo.full img { width: 84px; height: auto; margin: 8px 0; }
-.spotify-logo.icon img { width: 24px; height: 24px; }
+/* Spotify wants half the icon's height kept free on every side. */
+.spotify-logo.icon img { width: 24px; height: 24px; margin: 0 2px; }
 .spotify-logo .on-light { display: none; }
 [data-theme='light'] .spotify-logo .on-light { display: block; }
 [data-theme='light'] .spotify-logo .on-dark { display: none; }

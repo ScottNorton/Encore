@@ -183,6 +183,12 @@ jobs:
           path: build/spotify-runtime/cache
           key: spotify-runtime-${{ hashFiles('scripts/build/build_spotify_runtime.py') }}
 
+      - name: Cache Spotify's logo
+        uses: actions/cache@v6
+        with:
+          path: encore/web/branding/spotify-*.svg
+          key: spotify-logo-${{ hashFiles('scripts/build/fetch_spotify_logos.py') }}
+
       - name: Build Encore
         run: make encore
 

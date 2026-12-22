@@ -127,7 +127,7 @@ Runs on pull requests to `main`, every Monday at 06:00 UTC, and on manual dispat
 | **Build ARM binary** | `wasm-pack build` → `cargo zigbuild --release` → `llvm-strip` | Verify ARM binary compiles, upload as artifact |
 | **Build firmware image** | Downloads stock image → `build_firmware.sh` | Proves the combined image builds; nothing is uploaded |
 | **Verify** | `make verify VERIFY_ARGS=--history` | Credential leak + line ending checks |
-| **Dependency audit** | `cargo audit` | RUSTSEC advisories; informational, with an allow-list in `encore/.cargo/audit.toml` |
+| **Dependency audit** | `cargo audit` | Fails on known RUSTSEC vulnerabilities; reviewed exceptions are in `encore/.cargo/audit.toml` |
 
 ### Release (`release.yml`)
 

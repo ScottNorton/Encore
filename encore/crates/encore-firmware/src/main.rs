@@ -28,6 +28,7 @@ mod network;
 mod sense;
 #[cfg(target_os = "linux")]
 mod spotify;
+mod ssh;
 mod subsystem;
 #[cfg(target_os = "linux")]
 mod vpn;
@@ -195,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
         use tokio::sync::mpsc;
 
         // ── MCU (I2C hardware driver, shared with LED subsystem) ──
+        ssh::start();
         let mcu = match mcu::Mcu::open() {
             Ok(mut m) => {
                 info!("MCU: opened I2C bus");

@@ -8,6 +8,8 @@ pub fn render(container: &web_sys::Element) {
     // Pull current BT status so the Stage BT card resolves immediately.
     crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::RequestStatus));
 
+    crate::ssh::warning(container);
+
     // Single centered theatre column (CSS .stage caps width on desktop).
     let stage = dom::el("div", "stage", None);
     stage.set_id("stage");

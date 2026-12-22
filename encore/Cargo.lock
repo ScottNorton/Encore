@@ -1212,6 +1212,7 @@ dependencies = [
  "librespot-playback",
  "microfft",
  "nix 0.29.0",
+ "rand 0.8.8",
  "rcgen",
  "rkyv",
  "rumqttc",
@@ -1219,6 +1220,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha-crypt",
  "time",
  "tokio",
  "tokio-rustls 0.25.0",
@@ -4782,6 +4784,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "170fb83ab34de17dc69aa7c67482b22218ddb85da56546f9bd6b929e32a05930"
 dependencies = [
  "stable_deref_trait",
+]
+
+[[package]]
+name = "sha-crypt"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88e79009728d8311d42d754f2f319a975f9e38f156fd5e422d2451486c78b286"
+dependencies = [
+ "base64ct",
+ "sha2",
 ]
 
 [[package]]

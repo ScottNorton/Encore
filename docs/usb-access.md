@@ -29,11 +29,10 @@ recovery channel when WiFi or the access point is unavailable.
    ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
    ```
 
-   The password is `ridiculous`. The extra `-o` flags are needed because the speaker runs
+   Use the password you set in the dashboard. If you haven't set one, SSH is closed on a new
+   speaker, and you can set one now at `http://10.55.55.1/` under **Settings > System >
+   About**. See [SSH access](troubleshooting.md#ssh-access). The extra `-o` flags are needed because the speaker runs
    Dropbear, an older SSH server that needs the legacy RSA host-key algorithms enabled.
-
-   If you are on an untrusted network, change the password with `passwd` after logging in.
-   It is the same on every device by default.
 
 WiFi access still works as before: join the `Invoke-XXXX` network (password `ridiculous`),
 let the captive portal open the dashboard, or browse to `http://192.168.43.1`. SSH reaches

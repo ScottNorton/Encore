@@ -5,6 +5,7 @@
 
 use axum::body::Bytes;
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::Json;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
@@ -680,6 +681,14 @@ pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
 
     let _ = std::fs::remove_file("/lsync/encore/config.toml");
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
+    // The old shared SSH password must not survive the reset. If it would, don't restart as if
+    // all was well. Trying again does the rest.
+    let closed = tokio::task::spawn_blocking(crate::ssh::on_factory_reset).await;
+    if !matches!(closed, Ok(Ok(()))) {
+        warn!("Factory reset: could not close SSH: {closed:?}");
+        let why = json!({ "error": "Could not close SSH, try again" });
+        return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
+    }
     let _ = Command::new("sync").output();
 
     tokio::spawn(async {
@@ -687,7 +696,9 @@ pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
         let _ = std::process::Command::new("reboot").output();
     });
 
-    axum::Json(serde_json::json!({ "status": "resetting", "delay_secs": 3 }))
+    IntoResponse::into_response(axum::Json(
+        serde_json::json!({ "status": "resetting", "delay_secs": 3 }),
+    ))
 }
 
 // ── OTA update ──

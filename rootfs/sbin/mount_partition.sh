@@ -31,6 +31,12 @@ if [ -d /lsync/halo ] && [ ! -d /lsync/encore ]; then
     logger -t init "Migrated /lsync/halo to /lsync/encore"
 fi
 
+# ── 2aa. This speaker's own SSH password and host key ──
+# keep: here, before anything below creates /lsync/encore (a speaker without that folder
+# counts as new) and before init starts SSH. It can't stop the boot: it always returns,
+# and nothing below depends on it.
+sh /sbin/ssh_access.sh
+
 # ── 2b. Self-heal /lsync if wiped ──
 # /config → /lsync/misc/config, /data → /lsync/data1 (symlinks in stock rootfs).
 # If these are missing, WiFi/AP won't start. Restore from factory defaults baked

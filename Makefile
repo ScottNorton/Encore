@@ -83,6 +83,13 @@ lint:
 		-D warnings \
 		-A clippy::too_many_arguments -A clippy::type_complexity -A clippy::needless_range_loop
 
+# SSH password test with real mounts. Linux only. It gets root and a mount namespace of its
+# own, so this computer's files stay as they are.
+.PHONY: test-ssh
+test-ssh:
+	cd encore && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo unshare --mount --propagation private" \
+		cargo test -p encore-firmware ssh:: -- --ignored --test-threads=1
+
 # Clippy gate for the desktop app, kept out of `lint` because it needs Tauri's system
 # packages (WebKitGTK and friends on Linux). The app embeds build/app-dist when it
 # compiles, so run `make app-dist` first; CI uses a placeholder page instead.

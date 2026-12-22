@@ -276,9 +276,13 @@ speaker comes up as a USB network adapter at `10.55.55.1` with the dashboard at
 so it also works as a recovery path when WiFi or the access point is down. See
 [docs/usb-access.md](docs/usb-access.md).
 
-Root SSH is available at the speaker's IP (user `root`, password `ridiculous`). The
-credentials are the same on every Encore device, so change the password if your network
-isn't trusted. See [SECURITY.md](.github/SECURITY.md).
+Root SSH stays closed until you set a password for the speaker, during setup or later in the
+dashboard under **Settings > System > About**. The speaker asks you to confirm it with a long
+press of its Bluetooth button. See [SSH access](docs/troubleshooting.md#ssh-access).
+
+If your speaker already ran an older Encore, it keeps accepting the password every speaker
+used to have, `ridiculous`, until you set your own. Please do: anyone on your network can log
+in with the old one.
 
 ### Going Back to Stock
 

@@ -170,7 +170,12 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 
 ### Can't SSH into device
 
-- Default credentials: `root` / `ridiculous`
+- The user is `root`, and the password is the one you set in the dashboard. A speaker without
+  one accepts nobody. See [SSH access](#ssh-access) for how to set or replace it.
+- "REMOTE HOST IDENTIFICATION HAS CHANGED" is expected once, after the update that gives each
+  speaker its own key and a restart. Forget the old key with `ssh-keygen -R encore.local` (and
+  the same for the IP address, if you use it). If it comes up at any other time, find out why
+  before you type the password.
 - Use legacy SSH options (the device has an old dropbear):
   ```bash
   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@encore.local
@@ -179,12 +184,45 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 - **If WiFi and the AP are both unavailable**, reach the device over USB instead. Plug
   a USB cable from the speaker into your computer and SSH to `root@10.55.55.1`. See
   [Reaching the device over USB](#reaching-the-device-over-usb) below.
-- **Alternative — ADB**: The stock `init.rc` activates ADB (`/sbin/adbd-root` respawns).
-  Connect via USB and use `adb shell` for root access. The kernel's Android composite gadget
-  also has a CDC ACM function (`/dev/ttyGS0`) — the ramdisk `inittab` runs a getty on it,
-  but the main rootfs `init.rc` only lists `"adb"` in the active USB functions (ACM is
-  configured but not activated). To enable USB serial, you would need to add `acm` to the
-  `functions` sysfs attribute.
+- ADB is not a way in. The stock `init.rc` contains the service, but it is disabled and nothing
+  starts it, and the USB port is used for the network link above.
+
+### SSH access
+
+Each speaker has its own root password, and a new speaker accepts nobody until you set one.
+
+The dashboard shows the state under **Settings > System > About**:
+
+| Password | Meaning |
+|---|---|
+| Default | The old password every speaker had, `ridiculous`, still works. Anyone on your network can log in and control the speaker completely. Set your own. |
+| Own | Only the password you set works. |
+| Closed | Nobody can log in until you set a password. |
+
+**Set or change it:** enter a password there or let the page suggest one, and click **Set**. Two
+white lights then circle on the ring. Hold the Bluetooth button on the speaker for a few seconds
+to confirm. The page says when to press and whether it worked. The new password counts from the
+next login. **Close SSH** removes the password in the same way.
+
+If the page asks you to restart before you log in, do so. The speaker then uses its own SSH key.
+Until then it identifies itself with one that is public.
+
+If the page says that someone else is changing the password, don't press the button. The
+dashboard has no login, so anyone on your network can ask for a change, but only somebody at
+the speaker can confirm it.
+
+**Lost it?** Set a new one the same way. The old one can't be shown, because only a hash of it is
+stored. `passwd` on the speaker doesn't work, because the system is read-only.
+
+**If Encore doesn't start,** SSH still works with your password, over WiFi and over USB. If the
+password is lost as well, flash working firmware ([flashing.md](flashing.md)) and set a new one in
+the dashboard. One case is left: with `/lsync/encore/disabled` in place, Encore stays off after a
+flash too, because `/lsync` isn't touched, and removing that file takes the password.
+
+**Speakers that already ran an older Encore** keep accepting the password every speaker used to
+have, `ridiculous`, until you set your own. The dashboard shows a warning until then. If you only
+updated the Encore binary, install the full firmware (`rootfs.squashfs`) first. The part that
+applies the password at boot is in there. Going back to older firmware brings `ridiculous` back.
 
 ## HTTPS / TLS Setup
 
@@ -227,8 +265,17 @@ One limit remains. A speaker that never gets onto a network cannot learn the dat
 
 ## Factory Reset
 
-The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.). To fully
-reset the device and trigger the first-boot setup wizard, you need to clear it manually via SSH.
+The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.).
+
+The simplest way is **Settings > System > Reboot > Factory Reset** in the dashboard. It clears
+the settings and the WiFi network, and the speaker comes back in setup mode. Your SSH password
+stays. To remove it too, for example before giving the speaker away, use **Close SSH** above
+**Factory Reset** first and confirm with the Bluetooth button. SSH is then closed until a new
+password is set. A speaker still on the old shared password is closed by the reset.
+If only the Encore binary was updated on it, you need the full firmware to open SSH again.
+
+You can also clear things by hand over SSH, as follows. Leave `/lsync/encore/ssh` alone:
+without `root.hash` in it, the speaker accepts the old shared password again.
 
 ### Reset Encore Config Only
 
@@ -317,7 +364,7 @@ See [flashing.md](flashing.md) for the full procedure.
 
 ### Persistent storage corrupted
 
-If `/lsync` is corrupted and causing boot issues, you can format it from U-Boot or by flashing a fresh image. The rootfs itself is read-only (SquashFS), so corruption only affects the writable yaffs2 partitions.
+If `/lsync` is corrupted and causing boot issues, flashing a fresh image does not help, because it leaves `/lsync` alone. There is no tested way to clear only this partition from U-Boot. Do not use the `nanderase 0 2048` command from the examples in Harman's package: it erases the whole chip, including the bootloader and the factory data that only your speaker has. The rootfs itself is read-only (SquashFS), so corruption only affects the writable yaffs2 partitions.
 
 ## Crash Diagnostics
 

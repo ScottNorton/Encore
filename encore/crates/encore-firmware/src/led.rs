@@ -198,6 +198,8 @@ impl Subsystem for LedSubsystem {
         let mut frame_num: u32 = 0;
         let mut vol_arc_countdown: u32 = 0;
         let mut is_first_frame: bool = true;
+        let mut press_shown = false;
+        let now = std::time::Instant::now;
         let mut bin_playback: Option<BinPlayer> = None;
         let mut ticker = interval(FRAME_INTERVAL);
 
@@ -240,11 +242,18 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(McuEvent::TouchLongPress)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::VoiceTrigger);
                             }
+                            // Too short for the request below, but not meant for pairing either.
+                            Ok(Some(McuEvent::BluetoothShort))
+                                if crate::ssh::PRESS.is_waiting(now()) => {}
                             Ok(Some(McuEvent::BluetoothShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::BluetoothToggle);
                             }
                             Ok(Some(McuEvent::BluetoothLong)) => {
-                                debug!("MCU: bluetooth long press (reserved)");
+                                // keep: the only place that may confirm a request. It has to be
+                                // the real button, so nothing from the network may lead here.
+                                if !crate::ssh::PRESS.pressed(now()) {
+                                    debug!("MCU: bluetooth long press, nothing to confirm");
+                                }
                             }
                             Ok(Some(McuEvent::MicShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::MicToggle);
@@ -264,10 +273,28 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(event)) => {
                                 debug!("MCU event: {:?}", event);
                             }
-                            Ok(None) => {} // no event pending
+                            Ok(None) => crate::ssh::PRESS.no_event(now()),
                             Err(e) => {
                                 debug!("MCU read_event error: {}", e);
                             }
+                        }
+
+                        // While a request waits for the button, the ring shows that and nothing
+                        // else. Animations and volume from the network wait until it is over.
+                        let waiting = crate::ssh::PRESS.is_waiting(now());
+                        if waiting != press_shown {
+                            press_shown = waiting;
+                            is_first_frame = true;
+                            if let Some(player) = &mut bin_playback {
+                                player.is_first_batch = true;
+                            }
+                        }
+                        if waiting {
+                            let frame = render_waiting_for_press(frame_num);
+                            let _ = mcu.set_led_frames(&[frame], is_first_frame);
+                            is_first_frame = false;
+                            frame_num = frame_num.wrapping_add(1);
+                            continue;
                         }
                     }
 
@@ -478,6 +505,17 @@ impl Subsystem for LedSubsystem {
 
         Ok(())
     }
+}
+
+/// The ring while the speaker waits for the Bluetooth button: two white lights that circle
+/// opposite each other.
+fn render_waiting_for_press(frame_num: u32) -> [u8; LED_FRAME_SIZE] {
+    let mut frame = [0u8; LED_FRAME_SIZE];
+    let step = (frame_num / 3 % 12) as usize;
+    for led in [step, (step + 6) % 12] {
+        frame[led * 3..led * 3 + 3].fill(255);
+    }
+    frame
 }
 
 /// Render a single animation frame.

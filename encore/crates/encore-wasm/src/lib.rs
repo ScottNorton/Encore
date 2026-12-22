@@ -15,6 +15,7 @@ mod haptic;
 mod pages;
 mod panels;
 mod router;
+mod ssh;
 mod state;
 mod style;
 mod theme;

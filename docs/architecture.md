@@ -21,6 +21,7 @@ Power on
     → /etc/init.d/S02bootlog    — persistent boot logging
     → /sbin/mount_partition.sh  — OUR MAIN ENTRY POINT
       → mount /factory_setting and /lsync (persistent storage)
+      → ssh_access.sh             (this speaker's own SSH password and host key)
       → wpa_supplicant_setup.sh (stock WiFi init)
       → start_ap.sh &             (backgrounded — always-on AP: Invoke-XXXX)
       → auto_wifi_firewall.sh &   (backgrounded — connect WiFi + activate firewall)
@@ -121,6 +122,10 @@ rejected, and CORS is limited to that same allowlist.
 | `/api/config` | GET | Read config file (passwords and VPN keys are redacted) |
 | `/api/config` | POST | Save config file (absent or blank secrets keep their stored value) |
 | `/api/logs` | GET | Log history as JSON array |
+| `/api/ssh` | GET | Who can log in over SSH, and whether a change is waiting for the button |
+| `/api/ssh/password` | POST | Ask to set the root password (made after a long press of the Bluetooth button) |
+| `/api/ssh/close` | POST | Ask to remove the password and close SSH (same button press) |
+| `/api/ssh/progress`, `/api/ssh/cancel` | POST | Follow or cancel a request, by the id it returned |
 | `/api/crashes` | GET | All crash reports |
 | `/api/crashes/{subsystem}` | GET | Last crash for a subsystem |
 | `/api/wifi/scan` | GET | Trigger WiFi scan |
@@ -133,6 +138,19 @@ rejected, and CORS is limited to that same allowlist.
 | `/api/ws` | GET | WebSocket upgrade for real-time telemetry |
 
 Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](troubleshooting.md).
+
+### SSH access
+
+The rootfs is read-only and the same on every speaker, so a speaker's own SSH password hash and host key live in `/lsync/encore/ssh/` (root only). `ssh_access.sh` mounts them over `/etc/shadow` and `/etc/rsa_host_key` at boot, before init starts Dropbear. Dropbear reads the shadow file at every login, so a change from the dashboard counts immediately; the host key counts from the next restart.
+
+| `/lsync/encore/ssh/root.hash` | Who can log in |
+|---|---|
+| a SHA-512 crypt hash | whoever knows this speaker's password |
+| `closed` | nobody (new speakers, and after removing the password) |
+| damaged | nobody |
+| missing, on a speaker that already ran Encore | whoever knows the old shared password |
+
+The API has no login, so a request alone changes nothing. It waits up to 60 seconds for a long press of the Bluetooth button, which only the loop in `led.rs` reports, straight from the button controller. One request can wait at a time, others are refused, and there is a 10-second pause after each. While one waits, the `/api/debug/` tools are off, because they can talk to that controller, and once they have changed something, requests are refused until the next restart.
 
 ## WebSocket Protocol
 

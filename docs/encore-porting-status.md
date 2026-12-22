@@ -325,7 +325,7 @@ Encore adds a USB network gadget the stock firmware does not configure for end u
 | Bring-up | `rootfs/sbin/usb_gadget.sh`, self-healed by `usb_gadget_monitor.sh` |
 | Kernel patches | Tracked as diffs in `scripts/device/usb-gadget-patches/`, rebuilt with `scripts/device/build_usb_gadget_modules.sh` |
 
-**SSH note**: the speaker runs Dropbear (an older SSH server). Add `-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa`. User `root`, password `ridiculous` (same on every device; change with `passwd` on an untrusted network).
+**SSH note**: the speaker runs Dropbear (an older SSH server). Add `-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa`. User `root`, with the password set in the dashboard (see [SSH access](troubleshooting.md#ssh-access)).
 
 **Known limitation (open)**: the `mv_udc` controller stalls multi-packet bulk transfers, so the gadget MTU is fixed at 400 bytes. This keeps every frame a single USB packet, so the stall never triggers. It caps throughput (measured around 7 MB/s, which is fine for the dashboard, SSH, and OTA uploads) but keeps the link reliable. Raising the MTU brings the stall back. A controller-level fix is future work; the 400-byte MTU is the workaround that ships.
 

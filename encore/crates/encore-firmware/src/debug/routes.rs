@@ -28,6 +28,29 @@ pub fn router() -> Router<Arc<DebugState>> {
         .route("/uart/send", post(uart_send))
         .route("/uart/close", post(uart_close))
         .route("/uart/status", get(uart_status))
+        .layer(axum::middleware::from_fn(not_while_waiting_for_press))
+}
+
+/// keep: a press of the button stands for the owner. These tools talk to the controller that
+/// reports it, so they are off while a request waits for one. Once they were used, there can be
+/// no request until the next restart.
+async fn not_while_waiting_for_press(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use crate::ssh::PRESS;
+    use std::time::Instant;
+
+    let changes = req.method() != axum::http::Method::GET;
+    if !PRESS.allow_hardware_tools(Instant::now(), changes) {
+        let why = "the speaker is waiting for a button press, try again in a minute";
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"ok": false, "error": why})),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 // ── GPIO handlers ───────────────────────────────────────────────────────

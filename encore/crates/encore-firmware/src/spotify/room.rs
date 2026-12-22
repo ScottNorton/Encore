@@ -490,7 +490,8 @@ pub mod tests {
         let fitted = (0..40)
             .take_while(|_| big.write_all(&chunk).is_ok())
             .count();
-        assert_eq!(fitted, CACHE_MB as usize);
+        // Not quite all of it, because the little file from above is there too.
+        assert_eq!(fitted, CACHE_MB as usize - 1);
         drop(big);
 
         // The key arrives on standard input.

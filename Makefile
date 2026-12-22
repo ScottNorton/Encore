@@ -77,7 +77,7 @@ test-spotify:
 		cargo test -p encore-firmware spotify:: -- --ignored --test-threads=1
 
 # The same on 32-bit ARM, with the libraries that become part of Encore. Needs QEMU registered for
-# ARM programs (Debian and Ubuntu: qemu-user-static, gcc-arm-linux-gnueabihf).
+# ARM programs (Debian and Ubuntu: qemu-user, qemu-user-binfmt, gcc-arm-linux-gnueabihf).
 ARM_GLIBC := armv7-unknown-linux-gnueabihf
 ARM_MUSL := armv7-unknown-linux-musleabihf
 test-spotify-arm: export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER := arm-linux-gnueabihf-gcc

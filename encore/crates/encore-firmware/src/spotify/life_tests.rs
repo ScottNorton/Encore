@@ -111,6 +111,8 @@ async fn until<T>(what: &str, seconds: u64, mut look: impl FnMut() -> Option<T>)
 
 impl House {
     fn new(site: Site) -> House {
+        // Shown when a test fails.
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let slots = [(); 3].map(|()| MixerSlot::new());
         let [music, bluetooth, voice] = slots.clone();
         music.set_exclusive(true);
@@ -205,11 +207,18 @@ impl House {
     }
 
     async fn stage(&self, stage: Stage, trouble: Option<Trouble>) {
-        let is = || {
+        let limit = Instant::now() + Duration::from_secs(30);
+        loop {
             let s = self.setup();
-            (s.stage == stage && s.trouble == trouble).then_some(())
-        };
-        until(&format!("{stage:?} {trouble:?}"), 30, is).await;
+            if s.stage == stage && s.trouble == trouble {
+                return;
+            }
+            assert!(
+                Instant::now() < limit,
+                "{s:?} instead of {stage:?} {trouble:?}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn use_key(&self, key: &str) {
@@ -314,10 +323,8 @@ async fn from_a_key_to_music_and_out_again() {
 
     // The ring tells Spotify, and doesn't hear its own echo.
     h.volume.send(55).unwrap();
-    until("the ring's volume", 5, || {
-        (h.status().volume == 55).then_some(())
-    })
-    .await;
+    let percent = || (u32::from(h.status().volume) * 100 + 32_767) / 65_535;
+    until("the ring's volume", 5, || (percent() == 55).then_some(())).await;
     sleep(Duration::from_millis(500)).await;
     assert!(h.wanted_volume.lock().unwrap().is_empty());
     // The app's slider arrives at the ring.

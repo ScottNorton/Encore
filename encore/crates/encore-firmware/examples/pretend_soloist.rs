@@ -87,7 +87,7 @@ mod linux {
                 "--cache-size" => assert!(matches!(value.parse::<u32>(), Ok(0 | 100..))),
                 "--initial-volume" => s.volume = value.parse().unwrap(),
                 "--volume-normalization" => {
-                    assert!(["off", "quiet", "normal", "loud"].contains(value))
+                    assert!(["off", "quiet", "normal", "loud", "auto"].contains(value))
                 }
                 "--integrator-name" => assert_eq!(*value, "encore"),
                 "--ws" => assert_eq!(*value, "127.0.0.1:0"),

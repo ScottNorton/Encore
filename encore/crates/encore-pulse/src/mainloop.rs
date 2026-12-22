@@ -196,7 +196,8 @@ impl Loop {
 
     fn run_tasks(&self) {
         // Only those waiting now, so that tasks adding tasks can't hold up everything else.
-        for _ in 0..lock(&self.events).tasks.len() {
+        let waiting = lock(&self.events).tasks.len();
+        for _ in 0..waiting {
             let Some(task) = lock(&self.events).tasks.pop_front() else {
                 break;
             };

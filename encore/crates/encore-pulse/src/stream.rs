@@ -139,7 +139,8 @@ impl pa_stream {
 
     /// Cuts the connection. Encore then drops whatever hasn't been heard.
     fn hang_up(&self) {
-        if let Some(link) = lock(&self.link).take() {
+        let link = lock(&self.link).take();
+        if let Some(link) = link {
             self.events.unwatch(link.as_raw_fd());
         }
     }

@@ -18,7 +18,8 @@ use super::{archive, system};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{chown, symlink, OpenOptionsExt, PermissionsExt};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{fchown, symlink, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +29,12 @@ use std::time::{Duration, Instant};
 pub const UID: u32 = 5317;
 /// Kernels made for Android only let members of this group use the network.
 const INET_GROUP: libc::gid_t = 3003;
+/// The user of the short-lived process that stops Soloist, so that Soloist can't stop it first.
+const STOPPER: libc::uid_t = UID + 1;
+
+/// Processes and threads together, and open files for each process. Soloist needs far fewer.
+const MOST_THREADS: libc::rlim_t = 192;
+const MOST_FILES: libc::rlim_t = 512;
 
 /// Most it can take up: the program (about 30 MB) and its libraries (4 MB), with room to grow.
 const ROOM_MB: u64 = 64;
@@ -35,6 +42,8 @@ const ROOM_MB: u64 = 64;
 const WRITABLE_MB: u32 = 8;
 /// Soloist's own limit can't go below 100 MB, so the disk is the limit.
 const CACHE_MB: u32 = 12;
+/// Files and folders on each of the two. Empty ones take memory too, but don't count as size.
+const MOST_INODES: u32 = 2048;
 
 const LOADER: &str = "/rt/ld-linux-armhf.so.3";
 const PROGRAM: &str = "bin/soloist";
@@ -72,7 +81,9 @@ impl Room {
         let room = Room {
             dir: dir.to_path_buf(),
         };
-        room.clear();
+        if !room.clear() {
+            return Err(io::Error::other("an earlier Soloist can't be stopped"));
+        }
         fs::create_dir_all(dir)?;
         let size = format!("size={ROOM_MB}m,mode=755");
         mount(c"tmpfs", dir, libc::MS_NOSUID, &size)?;
@@ -108,7 +119,7 @@ impl Room {
         ] {
             fs::write(dir.join("etc").join(file), text)?;
         }
-        let writable = format!("size={WRITABLE_MB}m,mode=755");
+        let writable = format!("size={WRITABLE_MB}m,nr_inodes={MOST_INODES},mode=755");
         mount(c"tmpfs", &dir.join("rw"), HARMLESS, &writable)?;
         // Belongs to root: this is where Encore's own socket and the address of the DNS server are.
         fs::create_dir(dir.join("rw/run"))?;
@@ -116,9 +127,10 @@ impl Room {
             let path = dir.join(d);
             fs::create_dir(&path)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            hand_over(&path)?;
+            hand_over(&fs::File::open(&path)?)?;
         }
-        let cache = format!("size={CACHE_MB}m,mode=700,uid={UID},gid={UID}");
+        let cache =
+            format!("size={CACHE_MB}m,nr_inodes={MOST_INODES},mode=700,uid={UID},gid={UID}");
         mount(c"tmpfs", &dir.join("cache"), HARMLESS, &cache)?;
         // Other people's processes stay hidden, with their command lines.
         let proc = dir.join("proc");
@@ -147,8 +159,10 @@ impl Room {
         }
     }
 
-    /// Puts in Soloist itself, straight from Spotify's archive.
+    /// Puts in Soloist itself, straight from Spotify's archive. This can be tried again after a
+    /// download that broke off.
     pub fn add_soloist(&self, archive: impl Read) -> Result<(), archive::Bad> {
+        let _ = fs::remove_file(self.dir.join(PROGRAM));
         let mut found = false;
         archive::read(archive, ROOM_MB << 20, |path, _, data| {
             if path.rsplit('/').next() != Some("soloist") {
@@ -231,36 +245,43 @@ impl Room {
         Ok(c)
     }
 
-    /// Stops everything Soloist's user is still running, by asking first.
-    pub fn stop_all(&self, patience: Duration) {
-        // Soloist ignores the usual signal for this.
-        for (signal, wait) in [
-            (libc::SIGINT, patience),
-            (libc::SIGKILL, Duration::from_secs(3)),
-        ] {
-            let until = Instant::now() + wait;
-            let all = processes();
-            if all.is_empty() {
-                return;
-            }
-            for pid in all {
-                unsafe { libc::kill(pid, signal) };
-            }
+    /// Stops everything Soloist's user is running, by asking first if there is any patience.
+    /// Returns whether all of it is gone.
+    pub fn stop_all(&self, patience: Duration) -> bool {
+        let wait = |time: Duration| {
+            let until = Instant::now() + time;
             while !processes().is_empty() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(20));
             }
+        };
+        if !patience.is_zero() && !processes().is_empty() {
+            // Soloist ignores the usual signal for this.
+            let _ = signal_all(libc::SIGINT);
+            wait(patience);
         }
+        for _ in 0..30 {
+            if processes().is_empty() {
+                return true;
+            }
+            if let Err(e) = signal_all(libc::SIGKILL) {
+                tracing::warn!("Spotify: Soloist can't be stopped: {e}");
+            }
+            wait(Duration::from_millis(100));
+        }
+        false
     }
 
-    /// Removes the folder. It only ever unmounts, and `remove_dir` leaves anything else alone.
-    fn clear(&self) {
-        self.stop_all(Duration::ZERO);
+    /// Removes the folder, and says whether everything in it has ended. It only ever unmounts,
+    /// and `remove_dir` leaves anything else alone.
+    fn clear(&self) -> bool {
+        let quiet = self.stop_all(Duration::ZERO);
         for d in ["proc", "cache", "rw", ""] {
             if let Ok(at) = c_path(&self.dir.join(d)) {
                 unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
             }
         }
         let _ = fs::remove_dir(&self.dir);
+        quiet
     }
 }
 
@@ -270,18 +291,68 @@ impl Drop for Room {
     }
 }
 
-/// Makes Soloist's user the owner.
-pub fn hand_over(path: &Path) -> io::Result<()> {
-    chown(path, Some(UID), Some(UID))
+/// Makes Soloist's user the owner of an open file or folder. By name it could end up elsewhere.
+pub fn hand_over(file: &fs::File) -> io::Result<()> {
+    fchown(file, Some(UID), Some(UID))
 }
 
-/// Whether a connection to one of Encore's own servers comes from Soloist. It has no business
-/// there, and the dashboard trusts everyone who can reach it.
-pub fn is_soloist(peer: std::net::SocketAddr) -> bool {
-    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
-        let table = fs::read_to_string(table).unwrap_or_default();
-        system::comes_from(&table, peer, UID)
-    })
+/// Whether to let a connection to one of Encore's own servers in. Soloist has no business there,
+/// and the dashboard trusts everyone who can reach it. Connections from the network are fine. One
+/// from this speaker has to belong to a program that isn't Soloist, beyond doubt.
+pub fn is_welcome(peer: SocketAddr) -> bool {
+    match own_addresses() {
+        Ok(ours) if !is_own(peer.ip(), &ours) => true,
+        Ok(_) => system::made_by_another(&tcp_tables(), peer, UID),
+        Err(_) => false,
+    }
+}
+
+/// Whether Soloist is trying to get at something else on this speaker, such as SSH, whose
+/// password everyone knows.
+pub fn trespasses(ours: &[Ipv4Addr]) -> bool {
+    let here = |address| is_own(address, ours);
+    tcp_tables()
+        .iter()
+        .any(|table| system::trespasses(table, UID, here))
+}
+
+fn is_own(address: IpAddr, ours: &[Ipv4Addr]) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(a) => a.is_loopback() || a.is_unspecified() || ours.contains(&a),
+        // Encore's servers don't use it, but others on the speaker may.
+        IpAddr::V6(a) => a.is_loopback() || a.is_unspecified(),
+    }
+}
+
+/// The kernel's lists of connections. A list that can't be read is empty.
+pub fn tcp_tables() -> [String; 2] {
+    ["/proc/net/tcp", "/proc/net/tcp6"].map(|t| fs::read_to_string(t).unwrap_or_default())
+}
+
+/// The addresses of this speaker, by network interface.
+pub fn interfaces() -> io::Result<Vec<(CString, Ipv4Addr)>> {
+    let mut list = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (mut found, mut at) = (Vec::new(), list);
+    while let Some(i) = unsafe { at.as_ref() } {
+        at = i.ifa_next;
+        if !i.ifa_addr.is_null() && unsafe { (*i.ifa_addr).sa_family } as i32 == libc::AF_INET {
+            let address = unsafe { (*i.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr };
+            let name = unsafe { CStr::from_ptr(i.ifa_name) }.to_owned();
+            found.push((name, Ipv4Addr::from(u32::from_be(address))));
+        }
+    }
+    unsafe { libc::freeifaddrs(list) };
+    Ok(found)
+}
+
+pub fn own_addresses() -> io::Result<Vec<Ipv4Addr>> {
+    Ok(interfaces()?
+        .into_iter()
+        .map(|(_, address)| address)
+        .collect())
 }
 
 /// Every live process of Soloist's user.
@@ -292,21 +363,57 @@ pub fn processes() -> Vec<libc::pid_t> {
     all.flatten()
         .filter_map(|e| e.file_name().to_str()?.parse().ok())
         .filter(|pid| {
-            let status = fs::read_to_string(format!("/proc/{pid}/status"));
-            status.is_ok_and(|s| system::owner(&s) == Some(UID))
+            // As bytes, because a process can give itself a name that isn't text.
+            let status = fs::read(format!("/proc/{pid}/status")).unwrap_or_default();
+            system::owner(&String::from_utf8_lossy(&status)) == Some(UID)
         })
         .collect()
+}
+
+/// Sends a signal to all of Soloist's processes at the same moment. The kernel picks them, so
+/// that none can hide, multiply in time to escape, or be mistaken for another.
+///
+/// This takes a process that may signal Soloist's user but nobody else, and that Soloist can't
+/// signal in turn.
+fn signal_all(signal: libc::c_int) -> io::Result<()> {
+    let mut stopper = Command::new("/"); // never started
+    stopper
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let work = move || unsafe {
+        done(libc::setgroups(0, std::ptr::null()))?;
+        done(libc::setresgid(STOPPER, STOPPER, STOPPER))?;
+        done(libc::setresuid(STOPPER, UID, STOPPER))?;
+        // As root this would reach everything on the speaker.
+        if libc::getuid() == STOPPER && libc::geteuid() == UID {
+            libc::kill(-1, signal);
+            libc::_exit(0);
+        }
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    };
+    unsafe { stopper.pre_exec(work) };
+    stopper.spawn()?.wait().map(|_| ())
+}
+
+fn done(r: libc::c_int) -> io::Result<()> {
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Gives up every right, for good. Between the two halves of starting a program only plain system
 /// calls are allowed, so nothing here may allocate memory.
 fn lock_in(root: &CStr) -> io::Result<()> {
-    let ok = |r: libc::c_int| {
-        if r == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+    let ok = done;
+    let limit = |what, most| {
+        let most = libc::rlimit {
+            rlim_cur: most,
+            rlim_max: most,
+        };
+        done(unsafe { libc::setrlimit(what, &most) })
     };
     unsafe {
         // If memory runs out, this goes first, and the speaker keeps working.
@@ -321,12 +428,12 @@ fn lock_in(root: &CStr) -> io::Result<()> {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 5);
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
         // A memory dump could contain the key.
-        ok(libc::setrlimit(libc::RLIMIT_CORE, &none))?;
+        limit(libc::RLIMIT_CORE, 0)?;
+        limit(libc::RLIMIT_NPROC, MOST_THREADS)?;
+        limit(libc::RLIMIT_NOFILE, MOST_FILES)?;
+        // Shared memory of this kind would outlive Soloist. Not every kernel can do this.
+        libc::unshare(libc::CLONE_NEWIPC);
         ok(libc::chroot(root.as_ptr()))?;
         ok(libc::chdir(c"/".as_ptr()))?;
         ok(libc::setgroups(1, &INET_GROUP))?;
@@ -434,7 +541,7 @@ pub mod tests {
             say(&room, "read x < /proc/self/oom_score_adj; echo $x"),
             "1000"
         );
-        assert_eq!(say(&room, "ulimit -c"), "0");
+        assert_eq!(say(&room, "ulimit -c; ulimit -n; ulimit -p"), "0\n512\n192");
         assert_eq!(say(&room, "echo $HOME $PATH; pwd"), "/rw/data /bin\n/");
         assert_eq!(
             say(&room, "[ -e /proc/1 ] && echo visible || echo hidden"),

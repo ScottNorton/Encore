@@ -48,21 +48,30 @@ impl std::fmt::Display for Ended {
     }
 }
 
-/// What Soloist wrote, as far as anyone needs to know: clues, and a few lines without anything
-/// private. It stays in RAM.
+/// What Soloist wrote, as far as anyone needs to know: clues, and its last few problems without
+/// anything private. It stays in RAM.
 #[derive(Default)]
 pub struct Notes {
     pub clue: Option<Clue>,
+    /// Someone has signed in, so from now on any line may be about their music.
+    pub in_use: bool,
     lines: VecDeque<String>,
 }
 
 impl Notes {
     fn add(&mut self, line: &str) {
         self.clue = system::clue(line).or(self.clue);
+        if !system::is_problem(line) {
+            return;
+        }
         if self.lines.len() == REMEMBER {
             self.lines.pop_front();
         }
-        self.lines.push_back(system::redact(line));
+        self.lines.push_back(if self.in_use {
+            format!("a problem with {}", system::gist(line))
+        } else {
+            system::redact(line)
+        });
     }
 
     pub fn lines(&self) -> impl Iterator<Item = &String> {
@@ -162,26 +171,25 @@ pub fn ask(
         command.stdin(Stdio::piped());
     }
     let mut child = command.spawn()?;
-    let mut answer = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        if let Some(from) = &mut answer {
+    let until = Instant::now() + limit;
+    // These threads end when nobody holds the other end any more. That may be long after the
+    // program itself has ended, so nothing here waits for them without a limit.
+    let (tell, heard) = std::sync::mpsc::channel();
+    if let Some(mut from) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
             let _ = from.by_ref().take(4096).read_to_end(&mut text);
-            let _ = io::copy(from, &mut io::sink());
-        }
-        String::from_utf8_lossy(&text).into_owned()
-    });
-    let mut errors = child.stderr.take();
-    let quiet = std::thread::spawn(move || {
-        if let Some(from) = &mut errors {
-            let _ = io::copy(from, &mut io::sink());
-        }
-    });
+            let _ = tell.send(String::from_utf8_lossy(&text).into_owned());
+            let _ = io::copy(&mut from, &mut io::sink());
+        });
+    }
+    if let Some(mut errors) = child.stderr.take() {
+        std::thread::spawn(move || io::copy(&mut errors, &mut io::sink()));
+    }
     if let (Some(input), Some(mut to)) = (input, child.stdin.take()) {
         // It may end without reading, which its exit code explains better than a broken pipe.
         let _ = to.write_all(input).and_then(|()| to.write_all(b"\n"));
     }
-    let until = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -193,8 +201,8 @@ pub fn ask(
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    let text = reader.join().unwrap_or_default();
-    let _ = quiet.join();
+    let left = until.saturating_duration_since(Instant::now());
+    let text = heard.recv_timeout(left).unwrap_or_default();
     let first = text.lines().map(str::trim).find(|l| !l.is_empty());
     Ok((Ended::from(status), first.unwrap_or_default().to_string()))
 }
@@ -228,14 +236,15 @@ mod tests {
     #[tokio::test]
     async fn the_end_and_the_last_words_are_noticed() {
         let mut r = Running::start(shell(
-            "echo one; echo 'Playing \"Secret Song\"'; echo 'check your API key' >&2; exit 3",
+            "echo now playing Secret Song; echo 'failed: \"Secret Song\"'; \
+             echo 'error: check your API key' >&2; exit 3",
         ))
         .unwrap();
         assert_eq!(r.ended().await, Ended::Code(3));
         assert_eq!(r.has_ended(), Some(Ended::Code(3)));
         assert_eq!(r.clue(), Some(Clue::Key));
         let lines: Vec<String> = r.notes().lines().cloned().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2, "only problems: {lines:?}");
         assert!(!lines.concat().contains("Secret Song"));
 
         for (script, end) in [
@@ -252,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn a_talkative_program_is_not_held_up() {
         let mut r = Running::start(shell(
-            "i=0; while [ $i -lt 20000 ]; do echo \"line $i\"; i=$((i+1)); done",
+            "i=0; while [ $i -lt 20000 ]; do echo \"error $i\"; i=$((i+1)); done",
         ))
         .unwrap();
         let end = tokio::time::timeout(Duration::from_secs(20), r.ended()).await;
@@ -271,5 +280,27 @@ mod tests {
         assert_eq!(end, Ended::Fine);
         let slow = ask(shell("exec sleep 30"), None, Duration::from_millis(200));
         assert_eq!(slow.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // One that leaves a child behind, which keeps the output open.
+        let (start, short) = (Instant::now(), Duration::from_millis(500));
+        let (end, _) = ask(shell("echo hi; sleep 5 & exit 0"), None, short).unwrap();
+        assert_eq!(end, Ended::Fine);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn once_someone_has_signed_in_only_known_words_are_kept() {
+        let mut notes = Notes::default();
+        notes.add("E can't open the device");
+        notes.in_use = true;
+        notes.add("E failed to load My Secret Song: network timeout");
+        notes.add("I now playing My Secret Song");
+        let lines: Vec<&String> = notes.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "E can't open the device",
+                "a problem with failed, network, timeout"
+            ]
+        );
     }
 }

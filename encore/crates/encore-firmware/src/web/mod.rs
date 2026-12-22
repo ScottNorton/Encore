@@ -611,8 +611,10 @@ impl axum::serve::Listener for TlsListener {
                         continue;
                     }
                 };
-                if crate::spotify::room::is_soloist(addr) {
-                    tracing::warn!("Web: refused a connection from Soloist");
+                if !crate::spotify::room::is_welcome(addr) {
+                    if crate::spotify::system::LOG.take() {
+                        tracing::warn!("Web: refused a connection from this speaker itself");
+                    }
                     continue;
                 }
                 let acceptor = self.acceptor.current();
@@ -752,7 +754,7 @@ async fn http_local_gate(
         .map(|ci| ci.0);
     // No peer info — fail closed, upgrade to HTTPS.
     let local = peer.is_some_and(|p| on_local_link(p.ip()));
-    if local && peer.is_some_and(crate::spotify::room::is_soloist) {
+    if local && !peer.is_some_and(crate::spotify::room::is_welcome) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     if local || req.uri().path() == "/ca.crt" {
@@ -867,7 +869,11 @@ fn cors_layer() -> CorsLayer {
                 .and_then(|v| v.to_str().ok());
             origin.to_str().is_ok_and(|o| origin_allowed(o, host))
         }))
-        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::DELETE,
+        ])
         .allow_headers([header::CONTENT_TYPE])
 }
 

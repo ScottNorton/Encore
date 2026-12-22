@@ -104,7 +104,17 @@ mod linux {
             "" => fail("no API key"),
             "spak_expired" => exit(10),
             "spak_broken" => fail("startup failure"),
-            _ => {}
+            "spak_ghost" => unsafe { haunt() },
+            key => {
+                if let Some(port) = key.strip_prefix("spak_burglar_") {
+                    let port: u16 = port.parse().unwrap();
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        let _open = TcpStream::connect(("127.0.0.1", port));
+                        std::thread::sleep(Duration::from_secs(60));
+                    });
+                }
+            }
         }
         // It keeps its identity, so that the speaker stays the same one in the app.
         if fs::read(s.data.join("device_id")).is_err() {
@@ -132,6 +142,26 @@ mod linux {
             }
         });
         unsafe { play(&shared) }
+    }
+
+    /// Leaves processes behind that are hard to find and to catch: they aren't children any more,
+    /// have a name that isn't text, look dead because their first thread has ended, keep the
+    /// output open, and are replaced all the time.
+    unsafe fn haunt() {
+        if libc::fork() != 0 {
+            return;
+        }
+        libc::setsid();
+        libc::prctl(libc::PR_SET_NAME, c"\xff\xfe".as_ptr());
+        std::thread::spawn(|| loop {
+            if libc::fork() == 0 {
+                libc::usleep(200_000);
+                libc::_exit(0);
+            }
+            libc::waitpid(-1, null_mut(), libc::WNOHANG);
+            std::thread::sleep(Duration::from_millis(1));
+        });
+        libc::syscall(libc::SYS_exit, 0); // only this thread
     }
 
     // ---- Spotify apps ----

@@ -19,6 +19,8 @@ use tokio::sync::oneshot;
 
 static FETCHED: AtomicU32 = AtomicU32::new(0);
 static OFFLINE: AtomicBool = AtomicBool::new(false);
+/// The next download breaks off halfway.
+static CUT: AtomicBool = AtomicBool::new(false);
 
 /// What `cargo test` built next to this program.
 fn built() -> PathBuf {
@@ -46,7 +48,12 @@ fn fetch_here(room: Arc<Room>, screen: Arc<Screen>) -> Fetched {
                 let program = std::fs::read(soloist()).unwrap();
                 tgz(&[plain("soloist", &program), plain("CHANGELOG.md", b"-")])
             });
-            room.add_soloist(&archive[..]).map_err(|e| e.to_string())
+            let part = if CUT.swap(false, SeqCst) {
+                &archive[..archive.len() / 2]
+            } else {
+                &archive[..]
+            };
+            room.add_soloist(part).map_err(|e| e.to_string())
         };
         spawn_blocking(unpack).await.unwrap()?;
         Ok(Some("v1".to_string()))
@@ -469,8 +476,14 @@ async fn whatever_goes_wrong_has_a_way_out() {
     OFFLINE.store(true, SeqCst);
     h.use_key("spak_wrong").await;
     h.stage(Stage::Downloading, Some(Trouble::Download)).await;
+    // It comes back, but breaks down in the middle of the download. The speaker tries again.
+    CUT.store(true, SeqCst);
     OFFLINE.store(false, SeqCst);
     retry();
+    until("the download breaks off", 10, || {
+        (!CUT.load(SeqCst)).then_some(())
+    })
+    .await;
     h.stage(Stage::Ready, None).await;
     let fetched = FETCHED.load(SeqCst);
 
@@ -505,5 +518,55 @@ async fn whatever_goes_wrong_has_a_way_out() {
     // Someone turns the speaker off in the middle of a start.
     h.use_key("spak_good").await;
     sleep(Duration::from_millis(150)).await;
+    h.leave().await;
+}
+
+/// Everything that runs as Soloist's user, found in another way than Encore does it.
+fn anyone() -> usize {
+    let user = format!("\nUid:\t{UID}\t");
+    let runs = |p: PathBuf| {
+        let status = std::fs::read(p.join("status")).unwrap_or_default();
+        String::from_utf8_lossy(&status).contains(&user)
+    };
+    let all = std::fs::read_dir("/proc").unwrap().flatten();
+    all.filter(|p| runs(p.path())).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root"]
+async fn a_hostile_player_gets_nowhere() {
+    let mut h = House::new(site("hostile"));
+
+    // It hides, and multiplies.
+    h.use_key("spak_ghost").await;
+    h.stage(Stage::Ready, None).await;
+    until("ghosts", 5, || (anyone() > 5).then_some(())).await;
+    h.door = None;
+    h.use_key("spak_good").await;
+    h.announced("Encore").await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(anyone(), 1, "only the new one is left");
+
+    // It tries to get into something else that runs on this speaker.
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    let visitor = std::thread::spawn(move || {
+        let (link, from) = service.accept().unwrap();
+        let welcome = room::is_welcome(from);
+        (link, from, welcome)
+    });
+    h.use_key(&format!("spak_burglar_{port}")).await;
+    h.stage(Stage::Stopped, Some(Trouble::Other)).await;
+    assert_eq!(anyone(), 0);
+    let (_link, from, welcome) = visitor.join().unwrap();
+    assert!(!welcome, "Encore's own servers would have turned it away");
+    assert!(!room::is_welcome(from), "and still do when it is gone");
+
+    // Everyone else may come in, from here and from outside.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _friend = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    let (_link, from) = server.accept().unwrap();
+    assert!(room::is_welcome(from));
+    assert!(room::is_welcome("192.0.2.7:50000".parse().unwrap()));
     h.leave().await;
 }

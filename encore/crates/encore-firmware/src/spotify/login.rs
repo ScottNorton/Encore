@@ -12,6 +12,7 @@ const MAGIC: &[u8; 8] = b"ENCSOL1\n";
 /// The files in Soloist's folder are a few kilobytes. Anything near this isn't a login.
 const MOST: usize = 2 * 1024 * 1024;
 const MOST_FILES: usize = 256;
+const MOST_FOLDERS: usize = 64;
 const MOST_DEPTH: usize = 8;
 
 /// The key a person gets from Spotify for their own use.
@@ -85,7 +86,7 @@ impl Login {
     /// swap one for a link to something secret at any moment. So links are never followed.
     pub fn collect(folder: &Path) -> io::Result<Login> {
         let mut files = Vec::new();
-        let mut total = 0;
+        let (mut total, mut folders) = (0, 0);
         let mut todo = vec![(Held::open(folder)?, String::new())];
         while let Some((dir, prefix)) = todo.pop() {
             for entry in fs::read_dir(&dir.path)? {
@@ -99,6 +100,10 @@ impl Login {
                     continue;
                 }
                 if kind.is_dir() {
+                    folders += 1;
+                    if folders > MOST_FOLDERS {
+                        return Err(bad("Soloist keeps far more than a login"));
+                    }
                     todo.push((Held::open(&entry.path())?, format!("{path}/")));
                 } else if kind.is_file() && !is_passing(&path) {
                     let mut data = Vec::new();
@@ -135,27 +140,33 @@ impl Login {
         self.files.is_empty() && self.new_key.is_none()
     }
 
-    /// Puts the files back, passing every new file and folder to `hand_over`.
+    /// Puts the files back, passing every new file and folder to `hand_over`. This runs as root,
+    /// so it has to come before Soloist can do anything in the folder. If a link is there all the
+    /// same, it leads nowhere, because every folder on the way is opened itself and held open.
+    #[cfg(target_os = "linux")]
     pub fn restore(
         &self,
         folder: &Path,
-        hand_over: impl Fn(&Path) -> io::Result<()>,
+        hand_over: impl Fn(&fs::File) -> io::Result<()>,
     ) -> io::Result<()> {
         for (path, data) in &self.files {
-            let mut dir = folder.to_path_buf();
+            let mut dir = Held::open(folder)?;
             let mut parts: Vec<&str> = path.split('/').collect();
             let name = parts.pop().unwrap_or_default();
             for part in parts {
-                dir.push(part);
-                match fs::create_dir(&dir) {
-                    Ok(()) => hand_over(&dir)?,
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
+                let next = dir.path.join(part);
+                let is_new = match fs::create_dir(&next) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+                    made => made.map(|()| true)?,
+                };
+                dir = Held::open(&next)?;
+                if is_new {
+                    hand_over(&dir.open)?;
                 }
             }
-            let to = dir.join(name);
-            create_private(&to)?.write_all(data)?;
-            hand_over(&to)?;
+            let mut file = create_private(&dir.path.join(name))?;
+            file.write_all(data)?;
+            hand_over(&file)?;
         }
         Ok(())
     }
@@ -223,7 +234,7 @@ fn checksum(data: &[u8]) -> u64 {
 struct Held {
     path: PathBuf,
     #[cfg(target_os = "linux")]
-    _open: fs::File,
+    open: fs::File,
 }
 
 impl Held {
@@ -237,7 +248,7 @@ impl Held {
             .open(path)?;
         // From here on the kernel starts at the open folder, not at its name.
         let path = PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
-        Ok(Held { path, _open: open })
+        Ok(Held { path, open })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -295,6 +306,8 @@ pub struct Safe {
 
 impl Safe {
     pub fn open(path: PathBuf) -> Safe {
+        // Left by a power cut in the middle of saving. It may contain a key.
+        let _ = fs::remove_file(unfinished(&path));
         let saved = match fs::read(&path) {
             Ok(data) => Login::decode(&data).ok().filter(|l| !l.is_empty()),
             Err(_) => None,
@@ -316,23 +329,35 @@ impl Safe {
         #[cfg(unix)]
         fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         // Written next to the old one and then swapped, so a power cut leaves one or the other.
-        let new = self.path.with_extension("new");
+        let new = unfinished(&self.path);
         let _ = fs::remove_file(&new);
-        let mut f = create_private(&new)?;
-        f.write_all(&login.encode())?;
-        f.sync_all()?;
-        fs::rename(&new, &self.path)?;
+        let write = || {
+            let mut f = create_private(&new)?;
+            f.write_all(&login.encode())?;
+            f.sync_all()?;
+            fs::rename(&new, &self.path)
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(&new);
+            return Err(e);
+        }
         self.saved = Some(login);
         Ok(true)
     }
 
     pub fn forget(&mut self) -> io::Result<()> {
         self.saved = None;
+        let _ = fs::remove_file(unfinished(&self.path));
         match fs::remove_file(&self.path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
     }
+}
+
+/// Where a new copy is written before it takes the place of the old one.
+fn unfinished(path: &Path) -> PathBuf {
+    path.with_extension("new")
 }
 
 /// Removes what librespot left behind on this speaker: a login that no longer works.
@@ -409,21 +434,61 @@ mod tests {
 
         let after = Safe::open(path.clone());
         assert_eq!(after.login(), Some(&login));
-        let fresh = Folder::new("restart-fresh");
-        let handed = std::cell::RefCell::new(0);
-        let count = |_: &Path| {
-            *handed.borrow_mut() += 1;
-            Ok(())
-        };
-        after.login().unwrap().restore(&fresh.0, count).unwrap();
-        assert_eq!(Login::collect(&fresh.0).unwrap(), login);
-        assert_eq!(handed.take(), 6, "three files and three folders");
-
         soloist.put("api_key", b"spak_other");
         assert!(safe.save(Login::collect(&soloist.0).unwrap()).unwrap());
+        fs::write(unfinished(&path), "a key from a save that was cut short").unwrap();
         safe.forget().unwrap();
-        assert!(!path.exists() && safe.login().is_none());
+        assert!(!path.exists() && !unfinished(&path).exists() && safe.login().is_none());
         safe.forget().unwrap();
+
+        fs::write(unfinished(&path), "and another").unwrap();
+        Safe::open(path.clone());
+        assert!(!unfinished(&path).exists());
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_key_behind() {
+        let flash = Folder::new("failed");
+        let path = flash.0.join("login");
+        // Something in the way that a file can't replace.
+        fs::create_dir_all(path.join("folder")).unwrap();
+        let login = Login::default().with_key(Key::new("spak_x").unwrap());
+        let mut safe = Safe::open(path.clone());
+        assert!(safe.save(login).is_err());
+        assert!(!unfinished(&path).exists() && safe.login().is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn it_is_put_back_but_never_through_a_link() {
+        let (_f, login) = sample("back");
+        let fresh = Folder::new("back-fresh");
+        let handed = std::cell::Cell::new(0);
+        let count = |_: &fs::File| {
+            handed.set(handed.get() + 1);
+            Ok(())
+        };
+        login.restore(&fresh.0, count).unwrap();
+        assert_eq!(Login::collect(&fresh.0).unwrap(), login);
+        assert_eq!(handed.get(), 6, "three files and three folders");
+
+        for link in ["settings", "settings/Users", "settings/prefs", "api_key"] {
+            let (trap, elsewhere) = (Folder::new("back-trap"), Folder::new("back-elsewhere"));
+            let at = trap.0.join(link);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&elsewhere.0, at).unwrap();
+            assert!(login.restore(&trap.0, count).is_err(), "{link}");
+            assert_eq!(fs::read_dir(&elsewhere.0).unwrap().count(), 0, "{link}");
+        }
+    }
+
+    #[test]
+    fn far_too_many_folders_are_not_a_login() {
+        let f = Folder::new("folders");
+        for i in 0..=MOST_FOLDERS {
+            fs::create_dir(f.0.join(i.to_string())).unwrap();
+        }
+        assert!(Login::collect(&f.0).is_err());
     }
 
     #[test]

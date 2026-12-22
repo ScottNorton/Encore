@@ -1,6 +1,6 @@
 {
   "productName": "Encore",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.encore.speaker",
   "build": {
     "frontendDist": "../../../build/app-dist"

@@ -144,9 +144,10 @@ mod on_speaker {
 
     /// A factory reset must not bring the shared password back. A password of the owner's own
     /// stays, because the reset needs no press and anyone on the network can start it.
+    ///
+    /// Without the boot script the dashboard can't open SSH again, so then it stays as it is.
     pub fn on_factory_reset() -> anyhow::Result<()> {
-        if !store::has_stored() {
-            store::set(&shadow::Stored::Closed)?;
+        if store::close_for_reset(store::boot_script_installed())? {
             info!("SSH: closed by the factory reset");
         }
         Ok(())
@@ -155,7 +156,7 @@ mod on_speaker {
     /// Runs once in the background when Encore starts.
     pub fn start() {
         tokio::task::spawn_blocking(|| {
-            if let Err(e) = store::apply_stored() {
+            if let Err(e) = store::apply_stored(store::boot_script_installed()) {
                 warn!("SSH: could not apply the stored password: {e:#}");
             }
             if let Err(e) = host_key::ensure() {

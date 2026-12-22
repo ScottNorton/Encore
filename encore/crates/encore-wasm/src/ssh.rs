@@ -445,7 +445,9 @@ pub fn before_reset(container: &Element) {
                     remove_button(&place, || {});
                 }
             }
-            Some(Access::Shared) => note(&place, "var(--text-muted)", "Closes SSH"),
+            Some(Access::Shared) if status.can_change => {
+                note(&place, "var(--text-muted)", "Closes SSH");
+            }
             _ => {}
         }
     });

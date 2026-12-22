@@ -39,7 +39,7 @@ pub fn access() -> Option<Access> {
 }
 
 /// Has a password been set, or SSH closed, on this speaker? True for a damaged file too.
-pub fn has_stored() -> bool {
+fn has_stored() -> bool {
     stored().is_some()
 }
 
@@ -64,22 +64,52 @@ pub fn set(new: &Stored) -> Result<()> {
     Ok(())
 }
 
-/// Normally the boot script has done this already.
-pub fn apply_stored() -> Result<()> {
+/// What to do with the stored state when Encore starts.
+#[derive(Debug, PartialEq)]
+enum AtStart {
+    Nothing,
+    Apply,
+    /// The boot script closed a new speaker but couldn't store that. Without this, the speaker
+    /// would look like an old one after the next restart.
+    KeepClosed,
+}
+
+/// Without the boot script (only the Encore binary was updated) nothing here may close SSH,
+/// because the dashboard couldn't open it again. A password the owner has set still counts:
+/// otherwise the shared one would work again without anyone noticing.
+fn at_start(stored: Option<&Stored>, in_use: Option<&str>, boot_script: bool) -> AtStart {
+    let closed = Stored::Closed.field();
+    match stored {
+        None if boot_script && in_use == Some(closed) => AtStart::KeepClosed,
+        None => AtStart::Nothing,
+        Some(Stored::Closed) if !boot_script => AtStart::Nothing,
+        // Normally the boot script has done it already.
+        Some(stored) if in_use == Some(stored.field()) => AtStart::Nothing,
+        Some(_) => AtStart::Apply,
+    }
+}
+
+pub fn apply_stored(boot_script: bool) -> Result<()> {
     let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     let current = std::fs::read_to_string(SHADOW).context("read /etc/shadow")?;
-    let Some(stored) = stored() else {
-        // The boot script closed a new speaker but couldn't store that. Without this, the
-        // speaker would look like an old one after the next restart.
-        if shadow::root_field(&current) == Some(Stored::Closed.field()) {
-            keep(&Stored::Closed)?;
-        }
-        return Ok(());
-    };
-    if shadow::root_field(&current) == Some(stored.field()) {
-        return Ok(());
+    let stored = stored();
+    match (
+        at_start(stored.as_ref(), shadow::root_field(&current), boot_script),
+        stored,
+    ) {
+        (AtStart::Apply, Some(stored)) => apply(&stored),
+        (AtStart::KeepClosed, _) => keep(&Stored::Closed),
+        _ => Ok(()),
     }
-    apply(&stored)
+}
+
+/// Close SSH unless something is stored already. Returns whether it did.
+pub fn close_for_reset(boot_script: bool) -> Result<bool> {
+    if !boot_script || has_stored() {
+        return Ok(false);
+    }
+    set(&Stored::Closed)?;
+    Ok(true)
 }
 
 fn apply(new: &Stored) -> Result<()> {
@@ -222,7 +252,7 @@ mod tests {
         };
 
         // Nothing stored: a speaker from before.
-        apply_stored().unwrap();
+        apply_stored(true).unwrap();
         assert_eq!(access(), Some(Access::Shared));
         assert!(!has_stored());
 
@@ -251,29 +281,72 @@ mod tests {
         run("mount -o remount,rw /lsync");
 
         // A factory reset leaves a password alone, and closes a speaker that has none.
-        crate::ssh::on_factory_reset().unwrap();
+        assert!(!close_for_reset(true).unwrap());
         assert_eq!(in_use(), before);
         run("while umount /etc/shadow 2>/dev/null; do :; done; rm -r /lsync/encore");
         assert_eq!(access(), Some(Access::Shared));
-        crate::ssh::on_factory_reset().unwrap();
+        // Only the binary was updated: neither the reset nor a restart touches SSH.
+        assert!(!close_for_reset(false).unwrap());
+        apply_stored(false).unwrap();
+        assert!(access() == Some(Access::Shared) && !has_stored());
+        assert!(close_for_reset(true).unwrap());
         assert_eq!(access(), Some(Access::Closed));
+        run("umount /etc/shadow");
+        apply_stored(false).unwrap();
+        assert_eq!(access(), Some(Access::Shared));
+        apply_stored(true).unwrap();
 
         // Damaged: closed, also when Encore applies it itself.
         run("umount /etc/shadow");
         std::fs::write(STORED, "$6$half").unwrap();
-        apply_stored().unwrap();
+        apply_stored(true).unwrap();
         assert_eq!(access(), Some(Access::Closed));
         assert_eq!(std::fs::read_to_string(STORED).unwrap(), "$6$half");
 
         // Closed by the boot script, which couldn't store it.
         std::fs::remove_file(STORED).unwrap();
-        apply_stored().unwrap();
+        apply_stored(true).unwrap();
         assert!(stored() == Some(Stored::Closed));
 
         // If a factory reset can't close SSH, it has to say so.
         run("umount /etc/shadow; rm -r /lsync/encore; mount -o remount,ro /lsync");
-        assert!(crate::ssh::on_factory_reset().is_err());
+        assert!(close_for_reset(true).is_err());
         assert_eq!(access(), Some(Access::Shared));
+    }
+
+    #[test]
+    fn without_the_boot_script_only_the_owners_password_is_applied() {
+        let password = shadow::Password::new("the owner's password").ok().unwrap();
+        let own = Stored::Password(shadow::Hash::of(&password).unwrap());
+        let shared = Some(shadow::SHARED_HASH);
+        for (stored, in_use, with, without) in [
+            (None, shared, AtStart::Nothing, AtStart::Nothing),
+            (None, Some("*"), AtStart::KeepClosed, AtStart::Nothing),
+            (
+                Some(&Stored::Closed),
+                shared,
+                AtStart::Apply,
+                AtStart::Nothing,
+            ),
+            (
+                Some(&Stored::Closed),
+                Some("*"),
+                AtStart::Nothing,
+                AtStart::Nothing,
+            ),
+            (Some(&own), shared, AtStart::Apply, AtStart::Apply),
+            (
+                Some(&own),
+                Some(own.field()),
+                AtStart::Nothing,
+                AtStart::Nothing,
+            ),
+        ] {
+            assert_eq!(at_start(stored, in_use, true), with);
+            assert_eq!(at_start(stored, in_use, false), without);
+        }
+        // Returns before it looks at any file.
+        assert!(!close_for_reset(false).unwrap());
     }
 
     #[test]

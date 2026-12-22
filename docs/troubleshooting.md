@@ -222,7 +222,8 @@ flash too, because `/lsync` isn't touched, and removing that file takes the pass
 **Speakers that already ran an older Encore** keep accepting the password every speaker used to
 have, `ridiculous`, until you set your own. The dashboard shows a warning until then. If you only
 updated the Encore binary, install the full firmware (`rootfs.squashfs`) first. The part that
-applies the password at boot is in there. Going back to older firmware brings `ridiculous` back.
+applies the password at boot is in there. Until then a factory reset leaves SSH as it is too, so
+the old password keeps working. Going back to older firmware brings `ridiculous` back.
 
 ## HTTPS / TLS Setup
 
@@ -272,7 +273,6 @@ the settings and the WiFi network, and the speaker comes back in setup mode. You
 stays. To remove it too, for example before giving the speaker away, use **Close SSH** above
 **Factory Reset** first and confirm with the Bluetooth button. SSH is then closed until a new
 password is set. A speaker still on the old shared password is closed by the reset.
-If only the Encore binary was updated on it, you need the full firmware to open SSH again.
 
 You can also clear things by hand over SSH, as follows. Leave `/lsync/encore/ssh` alone:
 without `root.hash` in it, the speaker accepts the old shared password again.

@@ -77,8 +77,8 @@ Native [Sendspin](https://www.sendspin-audio.com/) RC1 player for
 [Music Assistant](https://www.music-assistant.io/) (2.10+). Off by default; once
 enabled, auto-discovered over mDNS (`_sendspin._tcp`), with Noise `KKpsk2` encryption,
 2D Kalman clock synchronization, 48 kHz / 44.1 kHz PCM playback, encrypted `artwork@v1`
-album art, track metadata, and bidirectional volume/mute sync. See
-[docs/sendspin.md](docs/sendspin.md).
+album art, track metadata, bidirectional volume/mute sync, and full transport controls
+on the web dashboard. See [docs/sendspin.md](docs/sendspin.md).
 
 ### Bluetooth A2DP
 
@@ -89,7 +89,7 @@ talks to the kernel directly over raw HCI/L2CAP sockets, with no BlueZ daemon on
 
 A single-page app compiled to WebAssembly, embedded in the firmware binary, and served from
 the speaker. Setup wizard, network configuration, Bluetooth pairing, EQ, LED animation editor,
-Spotify controls, speaker grouping, logs, and OTA updates all live here. It also installs as
+Spotify and Sendspin controls, speaker grouping, logs, and OTA updates all live here. It also installs as
 a PWA on a phone or desktop, and it comes in dark and light themes or follows your device.
 
 <p align="center">
@@ -306,7 +306,7 @@ Guides for using and building Encore:
 | [Flashing](docs/flashing.md) | USB boot, OTA updates, recovery |
 | [USB Access](docs/usb-access.md) | Reach the speaker over USB at `10.55.55.1` (dashboard, SSH, recovery) |
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
-| [Music Assistant (Sendspin)](docs/sendspin.md) | Sendspin RC1 setup, encrypted artwork, sync delay |
+| [Music Assistant (Sendspin)](docs/sendspin.md) | Sendspin RC1 setup, dashboard controls, sync delay |
 | [Home Assistant](docs/home-assistant.md) | MQTT setup, entities, example automations |
 | [Groups](docs/groups.md) | Multi-speaker playback setup |
 | [Desktop & Mobile App](docs/app.md) | App usage and builds |

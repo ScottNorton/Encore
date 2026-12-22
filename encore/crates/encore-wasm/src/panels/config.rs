@@ -59,6 +59,32 @@ pub fn render(container: &web_sys::Element) {
         )],
     );
 
+    // Sendspin (Music Assistant) section
+    section(
+        &form,
+        "Sendspin (Music Assistant)",
+        &[
+            field_toggle("cfg-sendspin-en", "Enabled", cfg.sendspin_enabled),
+            field_toggle(
+                "cfg-sendspin-unpaired",
+                "Allow Unpaired Access",
+                cfg.sendspin_unpaired_access,
+            ),
+            TextField::create(
+                "cfg-sendspin-port",
+                "Listen Port",
+                &cfg.sendspin_port.to_string(),
+                "8928",
+            ),
+            TextField::create(
+                "cfg-sendspin-delay",
+                "Output Sync Delay (ms)",
+                &cfg.sendspin_output_delay_ms.to_string(),
+                "0",
+            ),
+        ],
+    );
+
     // Bluetooth section
     section(
         &form,
@@ -327,27 +353,17 @@ fn save_config() {
                 .map(|c| c.spotify_normalisation_pregain_db)
                 .unwrap_or(0.0)
         }),
-        sendspin_enabled: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.sendspin_enabled)
-                .unwrap_or(false)
-        }),
-        sendspin_port: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.sendspin_port).unwrap_or(8928)
-        }),
-        sendspin_unpaired_access: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.sendspin_unpaired_access)
-                .unwrap_or(false)
-        }),
-        sendspin_output_delay_ms: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.sendspin_output_delay_ms)
-                .unwrap_or(0)
-        }),
+        sendspin_enabled: get_checkbox("cfg-sendspin-en"),
+        sendspin_port: get_input_value("cfg-sendspin-port")
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(8928),
+        sendspin_unpaired_access: get_checkbox("cfg-sendspin-unpaired"),
+        sendspin_output_delay_ms: get_input_value("cfg-sendspin-delay")
+            .parse::<u16>()
+            .unwrap_or(0)
+            .min(5000),
         bluetooth_enabled: get_checkbox("cfg-bt-en"),
         bluetooth_discoverable: get_checkbox("cfg-bt-disc"),
         bluetooth_mesh_enabled: get_checkbox("cfg-bt-mesh"),

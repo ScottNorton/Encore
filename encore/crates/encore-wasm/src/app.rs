@@ -326,18 +326,34 @@ fn build_mini_bar() -> web_sys::Element {
     {
         let cb = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             e.stop_propagation();
-            let is_playing = crate::state::with(|s| {
-                s.spotify_status
-                    .as_ref()
-                    .map(|st| st.is_playing)
-                    .unwrap_or(false)
+            let (source, ss_playing, sp_playing) = crate::state::with(|s| {
+                (
+                    crate::state::active_source(s),
+                    s.sendspin_status
+                        .as_ref()
+                        .map(|st| st.is_playing)
+                        .unwrap_or(false),
+                    s.spotify_status
+                        .as_ref()
+                        .map(|st| st.is_playing)
+                        .unwrap_or(false),
+                )
             });
-            let action = if is_playing {
-                encore_common::protocol::SpotifyAction::Pause
+            if source == "sendspin" {
+                let action = if ss_playing {
+                    encore_common::protocol::SendspinAction::Pause
+                } else {
+                    encore_common::protocol::SendspinAction::Play
+                };
+                crate::ws::send_msg(&encore_common::protocol::ClientMsg::SendspinControl(action));
             } else {
-                encore_common::protocol::SpotifyAction::Play
-            };
-            crate::ws::send_msg(&encore_common::protocol::ClientMsg::SpotifyControl(action));
+                let action = if sp_playing {
+                    encore_common::protocol::SpotifyAction::Pause
+                } else {
+                    encore_common::protocol::SpotifyAction::Play
+                };
+                crate::ws::send_msg(&encore_common::protocol::ClientMsg::SpotifyControl(action));
+            }
         }) as Box<dyn FnMut(_)>);
         play.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())
             .unwrap();
@@ -365,45 +381,78 @@ fn mini_set_text(id: &str, text: &str) {
 
 /// Surgically update the mini now-playing bar from current state.
 ///
-/// Hidden (`aria-hidden` + `display:none`) when there is no track, Spotify is
-/// disabled, or the WS link is down. Otherwise shows the source glyph, album
-/// thumb, and title/artist, and reflects the play/pause icon. Called directly
-/// from the WS dispatcher on SpotifyStatus / TrackChanged; never via a heavy
-/// page `update()`.
+/// Supports both Spotify and Sendspin (Music Assistant) metadata & playback state.
 pub fn mini_update() {
     let Some(bar) = dom::get_el("mini-nowplaying") else {
         return;
     };
 
-    let (connected, spotify_enabled, track, is_playing, source) = crate::state::with(|s| {
-        (
-            s.connected,
-            s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true),
-            s.track.clone(),
-            s.spotify_status
+    let (connected, source, meta) = crate::state::with(|s| {
+        let source = crate::state::active_source(s);
+        let meta = if source == "sendspin" {
+            let ss_enabled = s
+                .config
                 .as_ref()
-                .map(|st| st.is_playing)
-                .unwrap_or(false),
-            crate::state::active_source(s),
-        )
+                .map(|c| c.sendspin_enabled)
+                .unwrap_or(false);
+            s.sendspin_status.as_ref().and_then(|st| {
+                if !ss_enabled || !st.connected || (st.title.is_empty() && !st.is_playing) {
+                    return None;
+                }
+                let title = if st.title.is_empty() {
+                    if st.server_name.is_empty() {
+                        "Music Assistant".to_string()
+                    } else {
+                        st.server_name.clone()
+                    }
+                } else {
+                    st.title.clone()
+                };
+                Some((
+                    title,
+                    st.artist.clone(),
+                    st.artwork_url.clone(),
+                    st.is_playing,
+                ))
+            })
+        } else {
+            let sp_enabled = s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true);
+            if sp_enabled {
+                s.track.as_ref().map(|t| {
+                    let playing = s
+                        .spotify_status
+                        .as_ref()
+                        .map(|st| st.is_playing)
+                        .unwrap_or(false);
+                    (
+                        t.title.clone(),
+                        t.artist.clone(),
+                        t.cover_url.clone(),
+                        playing,
+                    )
+                })
+            } else {
+                None
+            }
+        };
+        (s.connected, source, meta)
     });
 
-    let show = connected && spotify_enabled && track.is_some();
-    if !show {
+    let Some((title, artist, cover_url, is_playing)) = meta.filter(|_| connected) else {
         dom::set_attr(&bar, "aria-hidden", "true");
         dom::set_style(&bar, "display", "none");
         return;
-    }
+    };
 
     dom::set_attr(&bar, "aria-hidden", "false");
     dom::set_style(&bar, "display", "flex");
 
-    let track = track.unwrap();
-    mini_set_text("mini-title", &track.title);
-    mini_set_text("mini-artist", &track.artist);
+    mini_set_text("mini-title", &title);
+    mini_set_text("mini-artist", &artist);
 
     // Source glyph: distinct per derived active source (text, never color-only).
     let glyph = match source {
+        "sendspin" => "\u{25CE}",   // ◎ Sendspin
         "bluetooth" => "\u{1F4F6}", // antenna bars
         "voice" => "\u{1F3A4}",     // microphone
         _ => "\u{266B}",            // notes (Spotify/audio)
@@ -413,16 +462,16 @@ pub fn mini_update() {
     // Album thumb: dedupe on URL so we don't re-fetch the image each update.
     let changed = MINI_COVER_URL.with(|c| {
         let prev = c.take();
-        let same = prev.as_deref() == Some(track.cover_url.as_str());
-        c.set(Some(track.cover_url.clone()));
+        let same = prev.as_deref() == Some(cover_url.as_str());
+        c.set(Some(cover_url.clone()));
         !same
     });
     if changed {
         if let Some(art) = dom::get_el("mini-art") {
-            if track.cover_url.is_empty() {
+            if cover_url.is_empty() {
                 dom::set_style(&art, "display", "none");
             } else {
-                dom::set_attr(&art, "src", &track.cover_url);
+                dom::set_attr(&art, "src", &cover_url);
                 dom::set_style(&art, "display", "block");
             }
         }
@@ -565,6 +614,7 @@ pub fn route() {
     crate::graphics::tuner::stop();
     crate::graphics::ovation::park();
     crate::graphics::sound_viz::stop();
+    crate::pages::sendspin::stop_position_timer();
 
     // Stop an in-progress mic test when leaving the Sound tab. Sound's route id
     // is "sound" and it is dispatched directly here (bypassing pages::render), so

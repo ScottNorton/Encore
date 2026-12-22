@@ -27,7 +27,7 @@ const TOP: &[Link] = &[
     Link {
         seg: "integrations",
         label: "Integrations",
-        desc: "Home Assistant and voice",
+        desc: "Music Assistant, Home Assistant, and voice",
         experimental: true,
     },
     Link {

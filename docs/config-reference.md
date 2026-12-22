@@ -254,10 +254,11 @@ Music Assistant synchronized audio player via the Sendspin RC1 protocol. See
 | `enabled`         | bool | `false` | Enable the Sendspin WebSocket listener and `_sendspin._tcp` mDNS service. |
 | `port`            | u16  | `8928`  | TCP port for the `/sendspin` WebSocket endpoint. |
 | `unpaired_access` | bool | `false` | Admit Music Assistant servers without pairing (Sentinel PSK guest access). |
-| `output_delay_ms` | u16  | `0`     | Output sync delay offset in milliseconds (`0–5000`). Persisted when updated via Music Assistant or the API. |
+| `output_delay_ms` | u16  | `0`     | Output sync delay offset in milliseconds (`0–5000`). Persisted when updated via Music Assistant or the dashboard. |
 
 Both `enabled` and `unpaired_access` default to `false`; enable both to connect an
-unpaired Music Assistant server on your LAN.
+unpaired Music Assistant server on your LAN. Sendspin changes apply live from
+**Settings › Integrations** or **Settings › System › Advanced** without requiring a reboot.
 
 ---
 

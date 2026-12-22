@@ -70,11 +70,14 @@ fn do_connect(backoff_ms: i32) {
     let onopen = Closure::wrap(Box::new(|_: JsValue| {
         web_sys::console::log_1(&"WS: connected".into());
         crate::app::set_connection_status(true);
-        // Request current config + network + audio state on connect, so pages
+        // Request current config + network + audio + Sendspin state on connect, so pages
         // populate even when the dashboard opens after the subsystems booted.
         send_msg(&ClientMsg::RequestConfig);
         send_msg(&ClientMsg::RequestNetworkState);
         send_msg(&ClientMsg::RequestAudioState);
+        send_msg(&ClientMsg::SendspinControl(
+            encore_common::protocol::SendspinAction::RequestStatus,
+        ));
     }) as Box<dyn FnMut(JsValue)>);
     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
     onopen.forget();
@@ -339,12 +342,26 @@ fn dispatch(msg: ServerMsg) {
         }
         ServerMsg::SpotifyStatus(status) => {
             crate::state::with_mut(|s| {
+                if status.is_playing {
+                    s.stage_source_override = None;
+                }
                 // Also keep track in sync for backward compat
                 s.track = status.track.clone();
                 s.spotify_status = Some(status);
             });
         }
-        ServerMsg::SendspinStatus(_) => {}
+        ServerMsg::SendspinStatus(status) => {
+            crate::state::with_mut(|s| {
+                if status.is_playing {
+                    s.stage_source_override = None;
+                }
+                if let Some(ref mut cfg) = s.config {
+                    cfg.sendspin_output_delay_ms = status.output_delay_ms;
+                    cfg.sendspin_enabled = status.enabled;
+                }
+                s.sendspin_status = Some(status);
+            });
+        }
         ServerMsg::EqState(state) => {
             crate::state::with_mut(|s| s.eq_state = Some(state));
         }
@@ -449,9 +466,9 @@ fn dispatch(msg: ServerMsg) {
     }
 
     // Mini now-playing bar: surgical update independent of the page `cares` gate,
-    // so it stays correct on every tab. Keyed on the two now-playing messages;
+    // so it stays correct on every tab. Keyed on now-playing messages;
     // the state write already happened in the match above.
-    if matches!(msg_tag, "SpotifyStatus" | "TrackChanged") {
+    if matches!(msg_tag, "SpotifyStatus" | "TrackChanged" | "SendspinStatus") {
         crate::app::mini_update();
     }
 
@@ -481,6 +498,7 @@ fn dispatch(msg: ServerMsg) {
         (
             "home",
             "SpotifyStatus"
+            | "SendspinStatus"
             | "TrackChanged"
             | "SystemStatus"
             | "SubsystemStatus"
@@ -508,6 +526,7 @@ fn dispatch(msg: ServerMsg) {
         {
             true
         }
+        ("settings", "SendspinStatus") if leaf == Some("integrations") => true,
         ("settings", "LogEntries") if leaf == Some("logs") => true,
         ("settings", "SystemStatus" | "SubsystemStatus") if leaf == Some("status") => true,
         // Setup wizard cares about WiFi join results.

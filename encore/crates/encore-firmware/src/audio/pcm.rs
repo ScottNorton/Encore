@@ -183,11 +183,10 @@ impl Default for PcmConfig {
         Self {
             card: 1,
             device: 0,
-            rate: 48000,
+            rate: super::MIXER_RATE,
             channels: 2,
-            // S32_LE = 8 bytes/frame; DMA max 2048 bytes/period → 256 frames
-            period_size: 256,
-            periods: 16,
+            period_size: super::PERIOD_FRAMES,
+            periods: super::PERIODS,
         }
     }
 }

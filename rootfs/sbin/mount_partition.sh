@@ -72,7 +72,7 @@ cd /sbin/ && ./wpa_supplicant_setup.sh & cd /
 [ -f /sbin/usb_gadget.sh ] && sh /sbin/usb_gadget.sh &
 # SSH over that cable, always with the default password, on port 2222. Doesn't need Encore.
 # keep: this is the way back in when nothing else works, so it is started again if it ends.
-[ -x /usr/bin/usb_ssh ] && (while :; do /usr/bin/usb_ssh; sleep 5; done) >/tmp/usb_ssh.log 2>&1 &
+[ -x /usr/bin/usb_ssh ] && (while :; do /usr/bin/usb_ssh >/tmp/usb_ssh.log 2>&1; sleep 5; done) &
 mkdir -p /data/spotify /lsync/encore
 
 # Create TUN device node for VPN (kernel has CONFIG_TUN=y)

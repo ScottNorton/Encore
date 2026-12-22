@@ -22,7 +22,7 @@ else
   RUN_LINUX = bash -lc "cd '$(CURDIR)' && $(1)"
 endif
 
-.PHONY: help test lint lint-app tls firmware wasm encore app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
+.PHONY: help test test-spotify test-spotify-arm lint lint-app tls firmware wasm encore app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
 
 # Default target — show usage
 .DEFAULT_GOAL := help
@@ -42,11 +42,13 @@ help:
 	@echo "Harman Kardon Invoke Community Firmware"
 	@echo ""
 	@echo "Targets:"
-	@echo "  make encore           Build WASM dashboard + ARM binary"
+	@echo "  make encore           Build WASM dashboard + ARM binary (SKIP_SPOTIFY=1: without Spotify)"
 	@echo "  make firmware         Build full firmware image"
 	@echo "  make tls              Create the TLS fallback pair in build/tls/"
 	@echo "  make wasm             Build WASM web dashboard only"
 	@echo "  make test             Run Rust tests"
+	@echo "  make test-spotify     Run the Spotify tests that need root (Linux)"
+	@echo "  make test-spotify-arm Run them on emulated 32-bit ARM (Linux)"
 	@echo "  make lint             rustfmt --check + clippy gate"
 	@echo "  make lint             Run clippy (deny warnings)"
 	@echo "  make lint-app         Clippy gate for the desktop app"
@@ -67,6 +69,27 @@ help:
 
 test:
 	cd encore && cargo test --workspace --exclude encore-app
+
+# Spotify's player gets a user and a folder of its own on the speaker. Testing that takes root,
+# so these tests are separate. They use a stand-in for the player. Linux only.
+test-spotify:
+	cd encore && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E" \
+		cargo test -p encore-firmware spotify:: -- --ignored --test-threads=1
+
+# The same on 32-bit ARM, with the libraries that become part of Encore. Needs QEMU registered for
+# ARM programs (Debian and Ubuntu: qemu-user-static, gcc-arm-linux-gnueabihf).
+ARM_GLIBC := armv7-unknown-linux-gnueabihf
+ARM_MUSL := armv7-unknown-linux-musleabihf
+test-spotify-arm: export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER := arm-linux-gnueabihf-gcc
+test-spotify-arm: export QEMU_LD_PREFIX := /usr/arm-linux-gnueabihf
+test-spotify-arm:
+	python3 scripts/build/build_spotify_runtime.py
+	cd encore && cargo test --target $(ARM_GLIBC) -p encore-audio-link -p encore-pulse
+	cd encore && cargo build --target $(ARM_GLIBC) -p encore-firmware --example pretend_soloist
+	cd encore && ENCORE_TEST_SOLOIST=$(CURDIR)/encore/target/$(ARM_GLIBC)/debug/examples/pretend_soloist \
+		ENCORE_TEST_RUNTIME=$(CURDIR)/build/spotify-runtime/runtime.tar.gz \
+		CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER="sudo -E" \
+		cargo test --target $(ARM_MUSL) -p encore-firmware spotify::life -- --ignored --test-threads=1
 
 # Format + lint gate: rustfmt --check first, then clippy. The -A lints are deferred
 # refactors, not bugs. encore-app is excluded (Tauri needs system GTK/webkit). encore-wasm

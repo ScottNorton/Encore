@@ -53,8 +53,50 @@ jobs:
       - name: Run tests
         run: make test
 
+      - name: Run the Spotify tests that need root
+        run: make test-spotify
+
       - name: Lint (rustfmt + clippy)
         run: make lint
+
+  spotify-arm:
+    name: Spotify on 32-bit ARM
+    runs-on: ubuntu-latest
+    # The speaker's chip has 32 bits and its own C library. This runs the libraries that Encore
+    # brings for Spotify's player, and the tests around it, the way the speaker does. Spotify's
+    # player itself isn't involved: a stand-in takes its place.
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly-2025-12-07
+          targets: armv7-unknown-linux-musleabihf, armv7-unknown-linux-gnueabihf
+
+      - name: Install QEMU and a cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support gcc-arm-linux-gnueabihf
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            encore/target
+          key: ${{ runner.os }}-cargo-arm-${{ hashFiles('encore/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-arm-
+
+      - name: Cache the packages for Spotify's player
+        uses: actions/cache@v6
+        with:
+          path: build/spotify-runtime/cache
+          key: spotify-runtime-${{ hashFiles('scripts/build/build_spotify_runtime.py') }}
+
+      - name: Run the Spotify tests on ARM
+        run: make test-spotify-arm
 
   app:
     name: Desktop app
@@ -132,6 +174,12 @@ jobs:
             encore/target
           key: ${{ runner.os }}-cargo-build-${{ hashFiles('encore/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-build-
+
+      - name: Cache the packages for Spotify's player
+        uses: actions/cache@v6
+        with:
+          path: build/spotify-runtime/cache
+          key: spotify-runtime-${{ hashFiles('scripts/build/build_spotify_runtime.py') }}
 
       - name: Build Encore
         run: make encore

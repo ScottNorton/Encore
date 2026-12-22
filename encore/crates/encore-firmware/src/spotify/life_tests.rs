@@ -551,12 +551,13 @@ async fn a_hostile_player_gets_nowhere() {
     let visitor = std::thread::spawn(move || {
         let (link, from) = service.accept().unwrap();
         let welcome = room::is_welcome(from);
-        (link, from, welcome)
+        // Like any service, it goes on listening.
+        (service, link, from, welcome)
     });
     h.use_key(&format!("spak_burglar_{port}")).await;
     h.stage(Stage::Stopped, Some(Trouble::Other)).await;
     assert_eq!(anyone(), 0);
-    let (_link, from, welcome) = visitor.join().unwrap();
+    let (_service, _link, from, welcome) = visitor.join().unwrap();
     assert!(!welcome, "Encore's own servers would have turned it away");
     assert!(!room::is_welcome(from), "and still do when it is gone");
 

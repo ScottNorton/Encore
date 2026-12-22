@@ -43,6 +43,9 @@ const MOST: usize = samples(20_000);
 const PERIOD: usize = PERIOD_FRAMES as usize * 2;
 /// How often to report while playing.
 const REPORT: Duration = Duration::from_millis(20);
+/// While another source has its turn there is nothing new, but the library has to know that, or
+/// Soloist would think that its sound goes on.
+const REPEAT: Duration = Duration::from_millis(100);
 
 /// Two frame counts that belong together: one of the mixer's, one of Soloist's.
 #[derive(Clone, Copy)]
@@ -173,7 +176,7 @@ impl Deck {
                     self.slot.clear();
                 }
                 self.convert.reset();
-                self.waiting.clear();
+                self.waiting = VecDeque::new(); // gives the memory back too
                 self.received = 0;
                 self.given = 0;
                 self.marks = VecDeque::from([START]);
@@ -314,9 +317,11 @@ impl Deck {
             epoch: self.epoch,
             frames: self.heard,
         };
+        let waits = !self.corked && self.heard < self.received;
         let due = match self.reported {
             _ if self.answer_now => true,
-            Some((at, last)) => news != last && now >= at + REPORT,
+            Some((at, last)) if news != last => now >= at + REPORT,
+            Some((at, _)) => waits && now >= at + REPEAT,
             None => true,
         };
         if !due {
@@ -637,6 +642,24 @@ mod tests {
         assert!(room.slot.is_waiting());
         room.wait(1_200);
         assert_eq!(room.heard, 44_100);
+    }
+
+    #[test]
+    fn the_library_hears_that_nothing_moves_while_another_sound_plays() {
+        let mut room = Room::new(CD, false);
+        room.play(44_100);
+        room.wait(300);
+        // The mixer doesn't take anything from here on.
+        let mut reports = Vec::new();
+        for _ in 0..70 {
+            room.now += Duration::from_millis(10);
+            let news = room.decks.tick(room.now);
+            reports.extend(news.into_iter().map(|(_, m)| (room.now, m)));
+        }
+        let half = room.now - Duration::from_millis(500);
+        let late: Vec<_> = reports.iter().filter(|(at, _)| *at > half).collect();
+        assert!((4..=6).contains(&late.len()), "{} reports", late.len());
+        assert!(late.iter().all(|(_, m)| *m == late[0].1), "the same place");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! is cut off, and nothing it sends can take up more than a few megabytes.
 
 use super::deck::{Decks, Misbehaved};
+use super::system::LOG;
 use crate::audio::mixer::MixerSlot;
 use encore_audio_link::wire::{Inbox, ToEncore};
 use std::io::{self, Read};
@@ -47,6 +48,8 @@ impl Sound {
 pub struct Listener {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    /// The same socket as the thread's, to wake it.
+    bell: UnixListener,
     thread: Option<JoinHandle<()>>,
     sound: Arc<Sound>,
 }
@@ -59,6 +62,7 @@ impl Listener {
         socket.set_nonblocking(true)?;
         std::os::unix::fs::chown(path, Some(uid), Some(uid))?;
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        let bell = socket.try_clone()?;
         let (stop, sound) = (Arc::new(AtomicBool::new(false)), Arc::<Sound>::default());
         let mut room = Server {
             socket,
@@ -80,6 +84,7 @@ impl Listener {
         Ok(Listener {
             path: path.to_path_buf(),
             stop,
+            bell,
             thread: Some(thread),
             sound,
         })
@@ -93,6 +98,8 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Wakes the thread, so that this doesn't take longer than a moment.
+        unsafe { libc::shutdown(self.bell.as_raw_fd(), libc::SHUT_RDWR) };
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -140,7 +147,7 @@ impl Server {
                 Ok(true) => {}
                 Ok(false) => gone.push(client.key),
                 Err(e) => {
-                    warn!("Spotify: closed a sound connection: {e}");
+                    complain(format_args!("closed a sound connection: {e}"));
                     gone.push(client.key);
                 }
             }
@@ -177,10 +184,10 @@ impl Server {
         };
         match owner(&link) {
             Ok(uid) if uid == self.uid => {}
-            other => return warn!("Spotify: refused a sound connection from {other:?}"),
+            other => return complain(format_args!("refused a sound connection from {other:?}")),
         }
         if self.clients.len() >= MOST_CLIENTS || link.set_nonblocking(true).is_err() {
-            return warn!("Spotify: too many sound connections");
+            return complain(format_args!("too many sound connections"));
         }
         self.next_key = self.next_key.wrapping_add(1);
         self.clients.push(Client {
@@ -189,6 +196,12 @@ impl Server {
             inbox: Inbox::default(),
             open: false,
         });
+    }
+}
+
+fn complain(what: std::fmt::Arguments) {
+    if LOG.take() {
+        warn!("Spotify: {what}");
     }
 }
 

@@ -28,8 +28,8 @@ pub const OUTPUT_USEC: pa_usec_t = 85_000;
 /// moment, and little enough that skipping feels immediate.
 const TARGET_MS: std::ops::RangeInclusive<u32> = 300..=500;
 
-/// PulseAudio's default upper limit. Anything written beyond it is dropped.
-const MOST_QUEUED: usize = 4 * 1024 * 1024;
+/// Anything written beyond this is dropped. PulseAudio has a limit of a few megabytes too.
+const MOST_QUEUED_MS: u32 = 10_000;
 
 /// Encore reads at once. If it takes this long, it is gone.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -120,6 +120,12 @@ impl pa_stream {
         matches!(self.state(), PA_STREAM_CREATING | PA_STREAM_READY)
     }
 
+    /// Whether the program still wants to hear about it. Any callback may close the stream and
+    /// free what later ones would need.
+    fn is_linked(&self) -> bool {
+        self.is_open() && lock(&self.link).is_some()
+    }
+
     fn fail(&self, error: c_int) -> c_int {
         self.context.upgrade().map_or(-error, |c| c.fail(error))
     }
@@ -162,7 +168,13 @@ impl pa_stream {
     /// Changes the counts and tells Encore, as one step.
     fn send(&self, change: impl FnOnce(&mut Clock) -> ToEncore<'static>) -> io::Result<()> {
         let link = lock(&self.link);
-        let message = change(&mut lock(&self.inner).clock);
+        let message = {
+            let mut inner = lock(&self.inner);
+            // Programs add the time since the last report to the position. That was long ago if
+            // the stream has been paused.
+            inner.reported = timeval::now();
+            change(&mut inner.clock)
+        };
         match link.as_ref() {
             Some(mut to) => to.write_all(&message.encode()),
             None => Err(io::ErrorKind::NotConnected.into()),
@@ -176,7 +188,8 @@ impl pa_stream {
         };
         let data = {
             let mut inner = lock(&self.inner);
-            let room = MOST_QUEUED.saturating_sub(inner.clock.queued() as usize);
+            let most = self.format.bytes_in_ms(MOST_QUEUED_MS);
+            let room = most.saturating_sub(inner.clock.queued() as usize);
             let data = &data[..data.len().min(room - room % self.format.frame())];
             // Counted first, so that a report can't come in for sound that isn't known yet.
             inner.clock.wrote(data.len());
@@ -212,7 +225,7 @@ impl pa_stream {
             return self.lost("Encore closed the connection");
         }
         lock(&self.inner).inbox.push(&buf[..n as usize]);
-        loop {
+        while self.is_linked() {
             let message = lock(&self.inner).inbox.next_for_library();
             let news = match message {
                 Ok(Some(ToLibrary::Played { epoch, frames })) => {
@@ -229,10 +242,10 @@ impl pa_stream {
                     c.announce(PA_SUBSCRIPTION_EVENT_NEW, self.index);
                 }
             }
-            if news.started {
+            if news.started && self.is_linked() {
                 self.notify(|i| i.on_started);
             }
-            if news.ran_dry {
+            if news.ran_dry && self.is_linked() {
                 self.notify(|i| i.on_underflow);
             }
         }
@@ -397,12 +410,13 @@ pub unsafe extern "C" fn pa_stream_connect_playback(
     };
     let (fd, watched) = (link.as_raw_fd(), Arc::downgrade(&s));
     *lock(&s.link) = Some(link);
-    s.set_state(PA_STREAM_CREATING);
     s.events.watch(fd, move || {
         if let Some(s) = watched.upgrade() {
             s.receive();
         }
     });
+    // Last, because the program may close the stream again when it hears of it.
+    s.set_state(PA_STREAM_CREATING);
     0
 }
 
@@ -471,6 +485,10 @@ pub unsafe extern "C" fn pa_stream_write(
         Ok(()) => 0,
         Err(e) => {
             s.lost_later(e.to_string());
+            // An error would mean that the data is still the program's, which would free it again.
+            if free.is_some() {
+                return 0;
+            }
             s.fail(PA_ERR_CONNECTIONTERMINATED)
         }
     }

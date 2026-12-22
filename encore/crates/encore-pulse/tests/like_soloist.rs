@@ -573,3 +573,81 @@ fn the_loop_serves_events_of_the_programs_own() {
         assert_eq!(l.gone.load(SeqCst), 1, "what was left is cleaned up");
     }
 }
+
+#[test]
+fn the_position_does_not_jump_after_a_pause() {
+    let (_turn, listener) = encore();
+    let p = Player::new();
+    let (s, mut e) = p.open(&listener, false);
+    assert_eq!(p.write(s, 800), 0);
+    e.sound(800);
+    e.heard(0, 10);
+    until("position", || p.indexes(s).1 == 10 * FRAME as i64);
+    let cork = |on| {
+        p.locked(|| unsafe { p.finish(pa_stream_cork(s, on, Some(on_done), data(p.seen))) });
+    };
+    cork(1);
+    assert_eq!(e.next(), Got::Cork(true));
+    std::thread::sleep(Duration::from_millis(400));
+    cork(0);
+    assert_eq!(e.next(), Got::Cork(false));
+    // Programs add the time since then to the position while the stream plays.
+    let age = p.locked(|| unsafe {
+        let t = &*pa_stream_get_timing_info(s);
+        let mut now: timeval = std::mem::zeroed();
+        pa_gettimeofday(&mut now);
+        now.micros() - t.timestamp.micros()
+    });
+    assert!((0..200_000).contains(&age), "{age} microseconds old");
+    p.close(&[s]);
+}
+
+static FREED: AtomicU32 = AtomicU32::new(0);
+unsafe extern "C" fn on_free(_: *mut c_void) {
+    FREED.fetch_add(1, SeqCst);
+}
+
+#[test]
+fn sound_that_was_freed_was_taken() {
+    let (_turn, listener) = encore();
+    let p = Player::new();
+    let (s, e) = p.open(&listener, false);
+    let sound = [0u8; 800];
+    let write = |free| unsafe { pa_stream_write(s, sound.as_ptr().cast(), 800, free, 0, 0) };
+    // With the lock held, the library can't notice before the next write that Encore has gone.
+    p.locked(|| {
+        drop(e);
+        assert_eq!((write(Some(on_free)), FREED.load(SeqCst)), (0, 1));
+        assert!(write(None) < 0);
+    });
+    let state = || p.locked(|| unsafe { pa_stream_get_state(s) });
+    until("the stream fails", || state() == PA_STREAM_FAILED);
+    assert!(write(Some(on_free)) < 0, "refused");
+    assert_eq!(FREED.load(SeqCst), 1, "so it is still the program's");
+    p.close(&[s]);
+}
+
+unsafe extern "C" fn close_on_start(p: *mut pa_stream, data: *mut c_void) {
+    on_started(p, data);
+    assert_eq!(pa_stream_disconnect(p), 0);
+}
+
+#[test]
+fn nothing_is_heard_from_a_stream_that_a_callback_has_closed() {
+    let (_turn, listener) = encore();
+    let p = Player::new();
+    let (s, mut e) = p.open(&listener, false);
+    p.locked(|| unsafe {
+        pa_stream_set_started_callback(s, Some(close_on_start), data(p.seen));
+    });
+    assert_eq!(p.write(s, 80), 0);
+    e.sound(80);
+    // The start and the end at once.
+    e.heard(0, 10);
+    until("closed", || {
+        p.locked(|| unsafe { pa_stream_get_state(s) }) == PA_STREAM_TERMINATED
+    });
+    assert_eq!(p.seen.started.load(SeqCst), 1);
+    assert_eq!(p.seen.underflows.load(SeqCst), 0);
+    p.close(&[s]);
+}

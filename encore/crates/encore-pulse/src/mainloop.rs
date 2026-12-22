@@ -26,6 +26,8 @@ unsafe impl Sync for Theirs {}
 
 pub struct pa_io_event {
     owner: *const Loop,
+    /// Tells it from an earlier one that had the same address.
+    serial: u32,
     fd: RawFd,
     events: c_int,
     call: Handler,
@@ -76,6 +78,11 @@ pub struct Loop {
 // The events hold pointers that belong to the program. Only their owner's callbacks use them.
 unsafe impl Send for Loop {}
 unsafe impl Sync for Loop {}
+
+fn serial() -> u32 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Finds an event by its address. The address itself is never followed.
 macro_rules! find {
@@ -147,6 +154,7 @@ impl Loop {
     pub fn watch(&self, fd: RawFd, f: impl Fn() + Send + Sync + 'static) {
         lock(&self.events).io.push(Box::new(pa_io_event {
             owner: self,
+            serial: serial(),
             fd,
             events: PA_IO_EVENT_INPUT,
             call: Handler::Library(Arc::new(f)),
@@ -249,15 +257,16 @@ impl Loop {
         }
     }
 
-    fn run_io(&self, e: *const pa_io_event, revents: i16) {
+    fn run_io(&self, (e, serial): (*const pa_io_event, u32), revents: i16) {
         enum Call {
             Program(pa_io_event_cb_t, RawFd, *mut c_void),
             Library(Watcher),
         }
         let call = {
             let events = lock(&self.events);
-            find!(events.io, e).map(|i| match &events.io[i].call {
-                Handler::Program(f) => Call::Program(*f, events.io[i].fd, events.io[i].data),
+            let found = find!(events.io, e).map(|i| &events.io[i]);
+            found.filter(|e| e.serial == serial).map(|e| match &e.call {
+                Handler::Program(f) => Call::Program(*f, e.fd, e.data),
                 Handler::Library(f) => Call::Library(f.clone()),
             })
         };
@@ -270,7 +279,7 @@ impl Loop {
         }
     }
 
-    fn what_to_wait_for(&self) -> (Vec<libc::pollfd>, Vec<*const pa_io_event>, c_int) {
+    fn what_to_wait_for(&self) -> (Vec<libc::pollfd>, Vec<(*const pa_io_event, u32)>, c_int) {
         let events = lock(&self.events);
         let entry = |fd, events| libc::pollfd {
             fd,
@@ -279,7 +288,8 @@ impl Loop {
         };
         let mut fds = vec![entry(self.wake.as_raw_fd(), libc::POLLIN)];
         fds.extend(events.io.iter().map(|e| entry(e.fd, to_poll(e.events))));
-        let watched = events.io.iter().map(|e| &raw const **e).collect();
+        let watched = events.io.iter().map(|e| (&raw const **e, e.serial));
+        let watched = watched.collect();
         let busy =
             events.quit || !events.tasks.is_empty() || events.defer.iter().any(|e| e.enabled);
         let timeout = if busy {
@@ -413,6 +423,7 @@ unsafe extern "C" fn io_new(
         io,
         pa_io_event {
             owner: l,
+            serial: serial(),
             fd,
             events,
             call: Handler::Program(call),

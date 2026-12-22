@@ -24,9 +24,16 @@ pub struct Format {
 }
 
 impl Format {
+    /// The usual sample rates. Converting an odd one, such as 191,999, would take a filter of
+    /// many megabytes.
+    pub const RATES: [u32; 13] = [
+        8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000,
+        176_400, 192_000,
+    ];
+
     /// What Encore can play. Checked by both ends.
     pub fn is_supported(&self) -> bool {
-        (8_000..=192_000).contains(&self.rate) && matches!(self.channels, 1 | 2)
+        Format::RATES.contains(&self.rate) && matches!(self.channels, 1 | 2)
     }
 
     /// Bytes of one frame, which is one sample for every channel.
@@ -382,5 +389,6 @@ mod tests {
         let odd = |rate, channels| Format { rate, channels }.is_supported();
         assert!(odd(48_000, 1) && odd(192_000, 2) && odd(8_000, 2));
         assert!(!odd(48_000, 0) && !odd(48_000, 6) && !odd(7_999, 2) && !odd(u32::MAX, 2));
+        assert!(!odd(191_999, 2) && !odd(44_101, 2) && odd(44_100, 2));
     }
 }

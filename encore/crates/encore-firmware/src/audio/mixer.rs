@@ -99,6 +99,13 @@ impl MixerSlot {
         let free = RING_SIZE - 1 - w.wrapping_sub(r);
         let to_write = samples.len().min(free);
 
+        // An old discard has to stay close behind the reader. On 32 bit, positions start over
+        // after half a day of sound, and one that was left behind would then lie ahead again.
+        let d = self.discard_to.load(Ordering::Relaxed);
+        if (r.wrapping_sub(d) as isize) > 0 {
+            self.discard_to.store(r, Ordering::Release);
+        }
+
         let buf = unsafe { &mut *self.buf.get() };
 
         for i in 0..to_write {
@@ -565,6 +572,25 @@ mod tests {
         assert!(!spotify.is_waiting());
         (0..7).for_each(|_| _ = period(&all));
         assert_eq!(period(&all), (true, 8000));
+    }
+
+    #[test]
+    fn an_old_discard_never_comes_back() {
+        let slot = MixerSlot::new();
+        slot.push(&[1; 8]);
+        slot.clear();
+        slot.push(&[2; 8]);
+        let mut out = [0; 8];
+        assert_eq!((slot.read_copy(&mut out), out), (8, [2; 8]));
+        // As far on as it takes for the old mark to look as if it were ahead.
+        for far in [usize::MAX / 4, usize::MAX / 2, usize::MAX / 4 * 3] {
+            for position in [&slot.read_pos, &slot.write_pos] {
+                position.store(far, Ordering::Relaxed);
+            }
+            slot.push(&[3; 8]);
+            assert_eq!(slot.available(), 8);
+            assert_eq!((slot.read_copy(&mut out), out), (8, [3; 8]));
+        }
     }
 
     #[test]

@@ -5,13 +5,13 @@
 //! belong to somebody else. It checks the `Host` header itself, whether or not the
 //! request has an `Origin`.
 
+use super::log_limit::LogLimit;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tracing::warn;
 
 /// The dashboard's address on the speaker's own setup Wi-Fi.
 pub const AP_DASHBOARD: &str = "http://192.168.43.1/";
@@ -31,6 +31,8 @@ const REFUSAL: &str = "This speaker doesn't answer to the name you used.\n\
 Open the dashboard by the speaker's IP address instead, for example https://192.168.1.50.\n\
 Your router's list of devices shows the address. On the speaker's own setup Wi-Fi it is \
 http://192.168.43.1.\n";
+
+static REFUSED: LogLimit = LogLimit::new();
 
 /// The names this speaker answers to.
 #[derive(Clone)]
@@ -128,10 +130,10 @@ pub async fn host_gate(names: HostNames, req: Request, next: Next) -> Response {
     if from_ap && opens_a_page(req.method(), req.uri().path()) {
         return Redirect::temporary(AP_DASHBOARD).into_response();
     }
-    warn!(
+    REFUSED.warn(&format!(
         "Web: refused a request for the host name {:?}",
         req.headers().get(header::HOST)
-    );
+    ));
     (StatusCode::FORBIDDEN, REFUSAL).into_response()
 }
 

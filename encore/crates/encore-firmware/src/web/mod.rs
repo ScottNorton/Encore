@@ -13,6 +13,7 @@ pub mod api;
 mod certstore;
 mod fallback;
 mod host;
+mod log_limit;
 pub mod tls;
 
 pub mod log_layer;
@@ -810,7 +811,11 @@ async fn origin_gate(req: axum::extract::Request, next: axum::middleware::Next) 
             .get(header::HOST)
             .and_then(|v| v.to_str().ok());
         if !origin_allowed(origin, host) {
-            warn!("Web: rejected cross-origin request from {}", origin);
+            static REJECTED: log_limit::LogLimit = log_limit::LogLimit::new();
+            REJECTED.warn(&format!(
+                "Web: rejected cross-origin request from {}",
+                origin
+            ));
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
     }

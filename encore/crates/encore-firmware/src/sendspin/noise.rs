@@ -267,10 +267,23 @@ impl Identity {
         Self { private, public }
     }
 
-    /// Load persisted 32-byte private key from `path`, or create and atomically save one.
+    /// Load persisted 32-byte private key from `path`, or create and atomically save one
+    /// with owner-only (`0600`) permissions on Unix.
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if let Ok(bytes) = std::fs::read(path) {
             if bytes.len() == 32 {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        if meta.permissions().mode() & 0o077 != 0 {
+                            let _ = std::fs::set_permissions(
+                                path,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                    }
+                }
                 let mut priv_key = [0u8; 32];
                 priv_key.copy_from_slice(&bytes);
                 return Ok(Self::from_private(priv_key));
@@ -281,8 +294,19 @@ impl Identity {
             let _ = std::fs::create_dir_all(parent);
         }
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, id.private).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        if let Ok(mut file) = options.open(&tmp) {
+            use std::io::Write;
+            if file.write_all(&id.private).is_ok() && file.sync_all().is_ok() {
+                drop(file);
+                let _ = std::fs::rename(&tmp, path);
+            }
         }
         Ok(id)
     }
@@ -960,5 +984,34 @@ mod tests {
             false,
         )
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_or_create_uses_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("encore_sendspin_noise_perm_{unique}"));
+        let key_path = dir.join("sendspin_key");
+
+        let created = Identity::load_or_create(&key_path).unwrap();
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "private key is group or world accessible");
+
+        // Widen permissions and confirm load tightens them back to 0600.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loaded = Identity::load_or_create(&key_path).unwrap();
+        assert_eq!(loaded.public, created.public);
+        let mode_after = std::fs::metadata(&key_path).unwrap().permissions().mode();
+        assert_eq!(
+            mode_after & 0o077,
+            0,
+            "existing key permissions were not tightened"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

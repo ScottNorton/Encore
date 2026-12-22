@@ -56,9 +56,9 @@ normalisation_pregain_db = 0.0
 # cache_path is unset by default
 
 [sendspin]
-enabled = true
+enabled = false
 port = 8928
-unpaired_access = true
+unpaired_access = false
 output_delay_ms = 0
 
 [bluetooth]
@@ -251,13 +251,14 @@ Music Assistant synchronized audio player via the Sendspin RC1 protocol. See
 
 | Field             | Type | Default | Description |
 |-------------------|------|---------|-------------|
-| `enabled`         | bool | `true`  | Enable the Sendspin WebSocket listener and `_sendspin._tcp` mDNS service. |
+| `enabled`         | bool | `false` | Enable the Sendspin WebSocket listener and `_sendspin._tcp` mDNS service. |
 | `port`            | u16  | `8928`  | TCP port for the `/sendspin` WebSocket endpoint. |
-| `unpaired_access` | bool | `true`  | Admit Music Assistant servers without pairing (Sentinel PSK guest access). |
+| `unpaired_access` | bool | `false` | Admit Music Assistant servers without pairing (Sentinel PSK guest access). |
 | `output_delay_ms` | u16  | `0`     | Output sync delay offset in milliseconds (`0–5000`). Persisted when updated via Music Assistant or the dashboard. |
 
-Sendspin changes apply live from **Settings › Integrations** or **Settings › System › Advanced**
-without requiring a reboot.
+Both `enabled` and `unpaired_access` default to `false`; enable both to connect an
+unpaired Music Assistant server on your LAN. Sendspin changes apply live from
+**Settings › Integrations** or **Settings › System › Advanced** without requiring a reboot.
 
 ---
 

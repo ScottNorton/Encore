@@ -29,7 +29,7 @@ pub fn render(container: &web_sys::Element) {
             s.config
                 .as_ref()
                 .map(|c| c.sendspin_enabled)
-                .unwrap_or(true),
+                .unwrap_or(false),
         )
     });
     let sp_wrap = dom::el("div", "", None);
@@ -77,7 +77,7 @@ pub fn update() {
             s.config
                 .as_ref()
                 .map(|c| c.sendspin_enabled)
-                .unwrap_or(true),
+                .unwrap_or(false),
             crate::state::active_source(s),
         )
     });

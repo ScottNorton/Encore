@@ -76,10 +76,11 @@ the speaker, and play.
 ### Music Assistant (Sendspin)
 
 Native [Sendspin](https://www.sendspin-audio.com/) RC1 player for
-[Music Assistant](https://www.music-assistant.io/) (2.10+). Auto-discovered over mDNS
-(`_sendspin._tcp`), with Noise `KKpsk2` encryption, 2D Kalman clock synchronization,
-48 kHz / 44.1 kHz PCM playback, track metadata/artwork, bidirectional volume/mute sync,
-and full transport controls on the web dashboard. See [docs/sendspin.md](docs/sendspin.md).
+[Music Assistant](https://www.music-assistant.io/) (2.10+). Off by default; once
+enabled, auto-discovered over mDNS (`_sendspin._tcp`), with Noise `KKpsk2` encryption,
+2D Kalman clock synchronization, 48 kHz / 44.1 kHz PCM playback, encrypted `artwork@v1`
+album art, track metadata, bidirectional volume/mute sync, and full transport controls
+on the web dashboard. See [docs/sendspin.md](docs/sendspin.md).
 
 ### Bluetooth A2DP
 

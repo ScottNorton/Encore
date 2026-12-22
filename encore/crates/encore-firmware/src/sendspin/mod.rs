@@ -12,14 +12,21 @@
 //! - Bidirectional volume/mute sync with Encore's volume authority and touch Play/Pause
 //!   forwarding via `controller@v1`.
 
+pub mod artwork;
 pub mod clock;
 pub mod noise;
 pub mod player;
 pub mod protocol;
 
+pub use artwork::cached_artwork;
+
 use crate::audio::mixer::MixerSlot;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{anyhow, bail, Context, Result};
+use artwork::{
+    clear_cached_artwork, set_cached_artwork, ArtworkAction, ArtworkReceiver, ArtworkUpdate,
+    BIN_TYPE_ARTWORK_CH0, BIN_TYPE_ARTWORK_CH3,
+};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -38,11 +45,12 @@ use noise::{complete_responder_handshake, perform_handshake, send_encrypted_json
 use player::{PlayoutEngine, BUFFER_CAPACITY_BYTES, MIN_BUFFER_MS, REQUIRED_LEAD_TIME_MS};
 use protocol::{
     activity_rank, admit_activation, is_valid_base64url_id, parse_audio_chunk, parse_incoming_json,
-    truncate_utf8, ActivationReject, Activity, ClientCommand, ClientGoodbye, ClientHello,
-    ClientState, ClientTime, ControllerCommand, DeviceInfo, GoodbyeReason, IncomingMessage,
-    MetadataState, NoiseHandshake, OutgoingMessage, PairAbort, PlaybackState, PlayerState,
-    PlayerStreamConfig, PlayerV1Support, SupportedPairMethods, UnpairedAccess, BIN_TYPE_AUDIO,
-    BIN_TYPE_JSON, ROLE_CONTROLLER_V1, ROLE_METADATA_V1, ROLE_PLAYER_V1,
+    truncate_utf8, ActivationReject, Activity, ArtworkChannelConfig, ArtworkClientState,
+    ClientCommand, ClientGoodbye, ClientHello, ClientState, ClientTime, ControllerCommand,
+    DeviceInfo, GoodbyeReason, IncomingMessage, MetadataState, NoiseHandshake, OutgoingMessage,
+    PairAbort, PlaybackState, PlayerState, PlayerStreamConfig, PlayerV1Support, PskCategory,
+    SupportedPairMethods, UnpairedAccess, BIN_TYPE_AUDIO, BIN_TYPE_JSON, ROLE_ARTWORK_V1,
+    ROLE_CONTROLLER_V1, ROLE_METADATA_V1, ROLE_PLAYER_V1,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -57,38 +65,8 @@ pub const DEFAULT_PORT: u16 = 8928;
 /// WebSocket endpoint path advertised in mDNS TXT `path=/sendspin`.
 pub const WS_PATH: &str = "/sendspin";
 
-/// Latest raw Sendspin `artwork_url` (e.g. `http://192.168.1.104:8095/imageproxy/...`),
-/// served by `GET /api/sendspin/artwork` so HTTPS WebUI clients never hit mixed-content blocks.
-static CURRENT_ARTWORK_URL: Mutex<String> = Mutex::new(String::new());
-
-/// Return the current raw Sendspin artwork URL for the same-origin proxy handler.
-pub fn current_artwork_url() -> Option<String> {
-    CURRENT_ARTWORK_URL
-        .lock()
-        .ok()
-        .map(|s| s.clone())
-        .filter(|s| !s.is_empty())
-}
-
-/// Update `CURRENT_ARTWORK_URL` and return the URL to broadcast to WebUI clients.
-/// Plain `http://` URLs are rewritten to `/api/sendspin/artwork?v=<fnv1a64>` so they
-/// load cleanly over HTTPS without mixed-content errors or stale browser cache.
-fn set_and_proxy_artwork_url(raw: &str) -> String {
-    if let Ok(mut guard) = CURRENT_ARTWORK_URL.lock() {
-        guard.clear();
-        guard.push_str(raw);
-    }
-    if raw.starts_with("http://") {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in raw.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        format!("/api/sendspin/artwork?v={h:016x}")
-    } else {
-        raw.to_string()
-    }
-}
+/// Maximum WebSocket frame/message size (Noise transport ceiling is 65,535 bytes).
+const MAX_WS_MESSAGE_BYTES: usize = 65_536;
 
 const IDENTITY_PATH: &str = "/lsync/encore/sendspin_key";
 const LAST_SERVER_PATH: &str = "/lsync/encore/sendspin_last_server";
@@ -164,6 +142,7 @@ enum SessionCtrl {
     SetOutputDelay(u16),
     RequestStatus,
     SuspendChanged(bool),
+    UnpairedAccessDisabled,
     Disable,
     Shutdown,
 }
@@ -189,6 +168,17 @@ impl SharedState {
         }
     }
 
+    fn broadcast_config(&self, cfg: &encore_common::config::EncoreConfigFile) {
+        let Some(ref tx) = self.ws_tx else {
+            return;
+        };
+        let mut proto = encore_common::protocol::EncoreConfig::from_file(cfg);
+        proto.redact_secrets();
+        if let Ok(json) = serde_json::to_string(&ServerMsg::ConfigLoaded(Box::new(proto))) {
+            let _ = tx.send(json);
+        }
+    }
+
     fn update_status(&self, f: impl FnOnce(&mut SendspinStatus)) {
         if let Ok(mut g) = self.status.lock() {
             f(&mut g);
@@ -197,6 +187,7 @@ impl SharedState {
     }
 
     fn clear_session_status(&self) {
+        clear_cached_artwork();
         self.update_status(|st| {
             st.enabled = self.enabled.load(Ordering::Acquire);
             st.connected = false;
@@ -209,7 +200,7 @@ impl SharedState {
             st.title.clear();
             st.artist.clear();
             st.album.clear();
-            st.artwork_url = set_and_proxy_artwork_url("");
+            st.artwork_url.clear();
             st.position_ms = 0;
             st.duration_ms = 0;
             st.playback_speed = 0;
@@ -255,8 +246,9 @@ impl SharedState {
         };
         let mut cfg = encore_common::config::EncoreConfigFile::load(path).unwrap_or_default();
         cfg.sendspin.output_delay_ms = clamped;
-        if let Err(e) = cfg.save(path) {
-            warn!("Sendspin: failed to persist output_delay_ms: {e}");
+        match cfg.save(path) {
+            Ok(()) => self.broadcast_config(&cfg),
+            Err(e) => warn!("Sendspin: failed to persist output_delay_ms: {e}"),
         }
     }
 
@@ -267,8 +259,9 @@ impl SharedState {
         let mut cfg = encore_common::config::EncoreConfigFile::load(path).unwrap_or_default();
         if cfg.sendspin.enabled != enabled {
             cfg.sendspin.enabled = enabled;
-            if let Err(e) = cfg.save(path) {
-                warn!("Sendspin: failed to persist enabled state: {e}");
+            match cfg.save(path) {
+                Ok(()) => self.broadcast_config(&cfg),
+                Err(e) => warn!("Sendspin: failed to persist enabled state: {e}"),
             }
         }
     }
@@ -578,7 +571,13 @@ impl Subsystem for SendspinSubsystem {
                         }) => {
                             let new_port = if port == 0 { DEFAULT_PORT } else { port };
                             let clamped_delay = output_delay_ms.min(5000);
-                            shared.unpaired_access.store(unpaired_access, Ordering::Release);
+                            let was_unpaired = shared
+                                .unpaired_access
+                                .swap(unpaired_access, Ordering::AcqRel);
+                            if was_unpaired && !unpaired_access {
+                                info!("Sendspin: guest access disabled — disconnecting unpaired sessions");
+                                let _ = ctrl_tx.send(SessionCtrl::UnpairedAccessDisabled);
+                            }
                             let prev_delay = shared.output_delay_ms.swap(clamped_delay as u64, Ordering::AcqRel);
                             if prev_delay != clamped_delay as u64 {
                                 let _ = ctrl_tx.send(SessionCtrl::SetOutputDelay(clamped_delay));
@@ -764,13 +763,15 @@ async fn ws_upgrade_handler(
         warn!("Sendspin: rejecting WebSocket upgrade with Origin header (spec §6.1)");
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |socket| async move {
-        let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = handle_connection(socket, Arc::clone(&state), conn_id).await {
-            debug!("Sendspin[#{conn_id}]: connection closed: {e}");
-        }
-        state.release_if_owner(conn_id);
-    })
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = handle_connection(socket, Arc::clone(&state), conn_id).await {
+                debug!("Sendspin[#{conn_id}]: connection closed: {e}");
+            }
+            state.release_if_owner(conn_id);
+        })
 }
 
 /// Read lowercase colon-separated MAC address from `wlan0` if present.
@@ -798,6 +799,7 @@ fn build_client_hello(state: &SharedState) -> OutgoingMessage {
             ROLE_PLAYER_V1.into(),
             ROLE_CONTROLLER_V1.into(),
             ROLE_METADATA_V1.into(),
+            ROLE_ARTWORK_V1.into(),
         ],
         player_v1_support: Some(PlayerV1Support {
             supported_formats: player::supported_pcm_formats(),
@@ -813,6 +815,7 @@ fn build_client_hello(state: &SharedState) -> OutgoingMessage {
 fn build_client_state(
     state: &SharedState,
     player_active: bool,
+    artwork_active: bool,
     playout: &PlayoutEngine,
 ) -> OutgoingMessage {
     let available = !state.suspended.load(Ordering::Acquire);
@@ -828,7 +831,19 @@ fn build_client_state(
     } else {
         None
     };
-    OutgoingMessage::ClientState(ClientState { available, player })
+    let artwork = artwork_active.then(|| ArtworkClientState {
+        channels: vec![ArtworkChannelConfig {
+            source: "album".into(),
+            format: Some("jpeg".into()),
+            width: Some(512),
+            height: Some(512),
+        }],
+    });
+    OutgoingMessage::ClientState(ClientState {
+        available,
+        player,
+        artwork,
+    })
 }
 
 /// Receive and decrypt the next encrypted JSON message during setup (with timeout).
@@ -938,7 +953,6 @@ fn apply_metadata_to_status(
         st.title = meta.title.clone().unwrap_or_default();
         st.artist = artist;
         st.album = meta.album.clone().unwrap_or_default();
-        st.artwork_url = set_and_proxy_artwork_url(meta.artwork_url.as_deref().unwrap_or(""));
         st.position_ms = pos_ms;
         st.duration_ms = dur_ms;
         st.playback_speed = speed;
@@ -1046,10 +1060,23 @@ async fn handle_connection(
 
     let mut playout = PlayoutEngine::new(state.output_delay_ms.load(Ordering::Acquire) as u32);
     playout.set_muted(state.muted.load(Ordering::Acquire));
+    let mut artwork_rx = ArtworkReceiver::new();
 
     let player_role_active = |roles: &[String]| roles.iter().any(|r| r == ROLE_PLAYER_V1);
     let controller_role_active = |roles: &[String]| roles.iter().any(|r| r == ROLE_CONTROLLER_V1);
     let metadata_role_active = |roles: &[String]| roles.iter().any(|r| r == ROLE_METADATA_V1);
+    let artwork_role_active = |roles: &[String]| roles.iter().any(|r| r == ROLE_ARTWORK_V1);
+
+    let apply_artwork_update = |update: ArtworkUpdate| match update {
+        ArtworkUpdate::Image(mime, bytes) => {
+            let url = set_cached_artwork(mime, bytes);
+            state.update_status(|s| s.artwork_url = url);
+        }
+        ArtworkUpdate::Clear => {
+            clear_cached_artwork();
+            state.update_status(|s| s.artwork_url.clear());
+        }
+    };
 
     // Start initial clock-sync burst right away (spec §9: must complete >=1 valid burst
     // before sending initial client/state when player role is active).
@@ -1183,6 +1210,7 @@ async fn handle_connection(
                                                     let cs = build_client_state(
                                                         &state,
                                                         player_role_active(&active_roles),
+                                                        artwork_role_active(&active_roles),
                                                         &playout,
                                                     );
                                                     if let Err(e) = send_encrypted_json(
@@ -1205,6 +1233,7 @@ async fn handle_connection(
                                         let had_player = player_role_active(&active_roles);
                                         let had_controller = controller_role_active(&active_roles);
                                         let had_metadata = metadata_role_active(&active_roles);
+                                        let had_artwork = artwork_role_active(&active_roles);
                                         match admit_activation(
                                             Some(&active_roles),
                                             act,
@@ -1226,6 +1255,7 @@ async fn handle_connection(
                                                 let has_player = player_role_active(&active_roles);
                                                 let has_controller = controller_role_active(&active_roles);
                                                 let has_metadata = metadata_role_active(&active_roles);
+                                                let has_artwork = artwork_role_active(&active_roles);
 
                                                 // Spec §10.7: removed roles discard state immediately.
                                                 if had_player && !has_player {
@@ -1252,17 +1282,43 @@ async fn handle_connection(
                                                         s.title.clear();
                                                         s.artist.clear();
                                                         s.album.clear();
-                                                        s.artwork_url =
-                                                            set_and_proxy_artwork_url("");
                                                         s.position_ms = 0;
                                                         s.duration_ms = 0;
                                                         s.playback_speed = 0;
                                                     });
                                                 }
-                                                // Spec §10.10: newly added player role sends client/state once synced.
-                                                if !had_player && has_player {
+                                                if had_artwork && !has_artwork {
+                                                    artwork_rx.on_role_deactivated();
+                                                    apply_artwork_update(ArtworkUpdate::Clear);
+                                                }
+                                                // Spec §10.10: newly added player/artwork role sends client/state once synced.
+                                                if initial_state_sent
+                                                    && (has_artwork != had_artwork || has_player != had_player)
+                                                    && !active_roles.is_empty()
+                                                {
+                                                    let cs = build_client_state(
+                                                        &state,
+                                                        has_player,
+                                                        has_artwork,
+                                                        &playout,
+                                                    );
+                                                    if let Err(e) = send_encrypted_json(
+                                                        &mut socket,
+                                                        &mut session.encryptor,
+                                                        &cs,
+                                                    ).await {
+                                                        break Err(e);
+                                                    }
+                                                } else if (!had_player && has_player)
+                                                    || (!had_artwork && has_artwork)
+                                                {
                                                     if filter.has_sync() {
-                                                        let cs = build_client_state(&state, true, &playout);
+                                                        let cs = build_client_state(
+                                                            &state,
+                                                            has_player,
+                                                            has_artwork,
+                                                            &playout,
+                                                        );
                                                         if let Err(e) = send_encrypted_json(
                                                             &mut socket,
                                                             &mut session.encryptor,
@@ -1311,15 +1367,30 @@ async fn handle_connection(
                                             if player_role_active(&active_roles)
                                                 && activities.contains(&Activity::Playback)
                                             {
-                                                let fmt_label = format_stream_label(&p_cfg);
-                                                info!(
-                                                    "Sendspin[#{conn_id}]: stream/start {} {}Hz {}ch {}bit",
-                                                    p_cfg.codec, p_cfg.sample_rate, p_cfg.channels, p_cfg.bit_depth
-                                                );
-                                                playout.on_stream_start(p_cfg);
-                                                state.update_status(|s| {
-                                                    s.format = fmt_label;
-                                                });
+                                                if player::is_supported_pcm_format(&p_cfg) {
+                                                    let fmt_label = format_stream_label(&p_cfg);
+                                                    info!(
+                                                        "Sendspin[#{conn_id}]: stream/start {} {}Hz {}ch {}bit",
+                                                        p_cfg.codec, p_cfg.sample_rate, p_cfg.channels, p_cfg.bit_depth
+                                                    );
+                                                    playout.on_stream_start(p_cfg);
+                                                    state.update_status(|s| {
+                                                        s.format = fmt_label;
+                                                    });
+                                                } else {
+                                                    playout.on_stream_start(p_cfg);
+                                                    state.update_status(|s| {
+                                                        s.format.clear();
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        if let Some(a_cfg) = ss.artwork {
+                                            if artwork_role_active(&active_roles)
+                                                && activities.contains(&Activity::Playback)
+                                                && artwork_rx.on_stream_start(&a_cfg) == ArtworkAction::Clear
+                                            {
+                                                apply_artwork_update(ArtworkUpdate::Clear);
                                             }
                                         }
                                     }
@@ -1351,6 +1422,17 @@ async fn handle_connection(
                                             state.update_status(|s| {
                                                 s.format.clear();
                                             });
+                                        }
+                                        let targets_artwork = se
+                                            .roles
+                                            .as_ref()
+                                            .map(|r| r.iter().any(|x| x == "artwork"))
+                                            .unwrap_or(true);
+                                        if targets_artwork
+                                            && artwork_role_active(&active_roles)
+                                            && artwork_rx.on_stream_end() == ArtworkAction::Clear
+                                        {
+                                            apply_artwork_update(ArtworkUpdate::Clear);
                                         }
                                     }
 
@@ -1394,7 +1476,12 @@ async fn handle_connection(
                                                     }
                                                 }
                                                 if state_changed && initial_state_sent {
-                                                    let cs = build_client_state(&state, true, &playout);
+                                                    let cs = build_client_state(
+                                                        &state,
+                                                        true,
+                                                        artwork_role_active(&active_roles),
+                                                        &playout,
+                                                    );
                                                     if let Err(e) = send_encrypted_json(
                                                         &mut socket,
                                                         &mut session.encryptor,
@@ -1529,6 +1616,26 @@ async fn handle_connection(
                                     }
                                 }
                             }
+                            BIN_TYPE_ARTWORK_CH0..=BIN_TYPE_ARTWORK_CH3 => {
+                                if !artwork_role_active(&active_roles)
+                                    || !activities.contains(&Activity::Playback)
+                                {
+                                    break Err(anyhow!(
+                                        "artwork message received without active artwork role"
+                                    ));
+                                }
+                                let unavailable = state.suspended.load(Ordering::Acquire);
+                                match artwork_rx.on_binary_message(&plain, unavailable) {
+                                    Ok(true) => {
+                                        let srv_now = filter.compute_server_time(clock.now_micros());
+                                        if let Some(update) = artwork_rx.poll_promote(srv_now) {
+                                            apply_artwork_update(update);
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => break Err(e),
+                                }
+                            }
                             other_bin => {
                                 // Spec §8: ignore unrecognized binary message types.
                                 debug!("Sendspin[#{conn_id}]: ignoring binary type {other_bin}");
@@ -1539,16 +1646,21 @@ async fn handle_connection(
             }
 
             _ = sync_ticker.tick() => {
+                let now_us = clock.now_micros();
+                let srv_now = filter.compute_server_time(now_us);
                 // Promote scheduled metadata once its server timestamp is reached (spec §17.1.1).
                 if let Some(ref pend) = pending_metadata {
-                    let now_us = clock.now_micros();
-                    if let Some(srv_now) = filter.compute_server_time(now_us) {
-                        if srv_now >= pend.timestamp {
+                    if let Some(sn) = srv_now {
+                        if sn >= pend.timestamp {
                             let promoted = pending_metadata.take().unwrap();
                             apply_metadata_to_status(&state, &promoted, &filter, now_us);
                             current_metadata = Some(promoted);
                         }
                     }
+                }
+                // Promote scheduled artwork once its server timestamp is reached.
+                if let Some(update) = artwork_rx.poll_promote(srv_now) {
+                    apply_artwork_update(update);
                 }
                 if burst.check_timeout() {
                     debug!("Sendspin[#{conn_id}]: time sync burst timed out, will retry");
@@ -1579,7 +1691,12 @@ async fn handle_connection(
                 match ctrl {
                     Ok(SessionCtrl::VolumeFromDevice(level)) => {
                         if initial_state_sent && player_role_active(&active_roles) {
-                            let cs = build_client_state(&state, true, &playout);
+                            let cs = build_client_state(
+                                &state,
+                                true,
+                                artwork_role_active(&active_roles),
+                                &playout,
+                            );
                             let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cs).await;
                             debug!("Sendspin[#{conn_id}]: synced local volume {level} to server");
                         }
@@ -1587,14 +1704,24 @@ async fn handle_connection(
                     Ok(SessionCtrl::SetMute(muted)) => {
                         playout.set_muted(muted);
                         if initial_state_sent && player_role_active(&active_roles) {
-                            let cs = build_client_state(&state, true, &playout);
+                            let cs = build_client_state(
+                                &state,
+                                true,
+                                artwork_role_active(&active_roles),
+                                &playout,
+                            );
                             let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cs).await;
                         }
                     }
                     Ok(SessionCtrl::SetOutputDelay(delay_ms)) => {
                         playout.set_output_delay_ms(delay_ms as u32);
                         if initial_state_sent && player_role_active(&active_roles) {
-                            let cs = build_client_state(&state, true, &playout);
+                            let cs = build_client_state(
+                                &state,
+                                true,
+                                artwork_role_active(&active_roles),
+                                &playout,
+                            );
                             let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cs).await;
                         }
                     }
@@ -1683,9 +1810,21 @@ async fn handle_connection(
                             let cs = build_client_state(
                                 &state,
                                 player_role_active(&active_roles),
+                                artwork_role_active(&active_roles),
                                 &playout,
                             );
                             let _ = send_encrypted_json(&mut socket, &mut session.encryptor, &cs).await;
+                        }
+                    }
+                    Ok(SessionCtrl::UnpairedAccessDisabled) => {
+                        if session.psk_category != PskCategory::LongTerm {
+                            info!("Sendspin[#{conn_id}]: unpaired access disabled, closing guest session");
+                            send_goodbye_and_close(
+                                &mut socket,
+                                &mut session.encryptor,
+                                GoodbyeReason::PairingRequired,
+                            ).await;
+                            break Ok(());
                         }
                     }
                     Ok(SessionCtrl::Disable) => {
@@ -1795,8 +1934,18 @@ mod tests {
         (stream, String::from_utf8_lossy(&resp).to_string())
     }
 
+    async fn lock_loopback_tests() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOOPBACK_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        LOOPBACK_TEST_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
     #[tokio::test]
     async fn full_rc1_handshake_clock_sync_volume_and_pcm_playback() {
+        let _guard = lock_loopback_tests().await;
         let slot = MixerSlot::new();
         let (vol_tx, mut vol_rx) = mpsc::channel::<u8>(8);
         let (ctrl_tx, _) = broadcast::channel::<SessionCtrl>(16);
@@ -2032,5 +2181,272 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    async fn setup_test_server(
+        unpaired_access: bool,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<SharedState>,
+        broadcast::Sender<SessionCtrl>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let slot = MixerSlot::new();
+        let (ctrl_tx, _) = broadcast::channel::<SessionCtrl>(16);
+        let client_identity = Identity::generate().unwrap();
+        let state = Arc::new(SharedState {
+            identity: client_identity,
+            device_name: Mutex::new("Test Invoke".into()),
+            enabled: AtomicBool::new(true),
+            unpaired_access: AtomicBool::new(unpaired_access),
+            output_delay_ms: AtomicU64::new(0),
+            volume: AtomicU8::new(50),
+            muted: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            slot,
+            vol_tx: None,
+            ws_tx: None,
+            status: Mutex::new(SendspinStatus::default()),
+            active: Mutex::new(None),
+            last_playback_server: Mutex::new(None),
+            next_conn_id: AtomicU64::new(1),
+            ctrl_tx: ctrl_tx.clone(),
+            playing: Arc::new(AtomicBool::new(false)),
+            source_started_tx: None,
+            config_path: None,
+            last_server_path: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(Arc::clone(&state));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, state, ctrl_tx, handle)
+    }
+
+    async fn complete_guest_handshake(
+        addr: std::net::SocketAddr,
+        roles: &[&str],
+    ) -> (TcpStream, noise::NoiseEncryptor, noise::NoiseDecryptor) {
+        let (mut ws, resp_ok) = http_upgrade(addr, "").await;
+        assert!(resp_ok.starts_with("HTTP/1.1 101"), "got: {resp_ok}");
+
+        let (_, client_init_bytes) = ws_read_frame(&mut ws).await;
+        let client_init_val: serde_json::Value =
+            serde_json::from_slice(&client_init_bytes).unwrap();
+        let client_pub: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(client_init_val["payload"]["client_id"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let server_identity = Identity::generate().unwrap();
+        let server_id = server_identity.client_id();
+        let server_init_str = json!({
+            "type": "server/init",
+            "payload": { "server_id": server_id, "version": 1 }
+        })
+        .to_string();
+        ws_write_frame(&mut ws, 1, server_init_str.as_bytes()).await;
+
+        let prologue = [client_init_bytes.as_slice(), server_init_str.as_bytes()].concat();
+        let mut server_eph = [0u8; 32];
+        getrandom::getrandom(&mut server_eph).unwrap();
+        let mut initiator = noise::TestInitiator::new(
+            server_identity,
+            server_eph,
+            client_pub,
+            &prologue,
+            SENTINEL_PSK,
+        );
+        let msg1_payload = json!({
+            "psk_id": compute_psk_id(&SENTINEL_PSK),
+            "psk_category": "sn"
+        })
+        .to_string();
+        let msg1 = initiator.write_message1(msg1_payload.as_bytes()).unwrap();
+        let nh1 = json!({
+            "type": "noise/handshake",
+            "payload": { "data": URL_SAFE_NO_PAD.encode(&msg1) }
+        })
+        .to_string();
+        ws_write_frame(&mut ws, 1, nh1.as_bytes()).await;
+
+        let (_, msg2_raw) = ws_read_frame(&mut ws).await;
+        let msg2_val: serde_json::Value = serde_json::from_slice(&msg2_raw).unwrap();
+        let msg2_bytes = URL_SAFE_NO_PAD
+            .decode(msg2_val["payload"]["data"].as_str().unwrap())
+            .unwrap();
+        let (_, _, mut srv_enc, mut srv_dec) = initiator.read_message2(&msg2_bytes).unwrap();
+
+        let sh =
+            json!({"type": "server/hello", "payload": {"name": "Music Assistant"}}).to_string();
+        for f in srv_enc.seal(BIN_TYPE_JSON, sh.as_bytes()).unwrap() {
+            ws_write_frame(&mut ws, 2, &f).await;
+        }
+        let (_, ct_h) = ws_read_frame(&mut ws).await;
+        let _ = srv_dec.open(&ct_h).unwrap().unwrap();
+
+        let act = json!({
+            "type": "server/activate",
+            "payload": {
+                "activities": ["playback"],
+                "active_roles": roles,
+            }
+        })
+        .to_string();
+        for f in srv_enc.seal(BIN_TYPE_JSON, act.as_bytes()).unwrap() {
+            ws_write_frame(&mut ws, 2, &f).await;
+        }
+        // Drain first client/time probe started upon admission.
+        let (_, ct_t) = ws_read_frame(&mut ws).await;
+        let _ = srv_dec.open(&ct_t).unwrap().unwrap();
+
+        (ws, srv_enc, srv_dec)
+    }
+
+    #[tokio::test]
+    async fn ws_oversized_frame_disconnects_cleanly() {
+        let _guard = lock_loopback_tests().await;
+        let (addr, state, _ctrl_tx, handle) = setup_test_server(true).await;
+        let (mut ws, resp_ok) = http_upgrade(addr, "").await;
+        assert!(resp_ok.starts_with("HTTP/1.1 101"));
+
+        // Drain client/init
+        let _ = ws_read_frame(&mut ws).await;
+
+        // Send a binary frame exceeding MAX_WS_MESSAGE_BYTES (64 KiB)
+        let big = vec![0u8; MAX_WS_MESSAGE_BYTES + 1024];
+        ws_write_frame(&mut ws, 2, &big).await;
+
+        // Server must close the connection cleanly (Close frame or EOF) and release owner.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut h2 = [0u8; 2];
+            match ws.read_exact(&mut h2).await {
+                Ok(_) => (h2[0] & 0x0F) == 8, // Close opcode
+                Err(_) => true,
+            }
+        })
+        .await
+        .unwrap();
+        assert!(closed, "oversized frame should close WebSocket");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!state.has_active_session());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn guest_session_disconnects_when_unpaired_access_disabled() {
+        let _guard = lock_loopback_tests().await;
+        let (addr, state, ctrl_tx, handle) = setup_test_server(true).await;
+        let (mut ws, _srv_enc, mut srv_dec) =
+            complete_guest_handshake(addr, &[ROLE_PLAYER_V1]).await;
+        assert!(state.has_active_session());
+
+        state.unpaired_access.store(false, Ordering::Release);
+        let _ = ctrl_tx.send(SessionCtrl::UnpairedAccessDisabled);
+
+        let (op, ct) = tokio::time::timeout(Duration::from_secs(2), ws_read_frame(&mut ws))
+            .await
+            .unwrap();
+        assert_eq!(op, 2);
+        let plain = srv_dec.open(&ct).unwrap().unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&plain[1..]).unwrap();
+        assert_eq!(val["type"], "client/goodbye");
+        assert_eq!(val["payload"]["reason"], "pairing_required");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn encrypted_artwork_transfer_updates_and_clears_cache() {
+        let _guard = lock_loopback_tests().await;
+        let (addr, state, _ctrl_tx, handle) = setup_test_server(true).await;
+        let (mut ws, mut srv_enc, _srv_dec) =
+            complete_guest_handshake(addr, &[ROLE_ARTWORK_V1]).await;
+
+        let ss = json!({
+            "type": "stream/start",
+            "payload": {
+                "server_transmitted": 1000,
+                "artwork": {
+                    "channels": [{
+                        "source": "album",
+                        "format": "jpeg",
+                        "width": 512,
+                        "height": 512
+                    }]
+                }
+            }
+        })
+        .to_string();
+        for f in srv_enc.seal(BIN_TYPE_JSON, ss.as_bytes()).unwrap() {
+            ws_write_frame(&mut ws, 2, &f).await;
+        }
+
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+        let mut announce = Vec::with_capacity(14);
+        announce.push(BIN_TYPE_ARTWORK_CH0);
+        announce.push(artwork::ARTWORK_FLAG_ANNOUNCE);
+        announce.extend_from_slice(&0i64.to_be_bytes()); // immediate display
+        announce.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        for f in srv_enc.seal(BIN_TYPE_ARTWORK_CH0, &announce[1..]).unwrap() {
+            ws_write_frame(&mut ws, 2, &f).await;
+        }
+
+        let mut part = Vec::with_capacity(1 + jpeg.len());
+        part.push(0x00); // flags = part
+        part.extend_from_slice(&jpeg);
+        for f in srv_enc.seal(BIN_TYPE_ARTWORK_CH0, &part).unwrap() {
+            ws_write_frame(&mut ws, 2, &f).await;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            if let Some((mime, bytes)) = cached_artwork() {
+                if mime == "image/jpeg" && bytes == jpeg {
+                    seen = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen, "encrypted artwork@v1 image should populate cache");
+        assert!(
+            state
+                .status
+                .lock()
+                .unwrap()
+                .artwork_url
+                .starts_with("/api/sendspin/artwork?v="),
+            "status artwork_url should point to cached endpoint"
+        );
+
+        // Send stream/end for artwork and confirm cache clears.
+        let se = json!({
+            "type": "stream/end",
+            "payload": { "roles": ["artwork"] }
+        })
+        .to_string();
+        for f in srv_enc.seal(BIN_TYPE_JSON, se.as_bytes()).unwrap() {
+            ws_write_frame(&mut ws, 2, &f).await;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cached_artwork().is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cached_artwork().is_none(),
+            "stream/end should clear artwork cache"
+        );
+        assert!(
+            state.status.lock().unwrap().artwork_url.is_empty(),
+            "stream/end should clear status artwork_url"
+        );
+
+        handle.abort();
     }
 }

@@ -120,10 +120,9 @@ pub struct AppState {
 /// 2. Spotify if actively playing
 /// 3. Connected Bluetooth device (last event wins over `bt_devices`, or live `bt_status`)
 /// 4. Manual Stage preview override (tapping Spotify/Sendspin on the Tuner while idle)
-/// 5. Connected Sendspin (Music Assistant connected and ready)
-/// 6. Voice if the `wyoming` subsystem is Running
-/// 7. Sendspin if Spotify is disabled and Sendspin is enabled
-/// 8. Defaults to "spotify" when idle.
+/// 5. Voice if the `wyoming` subsystem is Running
+/// 6. Sendspin if Spotify is disabled and Sendspin is enabled
+/// 7. Defaults to "spotify" when idle.
 pub fn active_source(s: &AppState) -> &'static str {
     if s.sendspin_status
         .as_ref()
@@ -166,13 +165,6 @@ pub fn active_source(s: &AppState) -> &'static str {
     }
     if let Some(override_src) = s.stage_source_override {
         return override_src;
-    }
-    if s.sendspin_status
-        .as_ref()
-        .map(|st| st.connected)
-        .unwrap_or(false)
-    {
-        return "sendspin";
     }
     if s.subsystems
         .get("wyoming")
@@ -386,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn sendspin_connected_wins_when_spotify_and_bt_idle() {
+    fn sendspin_connected_idle_keeps_spotify_stage() {
         let s = AppState {
             sendspin_status: Some(SendspinStatus {
                 enabled: true,
@@ -394,6 +386,15 @@ mod tests {
                 is_playing: false,
                 ..Default::default()
             }),
+            ..Default::default()
+        };
+        assert_eq!(active_source(&s), "spotify");
+    }
+
+    #[test]
+    fn sendspin_override_shows_sendspin_when_idle() {
+        let s = AppState {
+            stage_source_override: Some("sendspin"),
             ..Default::default()
         };
         assert_eq!(active_source(&s), "sendspin");

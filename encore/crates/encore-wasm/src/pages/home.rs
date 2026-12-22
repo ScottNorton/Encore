@@ -23,20 +23,10 @@ pub fn render(container: &web_sys::Element) {
 
     // ── Ovation now-playing (rings + transport + player volume + settings). ──
     // spotify::render builds the rings and keeps every sp-* id update() drives.
-    let spotify_enabled =
-        crate::state::with(|s| s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true));
     // Wrap the Spotify card so it can yield to the BT now-playing card when
     // Bluetooth is the active source.
     let sp_wrap = dom::el("div", "", None);
     sp_wrap.set_id("stage-spotify-wrap");
-    if spotify_enabled {
-        crate::pages::spotify::render(&sp_wrap);
-    } else {
-        let es = crate::components::async_state::empty(
-            "Spotify is off. Turn it on in Settings \u{203a} System \u{203a} Advanced.",
-        );
-        dom::append(&sp_wrap, &es);
-    }
     dom::append(&stage, &sp_wrap);
 
     // ── Bluetooth now-playing — shown when BT is the active source. ──
@@ -46,19 +36,32 @@ pub fn render(container: &web_sys::Element) {
     render_status_quick(&stage);
 
     dom::append(container, &stage);
+    crate::pages::spotify::render(&sp_wrap);
     update();
 }
 
+thread_local! {
+    /// Someone wants to see Spotify although a phone is connected.
+    static SPOTIFY_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Shows Spotify, or goes back to whatever is the active source.
+pub fn show_spotify(asked: bool) {
+    SPOTIFY_ASKED.set(asked);
+    if dom::get_el("stage").is_some() {
+        update();
+    }
+}
+
 pub fn update() {
-    let spotify_enabled =
-        crate::state::with(|s| s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true));
     // When Bluetooth is the active source, surface its now-playing card and let
     // the Spotify card step aside.
-    let bt_active = crate::state::with(crate::state::active_source) == "bluetooth";
+    let bt_active =
+        crate::state::with(crate::state::active_source) == "bluetooth" && !SPOTIFY_ASKED.get();
     if let Some(w) = dom::get_el("stage-spotify-wrap") {
         dom::set_style(&w, "display", if bt_active { "none" } else { "" });
     }
-    if spotify_enabled && !bt_active {
+    if !bt_active {
         crate::pages::spotify::update();
     }
     update_bt_nowplaying(bt_active);

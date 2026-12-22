@@ -168,6 +168,7 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::LogEntries(_) => "LogEntries",
         ServerMsg::AudioLevels { .. } => "AudioLevels",
         ServerMsg::SpotifyStatus(_) => "SpotifyStatus",
+        ServerMsg::SpotifySetup(_) => "SpotifySetup",
         ServerMsg::EqState(_) => "EqState",
         ServerMsg::DrcState(_) => "DrcState",
         ServerMsg::DspInfo(_) => "DspInfo",
@@ -345,6 +346,9 @@ fn dispatch(msg: ServerMsg) {
                 s.spotify_status = Some(status);
             });
         }
+        ServerMsg::SpotifySetup(setup) => {
+            crate::state::with_mut(|s| s.spotify_setup = Some(setup));
+        }
         ServerMsg::EqState(state) => {
             crate::state::with_mut(|s| s.eq_state = Some(state));
         }
@@ -481,6 +485,7 @@ fn dispatch(msg: ServerMsg) {
         (
             "home",
             "SpotifyStatus"
+            | "SpotifySetup"
             | "TrackChanged"
             | "SystemStatus"
             | "SubsystemStatus"

@@ -1,12 +1,23 @@
-//! Ovation Bloom — the now-playing centerpiece: a real `<img id="sp-art-img">`
-//! album center, an `aria-hidden` canvas painting the gold progress arc and an
-//! outer ring of audio-reactive "applause" rays, and a `role="slider"` seek
-//! overlay. The reactive loop is energy-gated and reduced-motion-gated and
-//! reads state per frame with zero String allocation (see the perf budget).
+//! Ovation Bloom — the now-playing centerpiece: the cover in the middle, and
+//! around it an `aria-hidden` canvas with the gold progress arc and a burst of
+//! audio-reactive "applause" rays. The reactive loop is energy-gated and
+//! reduced-motion-gated and reads state per frame with zero String allocation
+//! (see the perf budget).
+//!
+//! The rays start outside the cover and nothing lies on top of it. Spotify asks
+//! for that, and for covers to be neither cropped nor animated.
 
 use std::cell::Cell;
+use std::f64::consts::{PI, TAU};
 use wasm_bindgen::JsCast;
 use web_sys::CanvasRenderingContext2d;
+
+/// The whole picture, and the cover in it, in CSS pixels.
+const SIZE: f64 = 280.0;
+const COVER: f64 = 150.0;
+/// The middle of the progress arc, and where the rays have to end to stay clear of it.
+const ARC: f64 = SIZE / 2.0 - 14.0;
+const TIPS: f64 = ARC - 9.0;
 
 const NUM_RAYS_DEVICE: usize = 32;
 #[allow(dead_code)] // desktop ray count is consumed by the P4 viewport-tiered loop
@@ -26,6 +37,23 @@ thread_local! {
     static LOW_SINCE_MS: Cell<f64> = const { Cell::new(0.0) };
     static LAST_PAINT_MS: Cell<f64> = const { Cell::new(0.0) };
     static LAST_FLASH_MS: Cell<f64> = const { Cell::new(0.0) };
+    /// How far the arc goes when it shows something else than the song.
+    static RING: Cell<Option<f64>> = const { Cell::new(None) };
+}
+
+/// Where a ray at this angle starts: around the square cover with a gap, but early enough at the
+/// corners to leave something to see. Pure.
+fn ray_start(angle: f64) -> f64 {
+    let side = COVER / 2.0 + 8.0;
+    let to_edge = side / angle.cos().abs().max(angle.sin().abs());
+    to_edge.min(TIPS - 6.0)
+}
+
+/// How far around the arc a point is, as a fraction from 12 o'clock, clockwise. `x` and `y` are
+/// from the center. `None` for points that aren't near the arc. Pure.
+fn along_arc(x: f64, y: f64) -> Option<f64> {
+    let near = (ARC - 18.0..=ARC + 14.0).contains(&x.hypot(y));
+    near.then(|| (x.atan2(-y) + TAU) % TAU / TAU)
 }
 
 /// Attack/release smoothing toward a target, the vu_meter peak-decay idea: fast
@@ -36,14 +64,12 @@ pub fn smooth(cur: f32, target: f32, attack: f32, release: f32) -> f32 {
     cur + (target - cur) * k
 }
 
-/// Map a 0..1 shaped energy to a ray length in pixels for radius `r`.
-/// `len = r * (0.08 + 0.36 * shaped)`: a calm-but-visible floor (~8% of r) that
-/// blooms to ~44% of r at full energy. With the ring base at 0.62*r the tips
-/// reach ~0.98*r at peak, so the applause ring radiates strongly to the canvas
-/// edge without clipping. Pure.
-pub fn ray_length(r: f64, shaped: f32) -> f64 {
+/// Map a 0..1 shaped energy to a ray length, for a ray that has `room` pixels to
+/// the arc: a calm-but-visible floor (a fifth) that blooms to all of it at full
+/// energy, so the applause fills the space between the cover and the arc. Pure.
+pub fn ray_length(room: f64, shaped: f32) -> f64 {
     let s = shaped.clamp(0.0, 1.0) as f64;
-    r * (0.08 + 0.36 * s)
+    room * (0.2 + 0.8 * s)
 }
 
 /// Quantize a 0..1 ray energy to one of 4 precomputed gold tiers. Returns a
@@ -82,94 +108,84 @@ pub fn flash_armed(env: f32, now: f64, last_flash: f64) -> bool {
     env >= 0.85 && (now - last_flash) >= 500.0
 }
 
-/// Build the Ovation into `container`: the album `<img id="sp-art-img">` center,
-/// an `aria-hidden` canvas for the arc + rays, and a `role="slider"` seek
-/// overlay. Paints one static frame; the reactive loop arms from `note_levels`.
-pub fn render(container: &web_sys::Element) {
+/// Build the Ovation into `container`. `on_seek` gets the fraction of the arc that
+/// was tapped. Paints one static frame; the reactive loop arms from `note_levels`.
+pub fn render(container: &web_sys::Element, on_seek: impl Fn(f64) + 'static) {
     use crate::dom;
 
-    let stack = dom::create_div();
-    dom::set_class(&stack, "ovation");
-    dom::set_style(&stack, "position", "relative");
-    dom::set_style(&stack, "width", "280px");
-    dom::set_style(&stack, "height", "280px");
-    dom::set_style(&stack, "margin", "0 auto");
+    let stack = dom::el("div", "ovation", None);
 
-    // Album disc — a circular center that shows the music-note fallback glyph
-    // when there is no cover art (idle hero) and the <img> on top when there is.
-    let disc = dom::create_div();
-    dom::set_class(&disc, "ovation-disc");
+    // Decorative bloom canvas (arc + rays), below everything else.
+    let (canvas, _) = super::create_canvas(SIZE as u32, SIZE as u32);
+    canvas.set_id("ovation-canvas");
+    let canvas: web_sys::Element = canvas.into();
+    dom::set_attr(&canvas, "aria-hidden", "true");
+    dom::append(&stack, &canvas);
+
+    // Taps on the arc. Not reachable by keyboard, as the slider below does the same.
+    let ring = dom::el("div", "ovation-ring", None);
+    ring.set_id("ovation-ring");
+    dom::set_attr(&ring, "aria-hidden", "true");
+    {
+        use wasm_bindgen::prelude::Closure;
+        let target = ring.clone();
+        let cb = Closure::<dyn FnMut(_)>::new(move |e: web_sys::MouseEvent| {
+            let rect = target.get_bounding_client_rect();
+            let scale = SIZE / rect.width().max(1.0);
+            let x = (f64::from(e.client_x()) - rect.left() - rect.width() / 2.0) * scale;
+            let y = (f64::from(e.client_y()) - rect.top() - rect.height() / 2.0) * scale;
+            if let Some(part) = along_arc(x, y) {
+                on_seek(part);
+            }
+        });
+        ring.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())
+            .ok();
+        cb.forget();
+    }
+    dom::append(&stack, &ring);
+
+    // A note in place of the cover while there is none.
+    let disc = dom::el("div", "ovation-disc", None);
+    dom::set_attr(&disc, "aria-hidden", "true");
     dom::append(&stack, &disc);
 
-    // Album art center (kept id so spotify.rs update() still drives it). The img
-    // is hidden by spotify::update() when the cover URL is empty, revealing the
-    // fallback glyph on the disc beneath it.
+    // The cover, whole and on top. It leads to the song on Spotify.
+    let link = dom::el("a", "ovation-art", None);
+    link.set_id("sp-art-link");
+    dom::set_attr(&link, "target", "_blank");
+    dom::set_attr(&link, "rel", "noopener noreferrer");
+    dom::set_style(&link, "display", "none");
     let img = dom::create_el("img");
     img.set_id("sp-art-img");
-    dom::set_class(&img, "ovation-art");
-    dom::set_attr(&img, "alt", "");
-    dom::set_style(&img, "position", "absolute");
-    dom::set_style(&img, "left", "50%");
-    dom::set_style(&img, "top", "50%");
-    dom::set_style(&img, "width", "150px");
-    dom::set_style(&img, "height", "150px");
-    dom::set_style(&img, "transform", "translate(-50%,-50%)");
-    dom::set_style(&img, "border-radius", "50%");
-    dom::set_style(&img, "object-fit", "cover");
-    dom::set_style(&img, "display", "none");
-    dom::append(&stack, &img);
-
-    // Explicit badge (kept id so spotify::update() still finds it).
-    let explicit = dom::el("span", "sp-explicit", Some("E"));
-    explicit.set_id("sp-explicit");
-    dom::set_style(&explicit, "display", "none");
-    dom::append(&stack, &explicit);
-
-    // Conic-gradient progress fallback ring (kept id for the no-canvas fallback
-    // and for spotify::update()'s width writes).
-    let progress = dom::create_div();
-    progress.set_id("sp-progress");
-    dom::set_attr(&progress, "aria-hidden", "true");
-    dom::append(&stack, &progress);
-
-    // Decorative bloom canvas (arc + rays).
-    let (canvas, ctx) = super::create_canvas(280, 280);
-    canvas.set_id("ovation-canvas");
-    let canvas_el: web_sys::Element = canvas.into();
-    dom::set_attr(&canvas_el, "aria-hidden", "true");
-    dom::set_style(&canvas_el, "pointer-events", "none");
-    dom::set_style(&canvas_el, "position", "absolute");
-    dom::set_style(&canvas_el, "inset", "0");
-    dom::append(&stack, &canvas_el);
-
-    // Seek slider overlay (the real, focusable control).
-    let seek = dom::create_div();
-    seek.set_id("sp-seek-overlay");
-    dom::set_attr(&seek, "role", "slider");
-    dom::set_attr(&seek, "aria-label", "Seek");
-    dom::set_attr(&seek, "aria-valuemin", "0");
-    dom::set_attr(&seek, "aria-valuemax", "100");
-    dom::set_attr(&seek, "aria-valuenow", "0");
-    dom::set_attr(&seek, "tabindex", "0");
-    dom::set_style(&seek, "position", "absolute");
-    dom::set_style(&seek, "inset", "0");
-    dom::set_style(&seek, "border-radius", "50%");
-    dom::set_style(&seek, "cursor", "pointer");
-    dom::append(&stack, &seek);
+    dom::append(&link, &img);
+    dom::append(&stack, &link);
 
     dom::append(container, &stack);
+    refresh();
+}
 
-    paint_static(&ctx, 280.0);
+/// Let the arc show `part` (0..1) instead of how far the song has got.
+pub fn set_ring(part: Option<f64>) {
+    if RING.replace(part) != part {
+        refresh();
+    }
+}
+
+/// Paint the arc again, unless the reactive loop does that anyway.
+pub fn refresh() {
+    if !RUNNING.get() {
+        if let Some(ctx) = canvas_ctx() {
+            paint_static(&ctx);
+        }
+    }
 }
 
 /// Paint one static frame: faint full track + the progress arc, no rays. Used at
 /// mount, under reduced motion, and when parked.
-fn paint_static(ctx: &CanvasRenderingContext2d, size: f64) {
+fn paint_static(ctx: &CanvasRenderingContext2d) {
     let is_dark = super::theme::is_dark();
-    ctx.clear_rect(0.0, 0.0, size, size);
-    let cx = size / 2.0;
-    let cy = size / 2.0;
-    let r = size / 2.0 - 14.0;
+    ctx.clear_rect(0.0, 0.0, SIZE, SIZE);
+    let c = SIZE / 2.0;
 
     // Faint full track.
     let (ar, ag, ab) = super::theme::accent_rgb(is_dark);
@@ -177,24 +193,25 @@ fn paint_static(ctx: &CanvasRenderingContext2d, size: f64) {
     ctx.set_line_width(6.0);
     ctx.set_line_cap("round");
     ctx.begin_path();
-    ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU).ok();
+    ctx.arc(c, c, ARC, 0.0, TAU).ok();
     ctx.stroke();
 
     // Progress arc from 12 o'clock.
-    let frac = crate::state::with(|s| {
-        s.spotify_status
-            .as_ref()
-            .filter(|st| st.duration_ms > 0)
-            .map(|st| (st.position_ms as f64 / st.duration_ms as f64).clamp(0.0, 1.0))
-            .unwrap_or(0.0)
-    });
+    let song = || {
+        crate::state::with(|s| {
+            s.spotify_status
+                .as_ref()
+                .filter(|st| st.duration_ms > 0)
+                .map(|st| st.position_ms as f64 / st.duration_ms as f64)
+                .unwrap_or(0.0)
+        })
+    };
+    let frac = RING.get().unwrap_or_else(song).clamp(0.0, 1.0);
     if frac > 0.0 {
-        let start = -std::f64::consts::FRAC_PI_2;
+        let start = -PI / 2.0;
         ctx.set_stroke_style_str(&super::rgb_str(ar, ag, ab));
-        ctx.set_line_width(6.0);
         ctx.begin_path();
-        ctx.arc(cx, cy, r, start, start + frac * std::f64::consts::TAU)
-            .ok();
+        ctx.arc(c, c, ARC, start, start + frac * TAU).ok();
         ctx.stroke();
     }
 }
@@ -229,9 +246,7 @@ pub fn note_spectrum(bins: &[f32; 32]) {
 pub fn park() {
     OVATION_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
     RUNNING.with(|c| c.set(false));
-    if let Some(ctx) = canvas_ctx() {
-        paint_static(&ctx, 280.0);
-    }
+    refresh();
 }
 
 fn now_ms() -> f64 {
@@ -244,10 +259,11 @@ fn now_ms() -> f64 {
 fn canvas_ctx() -> Option<CanvasRenderingContext2d> {
     let canvas = crate::dom::get_el("ovation-canvas")?;
     let canvas = canvas.dyn_ref::<web_sys::HtmlCanvasElement>()?;
-    let dpr = crate::dom::window().device_pixel_ratio().clamp(1.0, 2.0);
+    // From the canvas itself: the screen's own density changes when someone zooms the page.
+    let scale = f64::from(canvas.width()) / SIZE;
     let ctx = canvas.get_context("2d").ok()??;
     let ctx: CanvasRenderingContext2d = ctx.unchecked_into();
-    ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0).ok();
+    ctx.set_transform(scale, 0.0, 0.0, scale, 0.0, 0.0).ok();
     Some(ctx)
 }
 
@@ -314,7 +330,7 @@ fn frame(epoch: u32) {
     if do_paint {
         LAST_PAINT_MS.with(|c| c.set(now));
         if let Some(ctx) = canvas_ctx() {
-            paint_rays(&ctx, 280.0, env, now);
+            paint_rays(&ctx, env, now);
         }
     }
 
@@ -333,12 +349,9 @@ fn frame(epoch: u32) {
 /// zero String allocation: precompute sin/cos, set fill once per tier, one
 /// stroke. `shadow_blur` is reserved for the transient applause flash with a
 /// 500ms refractory (Correction 9).
-fn paint_rays(ctx: &CanvasRenderingContext2d, size: f64, env: f32, now: f64) {
-    paint_static(ctx, size); // track + progress arc underneath
-    let cx = size / 2.0;
-    let cy = size / 2.0;
-    let r = size / 2.0 - 14.0;
-    let base = r * 0.62;
+fn paint_rays(ctx: &CanvasRenderingContext2d, env: f32, now: f64) {
+    paint_static(ctx); // track + progress arc underneath
+    let c = SIZE / 2.0;
     let n = NUM_RAYS_DEVICE;
 
     // Single tier for a scalar envelope (spectrum mapping mirrors 32 bins onto
@@ -368,7 +381,7 @@ fn paint_rays(ctx: &CanvasRenderingContext2d, size: f64, env: f32, now: f64) {
 
     ctx.begin_path();
     for i in 0..n {
-        let ang = (i as f64 / n as f64) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2;
+        let ang = (i as f64 / n as f64) * TAU - PI / 2.0;
         // Scalar mode: one envelope + a small per-ray wobble so a flat signal
         // still shimmers. Spectrum mode (if present): mirror 32 bins onto rays.
         let shaped = match spectrum {
@@ -379,11 +392,10 @@ fn paint_rays(ctx: &CanvasRenderingContext2d, size: f64, env: f32, now: f64) {
             }
             None => env * (0.85 + 0.15 * ((i as f32) * 1.7).sin().abs()),
         };
-        let len = ray_length(r, shaped);
-        let x0 = cx + base * ang.cos();
-        let y0 = cy + base * ang.sin();
-        let x1 = cx + (base + len) * ang.cos();
-        let y1 = cy + (base + len) * ang.sin();
+        let base = ray_start(ang);
+        let tip = base + ray_length(TIPS - base, shaped);
+        let (x0, y0) = (c + base * ang.cos(), c + base * ang.sin());
+        let (x1, y1) = (c + tip * ang.cos(), c + tip * ang.sin());
         ctx.move_to(x0, y0);
         ctx.line_to(x1, y1);
     }
@@ -423,9 +435,35 @@ mod tests {
 
     #[test]
     fn ray_length_floor_and_ceiling() {
-        // shaped 0 -> 8% of r; shaped 1 -> 44% of r (8% floor + 36% span).
-        assert!((ray_length(100.0, 0.0) - 8.0).abs() < 1e-9);
-        assert!((ray_length(100.0, 1.0) - 44.0).abs() < 1e-9);
+        // shaped 0 -> a fifth of the room; shaped 1 -> all of it.
+        assert!((ray_length(100.0, 0.0) - 20.0).abs() < 1e-9);
+        assert!((ray_length(100.0, 1.0) - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn no_ray_touches_the_cover_or_the_arc() {
+        for i in 0..3600 {
+            let angle = i as f64 / 3600.0 * TAU;
+            let start = ray_start(angle);
+            // The furthest the cover reaches in this direction, sharp corners included.
+            let cover = COVER / 2.0 / angle.cos().abs().max(angle.sin().abs());
+            assert!(start - cover >= 4.0, "{:.0} degrees", angle.to_degrees());
+            assert!(start < TIPS && TIPS < ARC - 3.0);
+        }
+    }
+
+    #[test]
+    fn the_arc_starts_at_twelve_and_goes_clockwise() {
+        let at = |x, y, part: f64| {
+            let found = along_arc(x, y).unwrap();
+            assert!((found - part).abs() < 1e-9, "{found} instead of {part}");
+        };
+        at(0.0, -ARC, 0.0);
+        at(ARC, 0.0, 0.25);
+        at(0.0, ARC, 0.5);
+        at(-ARC, 0.0, 0.75);
+        assert_eq!(along_arc(0.0, 0.0), None, "the cover isn't part of it");
+        assert_eq!(along_arc(COVER / 2.0, COVER / 2.0), None);
     }
 
     #[test]

@@ -326,17 +326,7 @@ fn build_mini_bar() -> web_sys::Element {
     {
         let cb = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             e.stop_propagation();
-            let is_playing = crate::state::with(|s| {
-                s.spotify_status
-                    .as_ref()
-                    .map(|st| st.is_playing)
-                    .unwrap_or(false)
-            });
-            let action = if is_playing {
-                encore_common::protocol::SpotifyAction::Pause
-            } else {
-                encore_common::protocol::SpotifyAction::Play
-            };
+            let action = encore_common::protocol::SpotifyAction::PlayPause;
             crate::ws::send_msg(&encore_common::protocol::ClientMsg::SpotifyControl(action));
         }) as Box<dyn FnMut(_)>);
         play.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())
@@ -375,18 +365,24 @@ pub fn mini_update() {
         return;
     };
 
-    let (connected, spotify_enabled, track, is_playing, source) = crate::state::with(|s| {
-        (
-            s.connected,
-            s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true),
-            s.track.clone(),
-            s.spotify_status
-                .as_ref()
-                .map(|st| st.is_playing)
-                .unwrap_or(false),
-            crate::state::active_source(s),
-        )
-    });
+    let (connected, spotify_enabled, track, is_playing, allowed, source) =
+        crate::state::with(|s| {
+            let status = s.spotify_status.as_ref();
+            (
+                s.connected,
+                s.config.as_ref().map(|c| c.spotify_enabled).unwrap_or(true),
+                s.track.clone(),
+                status.is_some_and(|st| st.is_playing),
+                status.is_some_and(|st| {
+                    if st.is_playing {
+                        st.can.pause
+                    } else {
+                        st.can.play
+                    }
+                }),
+                crate::state::active_source(s),
+            )
+        });
 
     let show = connected && spotify_enabled && track.is_some();
     if !show {
@@ -401,14 +397,21 @@ pub fn mini_update() {
     let track = track.unwrap();
     mini_set_text("mini-title", &track.title);
     mini_set_text("mini-artist", &track.artist);
+    // There is only room for the beginning. The whole text is a tap or a hover away.
+    dom::set_attr(&bar, "title", &format!("{}\n{}", track.title, track.artist));
 
-    // Source glyph: distinct per derived active source (text, never color-only).
-    let glyph = match source {
-        "bluetooth" => "\u{1F4F6}", // antenna bars
-        "voice" => "\u{1F3A4}",     // microphone
-        _ => "\u{266B}",            // notes (Spotify/audio)
-    };
-    mini_set_text("mini-source", glyph);
+    // The source. Spotify's own icon goes with Spotify's titles and covers.
+    if let Some(el) = dom::get_el("mini-source") {
+        if el.get_attribute("data-source").as_deref() != Some(source) {
+            dom::set_attr(&el, "data-source", source);
+            dom::clear(&el);
+            match source {
+                "bluetooth" => dom::set_text(&el, "\u{1F4F6}"), // antenna bars
+                "voice" => dom::set_text(&el, "\u{1F3A4}"),     // microphone
+                _ => dom::append(&el, &crate::pages::spotify::logo(true)),
+            }
+        }
+    }
 
     // Album thumb: dedupe on URL so we don't re-fetch the image each update.
     let changed = MINI_COVER_URL.with(|c| {
@@ -432,6 +435,13 @@ pub fn mini_update() {
         "mini-playpause",
         if is_playing { "\u{23F8}" } else { "\u{25B6}" },
     );
+    if let Some(play) = dom::get_el("mini-playpause") {
+        if allowed {
+            let _ = play.remove_attribute("disabled");
+        } else {
+            dom::set_attr(&play, "disabled", "");
+        }
+    }
 }
 
 fn build_nav() -> web_sys::Element {

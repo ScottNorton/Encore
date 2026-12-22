@@ -300,33 +300,11 @@ fn save_config() {
             s.config.as_ref().map(|c| c.volume_ring_step).unwrap_or(2)
         }),
         spotify_enabled: get_checkbox("cfg-spotify-en"),
-        spotify_bitrate: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_bitrate.clone())
-                .unwrap_or_else(|| "320".into())
-        }),
-        spotify_gapless: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.spotify_gapless).unwrap_or(true)
-        }),
-        spotify_normalisation: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_normalisation)
-                .unwrap_or(false)
-        }),
-        spotify_normalisation_type: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_normalisation_type.clone())
-                .unwrap_or_else(|| "auto".into())
-        }),
-        spotify_normalisation_pregain_db: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_normalisation_pregain_db)
-                .unwrap_or(0.0)
-        }),
+        spotify_loudness: crate::state::with(|s| {
+            let config = s.config.as_ref();
+            config.map(|c| c.spotify_loudness.clone())
+        })
+        .unwrap_or_default(),
         bluetooth_enabled: get_checkbox("cfg-bt-en"),
         bluetooth_discoverable: get_checkbox("cfg-bt-disc"),
         bluetooth_mesh_enabled: get_checkbox("cfg-bt-mesh"),

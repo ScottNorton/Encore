@@ -145,6 +145,8 @@ fn navigate_to_source(id: &str) {
         "voice" => "#settings/integrations", // voice/assistant lives under Integrations
         _ => "#home",                       // Spotify controls live on Stage
     };
+    // A connected phone has the Stage to itself, unless someone asks for Spotify.
+    crate::pages::home::show_spotify(id == "spotify");
     crate::dom::window().location().set_hash(hash).ok();
 }
 

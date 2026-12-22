@@ -91,6 +91,37 @@ where
     cb.forget();
 }
 
+/// Calls `f` with the new value once a field or slider is let go, or a choice made.
+pub fn on_change(el: &Element, f: impl Fn(String) + 'static) {
+    listen(el, "change", move |e| {
+        let target = e.target().map(wasm_bindgen::JsValue::from);
+        let value = target.and_then(|t| js_sys::Reflect::get(&t, &"value".into()).ok());
+        if let Some(value) = value.and_then(|v| v.as_string()) {
+            f(value);
+        }
+    });
+}
+
+/// Calls `f` when a form is sent, by button or by Enter, instead of loading a new page.
+pub fn on_submit(el: &Element, f: impl Fn() + 'static) {
+    listen(el, "submit", move |e| {
+        e.prevent_default();
+        f();
+    });
+}
+
+/// Calls `f` when a picture can't be loaded.
+pub fn on_error(el: &Element, f: impl Fn() + 'static) {
+    listen(el, "error", move |_| f());
+}
+
+fn listen(el: &Element, event: &str, f: impl Fn(web_sys::Event) + 'static) {
+    let cb = Closure::<dyn FnMut(_)>::new(f);
+    el.add_event_listener_with_callback(event, cb.as_ref().unchecked_ref())
+        .ok();
+    cb.forget();
+}
+
 pub fn on_input<F>(el: &Element, f: F)
 where
     F: FnMut(String) + 'static,

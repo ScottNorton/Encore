@@ -98,10 +98,82 @@ fn demo_requested() -> bool {
         .unwrap_or(false)
 }
 
+/// What comes after `?demo=`: `podcast`, `restricted`, a stage of the Spotify setup such as
+/// `needs_key` or `downloading`, or a problem such as `key`. A song plays without it.
+fn demo_scene() -> String {
+    let query = dom::window().location().search().unwrap_or_default();
+    let scene = query.split_once("demo=").map_or("", |(_, s)| s);
+    scene.split('&').next().unwrap_or("").to_string()
+}
+
+fn demo_spotify(s: &mut crate::state::AppState, scene: &str) {
+    use encore_common::protocol::{
+        SpotifyCan, SpotifySetup, SpotifyStage, SpotifyStatus, TrackInfo,
+    };
+    let word = |w: &str| serde_json::Value::String(w.to_string());
+    let known = |w: &str| serde_json::from_value::<SpotifyStage>(word(w)).unwrap_or_default();
+    let trouble = serde_json::from_value(word(scene))
+        .ok()
+        .filter(|_| known(scene) == SpotifyStage::Off);
+    let playing = matches!(scene, "" | "podcast" | "restricted");
+    s.spotify_setup = Some(SpotifySetup {
+        stage: match (playing, trouble) {
+            (true, _) => SpotifyStage::Ready,
+            (_, Some(_)) => SpotifyStage::Stopped,
+            _ => known(scene),
+        },
+        percent: 64,
+        name: "Kitchen".into(),
+        version: "2.1.0".into(),
+        trouble,
+    });
+    if !playing {
+        return;
+    }
+    let podcast = scene == "podcast";
+    let free = scene != "restricted";
+    s.spotify_status = Some(SpotifyStatus {
+        is_playing: true,
+        volume: 19_660, // of 65535
+        position_ms: 84_000,
+        duration_ms: 331_000,
+        signed_in: true,
+        kind: if podcast { "episode" } else { "track" }.into(),
+        quality: "lossless".into(),
+        track: Some(TrackInfo {
+            title: if podcast {
+                "Episode 12: Why a speaker with a very long story deserves a title that needs two lines"
+            } else {
+                "Encore, Encore"
+            }
+            .into(),
+            artist: "The Community Players".into(),
+            album: "Second Life".into(),
+            duration_ms: 331_000,
+            position_ms: 84_000,
+            // A drawing with a frame, to see whether all of a cover is there.
+            cover_url: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 300'%3E%3Cdefs%3E%3ClinearGradient id='g' x2='1' y2='1'%3E%3Cstop stop-color='%235b2a86'/%3E%3Cstop offset='1' stop-color='%23e07a5f'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='300' height='300' fill='url(%23g)'/%3E%3Ccircle cx='150' cy='150' r='70' fill='%23f4e4ba'/%3E%3Crect x='4' y='4' width='292' height='292' fill='none' stroke='white' stroke-width='8'/%3E%3C/svg%3E".into(),
+            uri: String::new(),
+            is_explicit: true,
+        }),
+        can: SpotifyCan {
+            play: true,
+            pause: true,
+            next: true,
+            previous: free && !podcast,
+            seek: free,
+            shuffle: free && !podcast,
+            repeat: free && !podcast,
+            step_ms: if podcast { 15_000 } else { 0 },
+        },
+        ..Default::default()
+    });
+}
+
 /// Seed representative state and mount the dashboard with no WebSocket. Gated
 /// entirely behind `demo_requested()`, so it never runs in production.
 fn boot_demo() {
-    use encore_common::protocol::{EncoreConfig, SpotifyStatus, SystemSnapshot, TrackInfo};
+    use encore_common::protocol::{EncoreConfig, SystemSnapshot};
 
     crate::state::with_mut(|s| {
         s.connected = true;
@@ -125,27 +197,7 @@ fn boot_demo() {
             process_count: 48,
         });
 
-        s.spotify_status = Some(SpotifyStatus {
-            is_playing: true,
-            shuffle: false,
-            repeat_context: false,
-            repeat_track: false,
-            // u16 0..65535 volume scale; ~30% ≈ 19660.
-            volume: 19_660,
-            position_ms: 84_000,
-            duration_ms: 331_000,
-            track: Some(TrackInfo {
-                title: "Teardrop".into(),
-                artist: "Massive Attack".into(),
-                album: "Mezzanine".into(),
-                duration_ms: 331_000,
-                position_ms: 84_000,
-                cover_url: String::new(), // empty -> music-note fallback glyph
-                uri: String::new(),
-                is_explicit: false,
-            }),
-            connected_user: Some("demo".into()),
-        });
+        demo_spotify(s, &demo_scene());
 
         s.master_volume = 42;
         s.boot_config_received = true;

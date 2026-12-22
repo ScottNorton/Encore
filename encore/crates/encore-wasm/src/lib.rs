@@ -5,6 +5,7 @@
 //! network configuration, and Bluetooth management. Communicates
 //! with the firmware via JSON WebSocket.
 
+mod api;
 mod app;
 mod boot;
 pub mod brand;

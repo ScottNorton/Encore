@@ -24,6 +24,7 @@ pub struct AppState {
     // ── Event-driven ──
     pub track: Option<TrackInfo>,
     pub spotify_status: Option<SpotifyStatus>,
+    pub spotify_setup: Option<SpotifySetup>,
     pub network: Option<NetworkState>,
     pub led: Option<LedAnimation>,
     pub config: Option<EncoreConfig>,
@@ -164,6 +165,7 @@ impl Default for AppState {
             subsystems: HashMap::new(),
             track: None,
             spotify_status: None,
+            spotify_setup: None,
             network: None,
             led: None,
             config: None,
@@ -257,14 +259,7 @@ mod tests {
     fn playing(is_playing: bool) -> SpotifyStatus {
         SpotifyStatus {
             is_playing,
-            shuffle: false,
-            repeat_context: false,
-            repeat_track: false,
-            volume: 50,
-            position_ms: 0,
-            duration_ms: 0,
-            track: None,
-            connected_user: None,
+            ..Default::default()
         }
     }
 

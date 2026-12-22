@@ -171,7 +171,8 @@ mod tests {
     #[test]
     fn hashes_like_crypt() {
         // The shared password's hash was made by another program, so this checks the format.
-        let made = Hash::with_salt(&Password(SHARED_PASSWORD.into()), "E0tZksKNC.U7Fond").unwrap();
+        let salt = SHARED_HASH.split('$').nth(2).unwrap();
+        let made = Hash::with_salt(&Password(SHARED_PASSWORD.into()), salt).unwrap();
         assert!(made.0 == SHARED_HASH);
     }
 

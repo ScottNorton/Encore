@@ -95,8 +95,8 @@ everything else on the speaker runs as root. So Encore trusts it with as little 
 - It sees a root folder with nothing in it but itself, its libraries, and a few harmless devices.
   It can't change any of that, and nothing can be started from where it can write.
 - It can't see or touch other processes, and gets no open files from Encore.
-- Its memory, processes, open files and number of files are limited, and if the speaker runs out
-  of memory, it is the first to go.
+- Its processes, open files and folders have limits. Encore ends it when the speaker gets short of
+  memory, and if the memory runs out all at once, it is the first to go.
 - It can't use the dashboard's API, which trusts everyone on the home network. Nothing can keep it
   from connecting to other services on the speaker, such as SSH, but Encore looks for that ten
   times a second and ends the player when it finds it.

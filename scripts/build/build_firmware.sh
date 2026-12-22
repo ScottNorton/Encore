@@ -171,6 +171,15 @@ apply_overlay() {
     # Applies this speaker's own SSH password and host key at boot
     chmod 755 "$HYBRID/sbin/ssh_access.sh"
 
+    # SSH over the USB cable. Without it there is no way back in when Encore doesn't start on a
+    # speaker without a password, so an image must not be built without it.
+    if [ ! -f "$BUILD_DIR/usb_ssh" ]; then
+        echo "ERROR: No usb_ssh found at $BUILD_DIR/usb_ssh — run 'make encore' first" >&2
+        exit 1
+    fi
+    cp "$BUILD_DIR/usb_ssh" "$HYBRID/usr/bin/usb_ssh"
+    chmod 755 "$HYBRID/usr/bin/usb_ssh"
+
     # Install Encore binary from build output
     if [ -f "$ENCORE_BIN" ]; then
         # Cheap ELF magic check: first 4 bytes must be 7f 45 4c 46

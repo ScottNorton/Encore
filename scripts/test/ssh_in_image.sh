@@ -3,7 +3,7 @@
 #
 # Runs the image's own shell, tools and Dropbear under QEMU, with ssh_access.sh deciding who
 # gets in, and tries passwords against it. Needs root, qemu-user (registered with binfmt),
-# squashfs-tools, sshpass and openssl. CI runs it after building the image.
+# squashfs-tools, sshpass, iproute2 and openssl. CI runs it after building the image.
 #
 # Usage: sudo bash scripts/test/ssh_in_image.sh build/firmware/rootfs.squashfs
 set -euo pipefail
@@ -12,7 +12,7 @@ IMAGE=$(realpath "${1:?usage: $0 rootfs.squashfs}")
 [ "$(id -u)" = 0 ] || { echo "needs root" >&2; exit 1; }
 # Everything is mounted in a namespace of its own and is gone when this ends.
 if [ -z "${IN_NAMESPACE:-}" ]; then
-    IN_NAMESPACE=1 exec unshare --mount --pid --fork --kill-child --propagation private \
+    IN_NAMESPACE=1 exec unshare --mount --net --pid --fork --kill-child --propagation private --mount-proc \
         bash "$0" "$IMAGE"
 fi
 
@@ -20,12 +20,15 @@ PORT=2222
 WORK=$(mktemp -d)
 ROOT=$WORK/root
 SERVER=
+HELPERS=()
 clean_up() {
     stop
+    [ ${#HELPERS[@]} = 0 ] || kill "${HELPERS[@]}" 2>/dev/null || true
     # The computer's own /dev is mounted in there, so only delete once nothing is.
     if ! mountpoint -q "$ROOT" || umount -R "$ROOT"; then rm -rf --one-file-system "$WORK"; fi
 }
 trap clean_up EXIT
+ip link set lo up
 OLD=ridiculous
 OWN='own: $6$ pass!'
 NEXT='the next password'
@@ -67,7 +70,7 @@ boot() {
     in_image /bin/sh /sbin/ssh_access.sh || bad "ssh_access.sh returned an error"
     # A port of its own each time, so that no case can meet the server of the one before.
     PORT=$((PORT + 1))
-    exec_in_image /usr/sbin/dropbear -r /etc/rsa_host_key -F -E -B -p "127.0.0.1:$PORT" \
+    exec_in_image /usr/sbin/dropbear -r /etc/rsa_host_key -F -E -B -p "$PORT" \
         2>"$WORK/server.log" &
     SERVER=$!
     for _ in $(seq 100); do
@@ -79,13 +82,17 @@ boot() {
     cat "$WORK/server.log"
 }
 
+# Where a login comes from, where it goes, and which port. The USB cases change these.
+FROM=()
+HOST=127.0.0.1
+AT=
 login() {
-    SSHPASS=$1 sshpass -e ssh -p "$PORT" -o HostKeyAlgorithms=+ssh-rsa \
+    SSHPASS=$1 "${FROM[@]}" sshpass -e ssh -p "${AT:-$PORT}" -o HostKeyAlgorithms=+ssh-rsa \
         -o PubkeyAcceptedKeyTypes=+ssh-rsa -o PubkeyAuthentication=no -o ConnectTimeout=10 \
         -o PreferredAuthentications=none,password,keyboard-interactive \
         -o NumberOfPasswordPrompts=1 -o RequiredRSASize=1024 \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        root@127.0.0.1 'echo in' 2>"$WORK/ssh.log" </dev/null
+        root@"$HOST" 'echo in' 2>"$WORK/ssh.log" </dev/null
 }
 gets_in() { [ "$(login "$1")" = in ] && ok "$2" || { bad "$2"; cat "$WORK/ssh.log"; }; }
 # A refusal only counts if the server really turned the password down.
@@ -177,6 +184,65 @@ if [ "$KEY_NOW" = "$SHARED_KEY" ]; then ok "with the key from the image"; else
     echo "got '$KEY_NOW', expected '$SHARED_KEY'"
     cat "$WORK/keyscan.log" "$WORK/server.log"
 fi
+
+echo "SSH over the USB cable"
+# Two computers, each in a network of its own: one on the cable, one on the WiFi. The one on the
+# WiFi sends packets for the speaker's USB address straight to the speaker, as an attacker would.
+computer() { unshare --net sleep infinity & HELPERS+=($!); sleep 0.5; }
+plug_in() {
+    ip link add usb0 type veth peer name eth0 netns "$ON_CABLE"
+    ip addr add 10.55.55.1/24 dev usb0
+    ip link set usb0 up
+    nsenter -t "$ON_CABLE" -n ip addr add 10.55.55.10/24 dev eth0
+    nsenter -t "$ON_CABLE" -n ip link set eth0 up
+}
+computer; ON_CABLE=${HELPERS[0]}
+computer; ON_WIFI=${HELPERS[1]}
+ip link add wlan0 type veth peer name eth0 netns "$ON_WIFI"
+ip addr add 192.168.1.50/24 dev wlan0
+ip link set wlan0 up
+nsenter -t "$ON_WIFI" -n ip addr add 192.168.1.20/24 dev eth0
+nsenter -t "$ON_WIFI" -n ip link set eth0 up
+nsenter -t "$ON_WIFI" -n ip route add 10.55.55.1 via 192.168.1.50
+
+cable() { FROM=(nsenter -t "$ON_CABLE" -n) HOST=10.55.55.1 AT=2222; }
+wifi() { FROM=(nsenter -t "$ON_WIFI" -n) HOST=$1 AT=$2; }
+here() { FROM=() HOST=$1 AT=$2; }
+nobody_answers() {
+    if login "$OLD" >/dev/null || ! grep -qE "refused|timed out" "$WORK/ssh.log"; then
+        bad "$1"; cat "$WORK/ssh.log"
+    else ok "$1"; fi
+}
+start_usb_ssh() {
+    exec_in_image /usr/bin/usb_ssh 2>"$WORK/usb.log" &
+    HELPERS+=($!)
+    sleep 2
+}
+
+plug_in
+for state in "own password" "closed"; do
+    echo " $state on the WiFi"
+    fresh; if [ "$state" = closed ]; then echo closed; else hash "$OWN"; fi | store
+    boot; start_usb_ssh
+    cable
+    gets_in "$OLD" "the default password works on the cable"
+    stays_out "$OWN" "another one doesn't"
+    # Also proves that the attacker's packets for the USB address do reach the speaker.
+    wifi 10.55.55.1 "$PORT"
+    [ "$state" = closed ] || gets_in "$OWN" "from the WiFi, port 22 takes the speaker's own password"
+    stays_out "$OLD" "from the WiFi, port 22 still refuses the default one"
+    wifi 10.55.55.1 2222; nobody_answers "from the WiFi, nobody answers for the USB address"
+    wifi 192.168.1.50 2222; nobody_answers "from the WiFi, nobody answers for the WiFi address"
+    here 10.55.55.1 2222; nobody_answers "a program on the speaker itself gets no answer"
+    here 127.0.0.1 2222; nobody_answers "not on localhost either"
+    [ "$state" = closed ] || kill "${HELPERS[-1]}"
+done
+
+echo " The USB link restarts"
+ip link del usb0; sleep 3; plug_in; sleep 5
+cable; gets_in "$OLD" "the cable works again"
+wifi 10.55.55.1 2222; nobody_answers "the WiFi still gets no answer"
+[ "$FAILED" = 0 ] || cat "$WORK/usb.log"
 
 stop
 [ "$FAILED" = 0 ] && echo "All good." || echo "Something failed, see above."

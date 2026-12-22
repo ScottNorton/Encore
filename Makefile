@@ -89,7 +89,7 @@ test-spotify-arm:
 	cd encore && CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER="sudo env \
 			ENCORE_TEST_SOLOIST=$(CURDIR)/encore/target/$(ARM_GLIBC)/debug/examples/pretend_soloist \
 			ENCORE_TEST_RUNTIME=$(CURDIR)/build/spotify-runtime/runtime.tar.gz" \
-		cargo test --target $(ARM_MUSL) -p encore-firmware spotify:: -- --ignored --test-threads=1
+		cargo test --target $(ARM_MUSL) -p encore-firmware spotify::life -- --ignored --test-threads=1
 
 # Format + lint gate: rustfmt --check first, then clippy. The -A lints are deferred
 # refactors, not bugs. encore-app is excluded (Tauri needs system GTK/webkit). encore-wasm

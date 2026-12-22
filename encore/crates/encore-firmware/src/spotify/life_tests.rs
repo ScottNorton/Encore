@@ -300,6 +300,11 @@ fn sound(slot: &MixerSlot, periods: usize) {
 async fn from_a_key_to_music_and_out_again() {
     let mut h = House::new(site("music"));
     h.stage(Stage::NeedsKey, None).await;
+    h.bluetooth.set_active(true);
+    h.actions.send(SpotifyAction::PlayPause).await.unwrap();
+    let phone = &mut h.phone;
+    until("the button stops a phone", 5, || phone.try_recv().ok()).await;
+    h.bluetooth.set_active(false);
     assert!(
         !Path::new(h.site.room).exists(),
         "nothing runs without a key"

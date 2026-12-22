@@ -326,8 +326,15 @@ fn build_mini_bar() -> web_sys::Element {
     {
         let cb = Closure::wrap(Box::new(move |e: web_sys::MouseEvent| {
             e.stop_propagation();
-            let action = encore_common::protocol::SpotifyAction::PlayPause;
-            crate::ws::send_msg(&encore_common::protocol::ClientMsg::SpotifyControl(action));
+            use encore_common::protocol::{ClientMsg, SpotifyAction};
+            let status = crate::state::with(|s| s.spotify_status.clone());
+            // Not the action of the button on the speaker, which would stop a phone instead.
+            let action = if status.is_some_and(|st| st.is_playing) {
+                SpotifyAction::Pause
+            } else {
+                SpotifyAction::Play
+            };
+            crate::ws::send_msg(&ClientMsg::SpotifyControl(action));
         }) as Box<dyn FnMut(_)>);
         play.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())
             .unwrap();

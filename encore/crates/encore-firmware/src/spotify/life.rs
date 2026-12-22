@@ -209,8 +209,13 @@ impl SpotifySubsystem {
                 _ = shutdown.recv() => return Err(Break::Shutdown),
                 Ok(()) = self.links.settings.changed() => return Err(Break::Again),
                 Some(request) = self.links.setup.recv() => request,
-                // There is nothing to play with yet.
-                Some(_) = self.links.actions.recv() => continue,
+                Some(action) = self.links.actions.recv() => {
+                    // There is no Spotify to control yet, but the button also stops a phone.
+                    if matches!(action, SpotifyAction::PlayPause) && self.links.bluetooth.is_active() {
+                        pause_phone(&self.links);
+                    }
+                    continue;
+                }
             };
             self.answer(request);
             return Err(Break::Again);

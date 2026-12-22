@@ -259,6 +259,7 @@ async fn main() -> anyhow::Result<()> {
 
         // Create MixerSlots for each audio consumer BEFORE starting audio subsystem
         let spotify_slot = audio.add_source().slot;
+        let spotify_slot_btn = spotify_slot.clone();
         let bt_slot = audio.add_source().slot;
         let wyoming_slot = audio.add_source().slot;
         // Mark Wyoming as the voice/TTS source so the mixer ducks music while it plays.
@@ -917,6 +918,12 @@ async fn main() -> anyhow::Result<()> {
             let spotify_tx_btn = spotify_cmd_tx.clone();
             let sendspin_tx_btn = sendspin_cmd_tx.clone();
             let sendspin_playing_btn = sendspin_playing.clone();
+            let mut btn_ws_rx = ws_tx.subscribe();
+            let initial_spotify_enabled = encore_common::config::EncoreConfigFile::load(
+                std::path::Path::new("/lsync/encore/config.toml"),
+            )
+            .map(|c| c.spotify.enabled)
+            .unwrap_or(true);
             let bt_tx_btn = bt_cmd_tx.clone();
             let bt_connected_btn = bt_connected.clone();
             let audio_tx_btn = audio_cmd_tx.clone();
@@ -926,61 +933,108 @@ async fn main() -> anyhow::Result<()> {
             let wyoming_interruptible_btn = wyoming_interruptible.clone();
             let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
-                use encore_common::protocol::{BtAction, SpotifyAction};
+                use encore_common::protocol::{BtAction, ServerMsg, SpotifyAction};
                 let mut last_play_pause: Option<std::time::Instant> = None;
-                while let Some(action) = button_rx.recv().await {
-                    let interrupted_voice =
-                        wyoming_interruptible_btn.load(std::sync::atomic::Ordering::Acquire);
-                    // Any button press dismisses a ringing Wyoming timer alert or interrupts TTS
-                    let _ = wyoming_tx_btn.try_send(wyoming::WyomingCmd::CancelAlert);
-                    match action {
-                        led::ButtonAction::PlayPause => {
-                            let now = std::time::Instant::now();
-                            if last_play_pause
-                                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(600))
-                            {
-                                continue;
+                let mut last_playing = ActiveMusicSource::None;
+                let mut sendspin_connected = false;
+                let mut spotify_enabled = initial_spotify_enabled;
+                loop {
+                    tokio::select! {
+                        ws_res = btn_ws_rx.recv() => {
+                            if let Ok(json) = ws_res {
+                                match serde_json::from_str::<ServerMsg>(&json) {
+                                    Ok(ServerMsg::SendspinStatus(st)) => {
+                                        sendspin_connected = st.connected;
+                                        if st.is_playing {
+                                            last_playing = ActiveMusicSource::Sendspin;
+                                        }
+                                    }
+                                    Ok(ServerMsg::SpotifyStatus(st)) => {
+                                        if st.is_playing {
+                                            last_playing = ActiveMusicSource::Spotify;
+                                        }
+                                    }
+                                    Ok(ServerMsg::ConfigLoaded(cfg)) => {
+                                        spotify_enabled = cfg.spotify_enabled;
+                                    }
+                                    _ => {}
+                                }
                             }
-                            last_play_pause = Some(now);
-                            if interrupted_voice {
-                                info!("Button: play/pause consumed (interrupted voice)");
-                                continue;
+                            continue;
+                        }
+                        maybe_action = button_rx.recv() => {
+                            let Some(action) = maybe_action else {
+                                break;
+                            };
+                            let interrupted_voice =
+                                wyoming_interruptible_btn.load(std::sync::atomic::Ordering::Acquire);
+                            // Any button press dismisses a ringing Wyoming timer alert or interrupts TTS
+                            let _ = wyoming_tx_btn.try_send(wyoming::WyomingCmd::CancelAlert);
+                            match action {
+                                led::ButtonAction::PlayPause => {
+                                    let now = std::time::Instant::now();
+                                    if last_play_pause
+                                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(600))
+                                    {
+                                        continue;
+                                    }
+                                    last_play_pause = Some(now);
+                                    if interrupted_voice {
+                                        info!("Button: play/pause consumed (interrupted voice)");
+                                        continue;
+                                    }
+                                    if sendspin_playing_btn.load(std::sync::atomic::Ordering::Acquire) {
+                                        info!("Button: play/pause (Sendspin)");
+                                        let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);
+                                    } else if bt_connected_btn.load(std::sync::atomic::Ordering::Acquire) {
+                                        info!("Button: play/pause (Bluetooth)");
+                                        let _ = bt_tx_btn.try_send(BtAction::Transport {
+                                            key: "play_pause".into(),
+                                        });
+                                    } else {
+                                        let target = select_play_pause_target(
+                                            false,
+                                            spotify_slot_btn.is_active(),
+                                            sendspin_connected,
+                                            spotify_enabled,
+                                            last_playing,
+                                        );
+                                        match target {
+                                            PlayPauseTarget::Sendspin => {
+                                                info!("Button: play/pause (Sendspin)");
+                                                let _ = sendspin_tx_btn
+                                                    .try_send(sendspin::SendspinCmd::PlayPause);
+                                            }
+                                            PlayPauseTarget::SpotifyAndGroup => {
+                                                info!("Button: play/pause (Spotify)");
+                                                let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
+                                                let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
+                                                    action: "play".into(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                led::ButtonAction::VoiceTrigger => {
+                                    info!("Button: voice trigger (push-to-talk)");
+                                    let _ = wyoming_tx_btn.try_send(wyoming::WyomingCmd::Trigger);
+                                }
+                                led::ButtonAction::MicToggle => {
+                                    let current = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
+                                    let toggled = !current;
+                                    mic_muted.store(toggled, std::sync::atomic::Ordering::Relaxed);
+                                    info!("Button: mic mute = {}", toggled);
+                                    let _ = audio_tx_btn
+                                        .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
+                                }
+                                led::ButtonAction::WifiSetup => {
+                                    info!("Button: WiFi setup requested");
+                                    let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
+                                }
+                                led::ButtonAction::BluetoothToggle => {
+                                    info!("Button: BT pairing not available on this hardware");
+                                }
                             }
-                            if sendspin_playing_btn.load(std::sync::atomic::Ordering::Acquire) {
-                                info!("Button: play/pause (Sendspin)");
-                                let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);
-                            } else if bt_connected_btn.load(std::sync::atomic::Ordering::Acquire) {
-                                info!("Button: play/pause (Bluetooth)");
-                                let _ = bt_tx_btn.try_send(BtAction::Transport {
-                                    key: "play_pause".into(),
-                                });
-                            } else {
-                                info!("Button: play/pause");
-                                let _ = sendspin_tx_btn.try_send(sendspin::SendspinCmd::PlayPause);
-                                let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
-                                let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
-                                    action: "play".into(),
-                                });
-                            }
-                        }
-                        led::ButtonAction::VoiceTrigger => {
-                            info!("Button: voice trigger (push-to-talk)");
-                            let _ = wyoming_tx_btn.try_send(wyoming::WyomingCmd::Trigger);
-                        }
-                        led::ButtonAction::MicToggle => {
-                            let current = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
-                            let toggled = !current;
-                            mic_muted.store(toggled, std::sync::atomic::Ordering::Relaxed);
-                            info!("Button: mic mute = {}", toggled);
-                            let _ = audio_tx_btn
-                                .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
-                        }
-                        led::ButtonAction::WifiSetup => {
-                            info!("Button: WiFi setup requested");
-                            let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
-                        }
-                        led::ButtonAction::BluetoothToggle => {
-                            info!("Button: BT pairing not available on this hardware");
                         }
                     }
                 }
@@ -1523,9 +1577,47 @@ fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>
     Some((host, port, user, password))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMusicSource {
+    None,
+    Spotify,
+    Sendspin,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayPauseTarget {
+    Sendspin,
+    SpotifyAndGroup,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_play_pause_target(
+    sendspin_playing: bool,
+    spotify_active: bool,
+    sendspin_connected: bool,
+    spotify_enabled: bool,
+    last_playing: ActiveMusicSource,
+) -> PlayPauseTarget {
+    if sendspin_playing {
+        PlayPauseTarget::Sendspin
+    } else if spotify_active {
+        PlayPauseTarget::SpotifyAndGroup
+    } else if last_playing == ActiveMusicSource::Sendspin && sendspin_connected {
+        PlayPauseTarget::Sendspin
+    } else if last_playing == ActiveMusicSource::Spotify {
+        PlayPauseTarget::SpotifyAndGroup
+    } else if !spotify_enabled && sendspin_connected {
+        PlayPauseTarget::Sendspin
+    } else {
+        PlayPauseTarget::SpotifyAndGroup
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_ha_config;
+    use super::{parse_ha_config, select_play_pause_target, ActiveMusicSource, PlayPauseTarget};
 
     #[test]
     fn uses_dashboard_mqtt_settings_after_save() {
@@ -1575,6 +1667,38 @@ host = "legacy.example"
         assert_eq!(
             parse_ha_config(content),
             Some(("legacy.example".into(), None, None, None))
+        );
+    }
+
+    #[test]
+    fn play_pause_target_follows_active_or_last_source() {
+        assert_eq!(
+            select_play_pause_target(true, true, true, true, ActiveMusicSource::Spotify),
+            PlayPauseTarget::Sendspin
+        );
+        assert_eq!(
+            select_play_pause_target(false, true, true, true, ActiveMusicSource::Sendspin),
+            PlayPauseTarget::SpotifyAndGroup
+        );
+        assert_eq!(
+            select_play_pause_target(false, false, true, true, ActiveMusicSource::Sendspin),
+            PlayPauseTarget::Sendspin
+        );
+        assert_eq!(
+            select_play_pause_target(false, false, false, true, ActiveMusicSource::Sendspin),
+            PlayPauseTarget::SpotifyAndGroup
+        );
+        assert_eq!(
+            select_play_pause_target(false, false, true, true, ActiveMusicSource::Spotify),
+            PlayPauseTarget::SpotifyAndGroup
+        );
+        assert_eq!(
+            select_play_pause_target(false, false, true, false, ActiveMusicSource::None),
+            PlayPauseTarget::Sendspin
+        );
+        assert_eq!(
+            select_play_pause_target(false, false, true, true, ActiveMusicSource::None),
+            PlayPauseTarget::SpotifyAndGroup
         );
     }
 }

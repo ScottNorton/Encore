@@ -357,6 +357,10 @@ fn dispatch(msg: ServerMsg) {
                 if status.is_playing {
                     s.stage_source_override = None;
                 }
+                if let Some(ref mut cfg) = s.config {
+                    cfg.sendspin_output_delay_ms = status.output_delay_ms;
+                    cfg.sendspin_enabled = status.enabled;
+                }
                 s.sendspin_status = Some(status);
             });
         }

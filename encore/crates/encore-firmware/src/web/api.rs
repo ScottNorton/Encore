@@ -994,147 +994,25 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
     )
 }
 
-/// `GET /api/sendspin/artwork` — same-origin proxy for the current Sendspin track's
-/// `http://` artwork URL (e.g. Music Assistant's `/imageproxy/...`), preventing
-/// browser mixed-content blocks when Encore is served over HTTPS.
+/// `GET /api/sendspin/artwork` — serves the latest validated in-memory image received
+/// over the encrypted Sendspin `artwork@v1` channel (`image/jpeg` or `image/png` only).
 pub async fn sendspin_artwork_handler() -> impl axum::response::IntoResponse {
     use axum::http::header;
     use axum::response::IntoResponse;
 
-    let Some(url) = crate::sendspin::current_artwork_url() else {
+    let Some((content_type, body)) = crate::sendspin::cached_artwork() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match fetch_http_artwork(&url).await {
-        Ok((content_type, body)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "public, max-age=300".to_string()),
-            ],
-            body,
-        )
-            .into_response(),
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
-    }
-}
-
-/// Parse `http://<host>[:<port>][<path>]` into `(connect_addr, host_header, path)`.
-fn parse_http_url(url: &str) -> Option<(String, String, String)> {
-    let rest = url.strip_prefix("http://")?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-    let connect_addr = if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:80")
-    };
-    Some((connect_addr, authority.to_string(), path.to_string()))
-}
-
-/// Minimal HTTP/1.1 GET client over `tokio::net::TcpStream` (5 s timeout, 2 MiB cap).
-async fn fetch_http_artwork(url: &str) -> Result<(String, Vec<u8>), &'static str> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    const MAX_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
-    let (addr, host, path) = parse_http_url(url).ok_or("invalid http url")?;
-
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect(&addr),
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
     )
-    .await
-    .map_err(|_| "connect timeout")?
-    .map_err(|_| "connect failed")?;
-
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: image/*,*/*;q=0.8\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|_| "write failed")?;
-
-    let mut raw = Vec::with_capacity(64 * 1024);
-    let mut chunk = [0u8; 8192];
-    let read_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let n = stream.read(&mut chunk).await.map_err(|_| "read failed")?;
-            if n == 0 {
-                break;
-            }
-            if raw.len() + n > MAX_ARTWORK_BYTES + 16 * 1024 {
-                return Err("artwork too large");
-            }
-            raw.extend_from_slice(&chunk[..n]);
-        }
-        Ok::<(), &'static str>(())
-    })
-    .await;
-    read_res.map_err(|_| "read timeout")??;
-
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("malformed response")?;
-    let header_str = std::str::from_utf8(&raw[..header_end]).map_err(|_| "bad headers")?;
-    let mut lines = header_str.split("\r\n");
-    let status_line = lines.next().ok_or("empty status")?;
-    if !status_line.contains(" 200 ") {
-        return Err("non-200 status");
-    }
-
-    let mut content_type = "image/jpeg".to_string();
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-type") {
-                content_type = v.trim().to_string();
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
-        }
-    }
-
-    let body_slice = &raw[header_end + 4..];
-    let body = if is_chunked {
-        decode_chunked(body_slice).ok_or("bad chunked body")?
-    } else {
-        body_slice.to_vec()
-    };
-    if body.is_empty() {
-        return Err("empty body");
-    }
-    Ok((content_type, body))
-}
-
-fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .ok()?
-            .split(';')
-            .next()?
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).ok()?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size + 2 {
-            return None;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
-    }
-    Some(out)
+        .into_response()
 }
 
 #[cfg(test)]

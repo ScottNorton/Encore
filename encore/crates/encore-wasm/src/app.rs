@@ -394,7 +394,7 @@ pub fn mini_update() {
                 .config
                 .as_ref()
                 .map(|c| c.sendspin_enabled)
-                .unwrap_or(true);
+                .unwrap_or(false);
             s.sendspin_status.as_ref().and_then(|st| {
                 if !ss_enabled || !st.connected || (st.title.is_empty() && !st.is_playing) {
                     return None;

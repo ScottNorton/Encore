@@ -620,6 +620,11 @@ pub fn render(container: &web_sys::Element) {
             .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
         {
             let ms = input.value().parse::<u16>().unwrap_or(0).min(5000);
+            crate::state::with_mut(|s| {
+                if let Some(ref mut cfg) = s.config {
+                    cfg.sendspin_output_delay_ms = ms;
+                }
+            });
             send_action(SendspinAction::SetOutputDelay { delay_ms: ms });
             crate::components::toast::success(&format!("Sendspin sync delay set to {} ms", ms));
         }
@@ -659,7 +664,7 @@ pub fn update() {
     });
 
     let st = status_opt.unwrap_or_else(|| SendspinStatus {
-        enabled: true,
+        enabled: false,
         volume: master_vol,
         output_delay_ms: cfg_delay,
         repeat: "off".into(),

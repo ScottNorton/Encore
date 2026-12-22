@@ -166,7 +166,7 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 
 1. Check Encore log: `grep -i sendspin /lsync/encore/encore.log`
 2. Verify WiFi is connected and the speaker is on the same LAN/VLAN as Music Assistant (`_sendspin._tcp` uses mDNS discovery)
-3. Check **Settings › Integrations** (or **Settings › System › Advanced**): Sendspin must be enabled and **Allow Unpaired Access** enabled unless paired
+3. Check **Settings › Integrations** (or `[sendspin]` in `/lsync/encore/config.toml`): both **Enabled** and **Allow Unpaired Access** default to off and must be turned on for unpaired Music Assistant servers
 4. Verify port `8928` (or your configured Sendspin port) is reachable from the Music Assistant host
 5. See [docs/sendspin.md](sendspin.md) for full setup and sync-delay details
 

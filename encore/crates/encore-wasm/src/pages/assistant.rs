@@ -26,7 +26,7 @@ pub fn render(container: &web_sys::Element) {
     let ss_desc = dom::el(
         "div",
         "text-muted text-sm",
-        Some("Synchronized multi-room audio streaming from Music Assistant via Sendspin RC1 (_sendspin._tcp)."),
+        Some("Synchronized multi-room audio streaming from Music Assistant via Sendspin RC1 (_sendspin._tcp). Off by default — enable both Sendspin and Allow Unpaired Access for unpaired Music Assistant servers."),
     );
     dom::set_style(&ss_desc, "margin-bottom", "8px");
     dom::append(&ss_card, &ss_desc);
@@ -225,7 +225,7 @@ pub fn update() {
             set_checkbox("ast-ss-en", cfg.sendspin_enabled);
             set_checkbox("ast-ss-unpaired", cfg.sendspin_unpaired_access);
             populate_field("ast-ss-port", &cfg.sendspin_port.to_string());
-            populate_field("ast-ss-delay", &cfg.sendspin_output_delay_ms.to_string());
+            populate_if_unfocused("ast-ss-delay", &cfg.sendspin_output_delay_ms.to_string());
             populate_field(
                 "ast-wy-port",
                 &cfg.wyoming_port.map(|p| p.to_string()).unwrap_or_default(),
@@ -249,7 +249,7 @@ pub fn update() {
                 .config
                 .as_ref()
                 .map(|c| c.sendspin_enabled)
-                .unwrap_or(true);
+                .unwrap_or(false);
             let text = match s.sendspin_status.as_ref() {
                 Some(st) if !st.enabled => "Status: Disabled".to_string(),
                 Some(st) if st.connected => {
@@ -369,6 +369,22 @@ fn populate_field(id: &str, value: &str) {
         if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
             if input.get_attribute("data-populated").is_none() {
                 input.set_value(value);
+                dom::set_attr(&el, "data-populated", "1");
+            }
+        }
+    }
+}
+
+fn populate_if_unfocused(id: &str, value: &str) {
+    if let Some(el) = dom::get_el(id) {
+        let is_focused = dom::document()
+            .active_element()
+            .is_some_and(|active| active.id() == id);
+        if !is_focused {
+            if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
+                if input.value() != value {
+                    input.set_value(value);
+                }
                 dom::set_attr(&el, "data-populated", "1");
             }
         }

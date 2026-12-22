@@ -99,6 +99,16 @@ pub fn supported_pcm_formats() -> Vec<AudioFormatSpec> {
     ]
 }
 
+/// Return true only when `cfg` matches an entry in [`supported_pcm_formats()`].
+pub fn is_supported_pcm_format(cfg: &PlayerStreamConfig) -> bool {
+    supported_pcm_formats().iter().any(|spec| {
+        spec.codec == cfg.codec
+            && spec.sample_rate == cfg.sample_rate
+            && spec.channels == cfg.channels
+            && spec.bit_depth == cfg.bit_depth
+    })
+}
+
 /// Decode little-endian signed 16-bit or 24-bit PCM (mono or stereo) into
 /// stereo interleaved `i32` samples scaled to full 32-bit range.
 pub fn decode_pcm_to_stereo_i32(payload: &[u8], channels: u8, bit_depth: u8) -> Option<Vec<i32>> {
@@ -235,9 +245,23 @@ impl PlayoutEngine {
 
     /// Handle `stream/start` player configuration (spec §12.4).
     ///
+    /// Rejects any format not in [`supported_pcm_formats()`], clearing active stream state.
     /// If a stream is already active, keeps queued chunks in their previous format
     /// and applies the new format to subsequent chunks (seamless mid-stream switch).
     pub fn on_stream_start(&mut self, cfg: PlayerStreamConfig) {
+        if !is_supported_pcm_format(&cfg) {
+            warn!(
+                "Sendspin: rejecting unsupported stream format codec={} rate={} ch={} bit={}",
+                cfg.codec, cfg.sample_rate, cfg.channels, cfg.bit_depth
+            );
+            self.active_format = None;
+            self.stream_active = false;
+            self.ending = false;
+            self.started = false;
+            self.queue.clear();
+            self.queued_frames = 0;
+            return;
+        }
         let was_active = self.stream_active && !self.ending;
         self.active_format = Some(cfg);
         self.stream_active = true;
@@ -255,10 +279,10 @@ impl PlayoutEngine {
         let Some(ref cfg) = self.active_format else {
             return;
         };
-        if cfg.codec != "pcm" || cfg.sample_rate == 0 {
+        if !is_supported_pcm_format(cfg) {
             warn!(
-                "Sendspin: unsupported stream format codec={} rate={}",
-                cfg.codec, cfg.sample_rate
+                "Sendspin: unsupported stream format codec={} rate={} ch={} bit={}",
+                cfg.codec, cfg.sample_rate, cfg.channels, cfg.bit_depth
             );
             return;
         }
@@ -437,7 +461,7 @@ impl PlayoutEngine {
             if err_us > HARD_SNAP_US {
                 // Behind schedule by > 25 ms: drop leading frames in one shot to catch up.
                 let skip_frames = ((err_us * front.sample_rate as i64) / 1_000_000) as usize;
-                let actual_skip = skip_frames.min(front.remaining_frames());
+                let actual_skip = skip_frames.max(1).min(front.remaining_frames());
                 front.frame_offset += actual_skip;
                 self.queued_frames = self.queued_frames.saturating_sub(actual_skip);
                 if front.remaining_frames() == 0 {
@@ -656,6 +680,116 @@ mod tests {
         // Clear from halfway through first chunk (t=1_005_000): should keep 240 frames
         engine.on_stream_clear(Some(1_005_000), &slot);
         assert_eq!(engine.queued_frames, 240);
+        assert_eq!(engine.queue.len(), 1);
+    }
+
+    #[test]
+    fn rejects_unsupported_formats_and_resets_state() {
+        let mut engine = PlayoutEngine::new(0);
+        engine.on_stream_start(PlayerStreamConfig {
+            codec: "pcm".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            bit_depth: 16,
+            codec_header: None,
+        });
+        assert!(engine.is_active());
+
+        let bad_formats = [
+            PlayerStreamConfig {
+                codec: "pcm".into(),
+                sample_rate: 0,
+                channels: 2,
+                bit_depth: 16,
+                codec_header: None,
+            },
+            PlayerStreamConfig {
+                codec: "pcm".into(),
+                sample_rate: 1,
+                channels: 2,
+                bit_depth: 16,
+                codec_header: None,
+            },
+            PlayerStreamConfig {
+                codec: "pcm".into(),
+                sample_rate: 8_000,
+                channels: 2,
+                bit_depth: 16,
+                codec_header: None,
+            },
+            PlayerStreamConfig {
+                codec: "pcm".into(),
+                sample_rate: 96_000,
+                channels: 2,
+                bit_depth: 16,
+                codec_header: None,
+            },
+            PlayerStreamConfig {
+                codec: "opus".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: 16,
+                codec_header: None,
+            },
+            PlayerStreamConfig {
+                codec: "pcm".into(),
+                sample_rate: 48_000,
+                channels: 3,
+                bit_depth: 16,
+                codec_header: None,
+            },
+            PlayerStreamConfig {
+                codec: "pcm".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: 8,
+                codec_header: None,
+            },
+            PlayerStreamConfig {
+                codec: "pcm".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                bit_depth: 32,
+                codec_header: None,
+            },
+        ];
+
+        for bad in bad_formats {
+            assert!(!is_supported_pcm_format(&bad), "should reject {bad:?}");
+            engine.on_stream_start(bad);
+            assert!(!engine.is_active());
+            assert_eq!(engine.queued_frames, 0);
+            engine.on_audio_chunk(AudioChunk {
+                timestamp_us: 1_000_000,
+                send_ahead_us: 100_000,
+                payload: &[0u8; 64],
+            });
+            assert_eq!(engine.queued_frames, 0);
+        }
+    }
+
+    #[test]
+    fn behind_schedule_tick_always_advances_and_terminates() {
+        let slot = MixerSlot::new();
+        let mut engine = PlayoutEngine::new(0);
+        let filter = synced_filter(0);
+
+        engine.stream_active = true;
+        engine.started = true;
+        // Inject a synthetic chunk with sample_rate = 1 (which would have given
+        // skip_frames = 0 without the .max(1) defense-in-depth guard).
+        engine.queue.push_back(QueuedChunk {
+            server_ts_us: 0,
+            sample_rate: 1,
+            samples: vec![0i32; 8],
+            frame_offset: 0,
+        });
+        engine.queued_frames = 4;
+
+        // err_us = ~50 ms (> HARD_SNAP_US) => (50_000 * 1) / 1_000_000 == 0.
+        // Guard skips 1 frame (leaving 3), which shifts the next frame to +1 s so tick exits cleanly.
+        engine.tick(50_000, &filter, &slot);
+        assert_eq!(engine.queued_frames, 3);
         assert_eq!(engine.queue.len(), 1);
     }
 }

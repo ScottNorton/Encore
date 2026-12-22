@@ -28,6 +28,7 @@ pub const AUDIO_CHUNK_HEADER_LEN: usize = 13;
 pub const ROLE_PLAYER_V1: &str = "player@v1";
 pub const ROLE_CONTROLLER_V1: &str = "controller@v1";
 pub const ROLE_METADATA_V1: &str = "metadata@v1";
+pub const ROLE_ARTWORK_V1: &str = "artwork@v1";
 
 /// Outgoing JSON messages sent by the Sendspin client.
 #[derive(Debug, Clone, Serialize)]
@@ -353,6 +354,30 @@ pub struct ClientState {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub player: Option<PlayerState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<ArtworkClientState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtworkClientState {
+    pub channels: Vec<ArtworkChannelConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtworkChannelConfig {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ArtworkStreamConfig {
+    #[serde(default)]
+    pub channels: Vec<ArtworkChannelConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,8 +484,6 @@ pub struct MetadataState {
     #[serde(default)]
     pub album: Option<String>,
     #[serde(default)]
-    pub artwork_url: Option<String>,
-    #[serde(default)]
     pub year: Option<u32>,
     #[serde(default)]
     pub track: Option<u32>,
@@ -484,6 +507,8 @@ pub struct StreamStart {
     pub server_transmitted: i64,
     #[serde(default)]
     pub player: Option<PlayerStreamConfig>,
+    #[serde(default)]
+    pub artwork: Option<ArtworkStreamConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

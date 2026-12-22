@@ -518,13 +518,13 @@ fn default_debug_mode() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SendspinConfig {
     /// Enable the Sendspin player subsystem and `_sendspin._tcp` mDNS advertisement.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     /// TCP port for the server-initiated Sendspin WebSocket listener (spec default: 8928).
     #[serde(default = "default_sendspin_port")]
     pub port: u16,
     /// Admit Music Assistant servers without pairing (guest / unpaired access).
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub unpaired_access: bool,
     /// Persisted output delay in milliseconds (0-5000, adjustable via `set_output_delay`).
     #[serde(default)]
@@ -538,9 +538,9 @@ fn default_sendspin_port() -> u16 {
 impl Default for SendspinConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             port: default_sendspin_port(),
-            unpaired_access: true,
+            unpaired_access: false,
             output_delay_ms: 0,
         }
     }
@@ -731,6 +731,10 @@ mod tests {
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
         assert_eq!(cfg.debug.default_mode, "production");
+        assert!(!cfg.sendspin.enabled);
+        assert!(!cfg.sendspin.unpaired_access);
+        assert_eq!(cfg.sendspin.port, 8928);
+        assert_eq!(cfg.sendspin.output_delay_ms, 0);
     }
 
     #[test]
@@ -740,6 +744,9 @@ mod tests {
         assert_eq!(cfg.audio.master_volume, 70);
         // Spotify defaults to enabled=true whether section is present or not.
         assert!(cfg.spotify.enabled);
+        // Sendspin and unpaired guest access default to false.
+        assert!(!cfg.sendspin.enabled);
+        assert!(!cfg.sendspin.unpaired_access);
     }
 
     #[test]

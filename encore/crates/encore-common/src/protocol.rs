@@ -930,10 +930,6 @@ fn default_voice_led_style() -> String {
     "cortana".to_string()
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_sendspin_port() -> u16 {
     8928
 }
@@ -959,11 +955,11 @@ pub struct EncoreConfig {
     pub spotify_normalisation: bool,
     pub spotify_normalisation_type: String,
     pub spotify_normalisation_pregain_db: f32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sendspin_enabled: bool,
     #[serde(default = "default_sendspin_port")]
     pub sendspin_port: u16,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sendspin_unpaired_access: bool,
     #[serde(default)]
     pub sendspin_output_delay_ms: u16,

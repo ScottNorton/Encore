@@ -12,6 +12,18 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.15` — 2026-12-22
+
+### Changed
+- **Sendspin Review Fixes & Hardening** (`feat/sendspin`, `feat/sendspin-dashboard`):
+  - **Encrypted `artwork@v1`:** Replaced the `/api/sendspin/artwork` outbound HTTP proxy with Sendspin's in-band encrypted `artwork@v1` binary channel (JPEG/PNG magic-byte validation, 512 KiB image cap, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`) and removed deprecated `artwork_url` from `MetadataState`.
+  - **Strict PCM Format Validation:** Rejected stream formats outside `supported_pcm_formats()` in `on_stream_start` / `on_audio_chunk` and added a `.max(1)` guard on `skip_frames` in `tick()`.
+  - **Opt-In Defaults & Guest Disconnect:** Defaulted `[sendspin]` `enabled` and `unpaired_access` to `false` (including dashboard fallbacks) and immediately disconnected active Sentinel-keyed guest sessions with `client/goodbye` (`pairing_required`) when `unpaired_access` is turned off.
+  - **WebSocket & Key Hardening:** Capped incoming WebSocket frames/messages to 64 KiB (`MAX_WS_MESSAGE_BYTES`), saved/tightened `/lsync/encore/sendspin_key` to `0600` permissions on Unix, and broadcast redacted `ConfigLoaded` updates when persisting delay/enabled state.
+  - **Active-Source Routing & Dashboard Sync:** Routed top Play/Pause exclusively to one music source (never both Sendspin and Spotify at once), kept Spotify on Stage when Sendspin is connected but idle, synced `state.config` when changing output sync delay from Stage or `SendspinStatus`, and refreshed `ast-ss-delay` when unfocused.
+
+---
+
 ## `0.1.0-cf.14` — 2026-12-16
 
 ### Improved

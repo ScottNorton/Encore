@@ -127,7 +127,7 @@ as shown.
 WiFi. Plug a USB Mini-B cable from the speaker into the PC and the speaker comes up as a
 USB network adapter at `10.55.55.1` (see the [USB access guide](usb-access.md)). Use
 the dashboard Update tab at `http://10.55.55.1/`, or run the SSH command above with
-`root@10.55.55.1` in place of `root@<device-ip>`. This is handy as a recovery path when
+`-p 2222 root@10.55.55.1` in place of `root@<device-ip>` (password `ridiculous`). This is handy as a recovery path when
 WiFi or the access point is unavailable. Note this is the running firmware's own gadget,
 which is separate from the USB boot mode used for the first flash above.
 

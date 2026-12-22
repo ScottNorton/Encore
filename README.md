@@ -272,11 +272,11 @@ the air:
 
 Alternatively, connect a USB cable from your computer to the speaker's USB Mini-B port. The
 speaker comes up as a USB network adapter at `10.55.55.1` with the dashboard at
-`http://10.55.55.1/` and SSH at `root@10.55.55.1`. This needs no WiFi and comes up at boot,
+`http://10.55.55.1/` and SSH at `root@10.55.55.1` (port 2222, password `ridiculous`). This needs no WiFi and comes up at boot,
 so it also works as a recovery path when WiFi or the access point is down. See
 [docs/usb-access.md](docs/usb-access.md).
 
-Root SSH stays closed until you set a password for the speaker, during setup or later in the
+Over the WiFi, root SSH stays closed until you set a password for the speaker, during setup or later in the
 dashboard under **Settings > System > About**. The speaker asks you to confirm it with a long
 press of its Bluetooth button. See [SSH access](docs/troubleshooting.md#ssh-access).
 

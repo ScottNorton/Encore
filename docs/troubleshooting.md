@@ -181,8 +181,8 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@encore.local
   ```
 - If IP changed (DHCP), check your router's client list or connect via the AP
-- **If WiFi and the AP are both unavailable**, reach the device over USB instead. Plug
-  a USB cable from the speaker into your computer and SSH to `root@10.55.55.1`. See
+- **Nothing else works?** Plug a USB cable from the speaker into your computer. SSH always
+  answers there, on port 2222 of `10.55.55.1` with the default password `ridiculous`. See
   [Reaching the device over USB](#reaching-the-device-over-usb) below.
 - ADB is not a way in. The stock `init.rc` contains the service, but it is disabled and nothing
   starts it, and the USB port is used for the network link above.
@@ -197,7 +197,7 @@ The dashboard shows the state under **Settings > System > About**:
 |---|---|
 | Default | The old password every speaker had, `ridiculous`, still works. Anyone on your network can log in and control the speaker completely. Set your own. |
 | Own | Only the password you set works. |
-| Closed | Nobody can log in until you set a password. |
+| Closed | Nobody can log in over WiFi until you set a password. |
 
 **Set or change it:** enter a password there or let the page suggest one, and click **Set**. Two
 white lights then circle on the ring. Hold the Bluetooth button on the speaker for a few seconds
@@ -214,10 +214,18 @@ the speaker can confirm it.
 **Lost it?** Set a new one the same way. The old one can't be shown, because only a hash of it is
 stored. `passwd` on the speaker doesn't work, because the system is read-only.
 
-**If Encore doesn't start,** SSH still works with your password, over WiFi and over USB. If the
-password is lost as well, flash working firmware ([flashing.md](flashing.md)) and set a new one in
-the dashboard. One case is left: with `/lsync/encore/disabled` in place, Encore stays off after a
-flash too, because `/lsync` isn't touched, and removing that file takes the password.
+**Over a USB cable you always get in,** with user `root`, port 2222 and the default password
+`ridiculous`:
+
+```bash
+ssh -p 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
+```
+
+This works whatever is set for the WiFi, without Encore, and with a lost password. It only answers
+on the cable, never over WiFi. Whoever can plug in a cable could flash the speaker anyway. To
+switch Encore back on, for example, delete `/lsync/encore/disabled` there and restart. It is part of
+the full firmware, and it needs the speaker's system to start. If that doesn't start either,
+flash it again ([flashing.md](flashing.md)).
 
 **Speakers that already ran an older Encore** keep accepting the password every speaker used to
 have, `ridiculous`, until you set your own. The dashboard shows a warning until then. If you only
@@ -337,9 +345,10 @@ network adapter when you plug its USB Mini-B port into a computer. No WiFi is re
    link, so your computer gets an address on its own (pool `10.55.55.10`-`10.55.55.50`).
    The link advertises no gateway and no DNS, so it does not disturb your normal internet
    (for example a phone tether).
-2. The speaker is at `10.55.55.1`. Open the dashboard at `http://10.55.55.1/`, or SSH in:
+2. The speaker is at `10.55.55.1`. Open the dashboard at `http://10.55.55.1/`, or SSH in with
+   the password `ridiculous`:
    ```bash
-   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
+   ssh -p 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
    ```
    The same HTTP/WebSocket API and OTA upload that the apps use are available on this link.
 

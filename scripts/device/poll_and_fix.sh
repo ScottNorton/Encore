@@ -5,10 +5,10 @@
 IP="$ENCORE_DEVICE_IP"
 SSH_OPTS="$ENCORE_SSH_OPTS -o ConnectTimeout=2"
 
-echo "Polling $IP port 22 every 0.2s..."
+echo "Polling $IP port $ENCORE_SSH_PORT every 0.2s..."
 for i in $(seq 1 1200); do
-  if timeout 0.5 bash -c "echo >/dev/tcp/$IP/22" 2>/dev/null; then
-    echo "PORT 22 OPEN (attempt $i at $(date)) — killing Encore"
+  if timeout 0.5 bash -c "echo >/dev/tcp/$IP/$ENCORE_SSH_PORT" 2>/dev/null; then
+    echo "PORT OPEN (attempt $i at $(date)) — killing Encore"
     RESULT=$(sshpass -e ssh $SSH_OPTS root@$IP 'killall encore 2>/dev/null; touch /lsync/encore/disabled; echo KILLED' 2>&1)
     RC=$?
     echo "$RESULT"

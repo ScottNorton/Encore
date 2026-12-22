@@ -49,12 +49,14 @@ fresh() {
     stop
     umount -R "$ROOT" 2>/dev/null || true
     mount --bind "$ROOT" "$ROOT"
-    mount -t proc proc "$ROOT/proc"
+    mount -t proc -o ro proc "$ROOT/proc"
     mount --rbind /dev "$ROOT/dev"
     mount -t tmpfs tmpfs "$ROOT/run"
     mount -t tmpfs tmpfs "$ROOT/tmp"
     [ "${1:-}" = no-lsync ] || mount -t tmpfs tmpfs "$ROOT/lsync"
     mount -o remount,bind,ro "$ROOT"
+    # The strictest case: a mount that isn't kept private shows up everywhere.
+    mount --make-rshared "$ROOT"
 }
 
 stop() {
@@ -84,15 +86,17 @@ boot() {
 
 # Where a login comes from, where it goes, and which port. The USB cases change these.
 FROM=()
+VIA=()
 HOST=127.0.0.1
 AT=
+SAY='echo in'
 login() {
     SSHPASS=$1 "${FROM[@]}" sshpass -e ssh -p "${AT:-$PORT}" -o HostKeyAlgorithms=+ssh-rsa \
         -o PubkeyAcceptedKeyTypes=+ssh-rsa -o PubkeyAuthentication=no -o ConnectTimeout=10 \
         -o PreferredAuthentications=none,password,keyboard-interactive \
         -o NumberOfPasswordPrompts=1 -o RequiredRSASize=1024 \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        root@"$HOST" 'echo in' 2>"$WORK/ssh.log" </dev/null
+        "${VIA[@]}" root@"$HOST" "$SAY" 2>"$WORK/ssh.log" </dev/null
 }
 gets_in() { [ "$(login "$1")" = in ] && ok "$2" || { bad "$2"; cat "$WORK/ssh.log"; }; }
 # A refusal only counts if the server really turned the password down.
@@ -213,6 +217,12 @@ nobody_answers() {
         bad "$1"; cat "$WORK/ssh.log"
     else ok "$1"; fi
 }
+# The kernel accepts these before the program can turn them away.
+hung_up() {
+    if login "$OLD" >/dev/null || ! grep -qE "closed by|reset by" "$WORK/ssh.log"; then
+        bad "$1"; cat "$WORK/ssh.log"
+    else ok "$1"; fi
+}
 start_usb_ssh() {
     exec_in_image /usr/bin/usb_ssh 2>"$WORK/usb.log" &
     HELPERS+=($!)
@@ -227,13 +237,19 @@ for state in "own password" "closed"; do
     cable
     gets_in "$OLD" "the default password works on the cable"
     stays_out "$OWN" "another one doesn't"
+    # What is started from there must not work with the default password.
+    SAY='readlink /proc/self/ns/mnt'
+    [ "$(login "$OLD")" = "$(readlink /proc/self/ns/mnt)" ] && ok "the shell sees the normal files" ||
+        { bad "the shell sees the normal files"; cat "$WORK/ssh.log"; }
+    SAY='echo in'
     # Also proves that the attacker's packets for the USB address do reach the speaker.
     wifi 10.55.55.1 "$PORT"
     [ "$state" = closed ] || gets_in "$OWN" "from the WiFi, port 22 takes the speaker's own password"
     stays_out "$OLD" "from the WiFi, port 22 still refuses the default one"
     wifi 10.55.55.1 2222; nobody_answers "from the WiFi, nobody answers for the USB address"
     wifi 192.168.1.50 2222; nobody_answers "from the WiFi, nobody answers for the WiFi address"
-    here 10.55.55.1 2222; nobody_answers "a program on the speaker itself gets no answer"
+    here 10.55.55.1 2222; hung_up "a program on the speaker itself is cut off"
+    VIA=(-B usb0); hung_up "nor if it uses the USB device"; VIA=()
     here 127.0.0.1 2222; nobody_answers "not on localhost either"
     [ "$state" = closed ] || kill "${HELPERS[-1]}"
 done
@@ -243,6 +259,21 @@ ip link del usb0; sleep 3; plug_in; sleep 5
 cable; gets_in "$OLD" "the cable works again"
 wifi 10.55.55.1 2222; nobody_answers "the WiFi still gets no answer"
 [ "$FAILED" = 0 ] || cat "$WORK/usb.log"
+
+echo " /lsync can't be mounted"
+grep -q '/usr/bin/usb_ssh' "$ROOT/sbin/mount_partition.sh" && ok "the boot starts it" || bad "the boot starts it"
+kill "${HELPERS[-1]}"; fresh no-lsync
+# The real script, with stand-ins for what needs the speaker's hardware.
+mkdir "$ROOT/tmp/stand-ins"
+for tool in insmod ifconfig nohup sleep; do
+    printf '#!/bin/sh\necho "%s $*" >> /tmp/calls\n' "$tool" > "$ROOT/tmp/stand-ins/$tool"
+    chmod 755 "$ROOT/tmp/stand-ins/$tool"
+done
+env -i PATH=/tmp/stand-ins:/usr/sbin:/usr/bin:/sbin:/bin chroot "$ROOT" /bin/sh /sbin/usb_gadget.sh || true
+[ "$(grep -c '^insmod .*\.ko$' "$ROOT/tmp/calls")" = 4 ] && ok "the USB link still comes up" ||
+    { bad "the USB link still comes up"; cat "$ROOT/tmp/calls"; }
+start_usb_ssh; cable; gets_in "$OLD" "and SSH answers on it"
+rm "$ROOT/run/encore-shadow.usb"; gets_in "$OLD" "also after its password file was lost"
 
 stop
 [ "$FAILED" = 0 ] && echo "All good." || echo "Something failed, see above."

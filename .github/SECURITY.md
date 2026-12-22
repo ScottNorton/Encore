@@ -4,6 +4,7 @@
 
 The following default credentials are **intentional** and documented:
 
+- **SSH over the USB cable**: root / `ridiculous` on port 2222, always. It is the way back in, and only the cable reaches it
 - **WiFi AP**: `Invoke-XXXX` / `ridiculous` (SSID is unique per device, derived from MAC)
 
 The WiFi password is the same for all devices running Encore. The SSID varies per device. The device is designed for
@@ -11,7 +12,7 @@ use on trusted local networks. Don't expose your Invoke to the internet.
 
 ## SSH
 
-A new speaker accepts nobody over SSH until its owner sets a password in the dashboard. Setting, changing or removing it takes a long press of the Bluetooth button on the speaker, because the dashboard itself has no login. Only a salted hash is stored.
+A new speaker accepts nobody over the network until its owner sets a password in the dashboard. Setting, changing or removing it takes a long press of the Bluetooth button on the speaker, because the dashboard itself has no login. Only a salted hash is stored.
 
 Speakers that ran Encore before this was introduced keep accepting root / `ridiculous`, the password every speaker used to have, until the owner sets another one or resets the speaker. The dashboard warns about it. This is intentional, so that nobody loses access by updating.
 

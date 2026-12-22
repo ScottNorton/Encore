@@ -318,7 +318,7 @@ Encore adds a USB network gadget the stock firmware does not configure for end u
 |----------|-------|
 | Speaker USB address | `10.55.55.1` (runs a small DHCP server on the link, pool `10.55.55.10-50`) |
 | Gateway / DNS advertised | None (deliberate, so plugging in never disturbs the computer's existing internet, e.g. a phone tether) |
-| Services over USB | Web dashboard at `http://10.55.55.1/` (plain HTTP, no certificate prompt on this link), SSH at `root@10.55.55.1`, the same HTTP/WebSocket API the desktop/mobile apps use |
+| Services over USB | Web dashboard at `http://10.55.55.1/` (plain HTTP, no certificate prompt on this link), SSH at `root@10.55.55.1` (port 2222, password `ridiculous`), the same HTTP/WebSocket API the desktop/mobile apps use |
 | Controller | Marvell `mv_udc` USB device controller |
 | Kernel modules | Patched `g_ether`/RNDIS, built with the period Linaro 4.9.4 cross-compiler (a modern gcc builds modules that load but then fault the 3.8.13 kernel) |
 | Module location | Baked into the rootfs at `/usr/lib/usbgadget/` |

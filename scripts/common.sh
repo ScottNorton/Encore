@@ -11,6 +11,7 @@
 #
 #     $ENCORE_DEVICE_IP   — target speaker (default 192.168.43.1, the AP)
 #     $ENCORE_SSH_PASS    — the speaker's root password, see .encore-env.example
+#     $ENCORE_SSH_PORT    — 22, or 2222 for the USB cable
 #     $ENCORE_SSH_OPTS    — ssh options for the legacy ssh-rsa algorithms
 #     $ENCORE_SSH         — prebuilt `sshpass ... ssh root@$ENCORE_DEVICE_IP`
 #     $ENCORE_SCP         — prebuilt `sshpass ... scp` (caller appends paths)
@@ -42,7 +43,9 @@ if [ -z "${ENCORE_SSH_PASS:-}" ]; then
     echo "ENCORE_SSH_PASS isn't set, trying the password all speakers used to have." >&2
 fi
 
-ENCORE_SSH_OPTS="-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa -o StrictHostKeyChecking=accept-new"
+: "${ENCORE_SSH_PORT:=22}"
+
+ENCORE_SSH_OPTS="-o Port=$ENCORE_SSH_PORT -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa -o StrictHostKeyChecking=accept-new"
 ENCORE_SSH="sshpass -e ssh $ENCORE_SSH_OPTS root@$ENCORE_DEVICE_IP"
 ENCORE_SCP="sshpass -e scp $ENCORE_SSH_OPTS"
 
@@ -67,4 +70,4 @@ encore_ssh_problem() {
     return 1
 }
 
-export ENCORE_DEVICE_IP ENCORE_SSH_PASS ENCORE_SSH_OPTS ENCORE_SSH ENCORE_SCP
+export ENCORE_DEVICE_IP ENCORE_SSH_PASS ENCORE_SSH_PORT ENCORE_SSH_OPTS ENCORE_SSH ENCORE_SCP

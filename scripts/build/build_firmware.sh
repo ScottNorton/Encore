@@ -177,6 +177,8 @@ apply_overlay() {
         echo "ERROR: No usb_ssh found at $BUILD_DIR/usb_ssh — run 'make encore' first" >&2
         exit 1
     fi
+    MAGIC=$(od -An -tx1 -N4 "$BUILD_DIR/usb_ssh" | tr -d ' \n')
+    [ "$MAGIC" != "7f454c46" ] && echo "ERROR: build/usb_ssh is not an ELF binary" >&2 && exit 1
     cp "$BUILD_DIR/usb_ssh" "$HYBRID/usr/bin/usb_ssh"
     chmod 755 "$HYBRID/usr/bin/usb_ssh"
 

@@ -508,7 +508,7 @@ ADB).
 | Windows driver | Built-in RNDIS, bound automatically via Microsoft OS descriptors (no install) |
 
 Over the link you reach the web dashboard at `http://10.55.55.1/`, SSH at
-`root@10.55.55.1`, and the same HTTP/WebSocket API the desktop and mobile apps
+`root@10.55.55.1` (port 2222), and the same HTTP/WebSocket API the desktop and mobile apps
 use.
 
 **Known limitation — fixed 400-byte MTU.** The `mv_udc` controller stalls

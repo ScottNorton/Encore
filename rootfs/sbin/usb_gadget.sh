@@ -10,6 +10,9 @@
 # else /lsync/usbgadget (manual/OTA staging). Built with the period Linaro 4.9.4
 # toolchain (gcc-13 builds load but fault -- see memory/usb-gadget-terminal.md).
 LOG=/lsync/usbg_boot.log
+# keep: a command whose output can't be redirected isn't run at all. With /lsync broken, that
+# would be every step below, on the one link that has to work then.
+{ true >>"$LOG"; } 2>/dev/null || LOG=/tmp/usbg_boot.log
 # usb0 is a real private /24 (not 169.254 link-local) so the device can run a
 # DHCP server on it. A link-local address leaves Windows on APIPA and marks the
 # RNDIS NIC an "unidentified network" with no usable config. ssh/web are at IFIP.

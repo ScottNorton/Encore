@@ -137,9 +137,11 @@ mod linux {
     // ---- Spotify apps ----
 
     fn greet(shared: &Shared, mut link: TcpStream) {
-        let mut request = [0; 2048];
-        let n = link.read(&mut request).unwrap_or(0);
-        let request = String::from_utf8_lossy(&request[..n]).into_owned();
+        let (mut request, mut byte) = (Vec::new(), [0]);
+        while !request.ends_with(b"\r\n\r\n") && matches!(link.read(&mut byte), Ok(1)) {
+            request.push(byte[0]);
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
         let mut s = shared.lock().unwrap();
         let answer = if request.starts_with("GET /zc?action=getInfo ") {
             json!({ "status": 101, "deviceID": "0123456789abcdef", "remoteName": s.name })

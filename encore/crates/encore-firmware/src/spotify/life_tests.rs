@@ -276,7 +276,8 @@ impl House {
 /// A Spotify app on the network.
 fn app(port: u16, request: &str) -> String {
     let mut link = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(link, "{request} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let request = format!("{request} HTTP/1.1\r\nHost: x\r\n\r\n");
+    link.write_all(request.as_bytes()).unwrap();
     let mut answer = String::new();
     link.read_to_string(&mut answer).unwrap();
     answer

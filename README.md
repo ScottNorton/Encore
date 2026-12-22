@@ -67,9 +67,14 @@ now is to be a foundation other people can learn from and build on.
 
 ### Spotify Connect
 
-The Invoke appears as a Spotify Connect device on your network, built on
-[librespot](https://github.com/librespot-org/librespot). Open Spotify on any device, pick
-the speaker, and play.
+Open Spotify on any device, pick the speaker, and play, in up to lossless quality. Encore uses
+[Soloist](https://developer.spotify.com/personal/documentation/soloist), Spotify's own player
+for devices like this. You need Premium and a free key from Spotify, and the dashboard walks you
+through it in about two minutes.
+
+The speaker loads the player into RAM at every start and runs it there, locked away from
+everything else. Nothing but your login is written to the flash, so it doesn't wear out. See
+[Spotify](docs/spotify.md).
 
 ### Bluetooth A2DP
 
@@ -184,7 +189,7 @@ about 20% across both cores.
 | Network | WiFi (wpa_supplicant), access point, firewall, mDNS | Yes |
 | Web | HTTPS server, REST API, WebSocket, embedded WASM dashboard | Yes |
 | Watchdog | SoC hardware watchdog, 10 s pet interval (the MCU has no watchdog of its own) | Yes |
-| Spotify | Spotify Connect via librespot | |
+| Spotify | Spotify Connect through Spotify's own player, run from RAM in a sandbox | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
 | Wyoming | Voice satellite (TCP port 10700), mic streaming | |
 | Home Assistant | MQTT bridge with auto-discovery | |
@@ -296,6 +301,7 @@ Guides for using and building Encore:
 | [Flashing](docs/flashing.md) | USB boot, OTA updates, recovery |
 | [USB Access](docs/usb-access.md) | Reach the speaker over USB at `10.55.55.1` (dashboard, SSH, recovery) |
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
+| [Spotify](docs/spotify.md) | Setup, what to do when it doesn't work, how it works |
 | [Home Assistant](docs/home-assistant.md) | MQTT setup, entities, example automations |
 | [Groups](docs/groups.md) | Multi-speaker playback setup |
 | [Desktop & Mobile App](docs/app.md) | App usage and builds |
@@ -317,11 +323,13 @@ extend the platform:
 
 ## Credits
 
-Built on [librespot](https://github.com/librespot-org/librespot),
-[Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum),
+Built on [Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum),
 [boringtun](https://github.com/cloudflare/boringtun),
 [wasm-pack](https://rustwasm.github.io/wasm-pack/), and [Zig](https://ziglang.org/) for
 cross-compilation.
+
+Thanks to [librespot](https://github.com/librespot-org/librespot), which brought Spotify to the
+Invoke in the first place and carried it until Spotify opened a way of its own.
 
 Thanks to [coggy9](https://github.com/coggy9)'s
 [HKHacking](https://github.com/coggy9/HKHacking) repo and community for the early

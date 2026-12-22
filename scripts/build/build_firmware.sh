@@ -126,7 +126,7 @@ remove_harman_binaries() {
     rm -f "$HYBRID/usr/lib/libboost_filesystem.so"*
     rm -f "$HYBRID/usr/lib/libboost_program_options.so"*
 
-    # Spotify embedded SDK (replaced by open-source librespot in Encore)
+    # Spotify embedded SDK (Encore fetches Spotify's current player instead)
     rm -f "$HYBRID/usr/lib/libspotify_embedded_shared.so"
 
     # Crash uploaders and factory scripts

@@ -45,7 +45,7 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `network/` | wpa_supplicant control, firewall, AP mode, mDNS (`encore.local`), NTP, DNS management, RPS | yes |
 | `web/` | Axum HTTPS server, REST API, WebSocket, embedded WASM dashboard | yes |
 | `watchdog.rs` | SoC `/dev/watchdog` (10s pet) — MCU has no watchdog | yes |
-| `spotify.rs` | librespot-core integration, mDNS discovery | no |
+| `spotify/` | Downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
 | `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ) | no |
 | `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
@@ -92,7 +92,8 @@ The AP is kept active for remote access.
 |-------------|-----------|---------|
 | `/factory_setting` | yaffs2 | Factory calibration data (read-only in practice) |
 | `/lsync` | yaffs2 | User data: config, logs, WiFi credentials, Encore binary |
-| `/data` | tmpfs | Runtime data: Spotify cache, WiFi state |
+| `/data` | tmpfs | Runtime data: WiFi state |
+| `/run/encore-spotify` | tmpfs | Spotify's player with its libraries, data and cache |
 
 Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at startup).
 

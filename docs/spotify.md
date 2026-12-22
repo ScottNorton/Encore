@@ -1,0 +1,140 @@
+# Spotify
+
+The Invoke shows up in the Spotify app like any other speaker. It plays through
+[Soloist](https://developer.spotify.com/personal/documentation/soloist), a player that Spotify
+makes for devices like this one, in up to lossless quality.
+
+Encore isn't made, checked or supported by Spotify.
+
+## Setting it up
+
+You need Spotify Premium and about two minutes, once per speaker.
+
+1. Open the dashboard and press **Set up Spotify** on the Stage.
+2. Press **Open Spotify's key page**, sign in, and generate a key. If Spotify asks you to accept
+   its terms or to create an app first, do that and come back to the page.
+3. Paste the key into the dashboard, read and accept the terms, and press **Set up Spotify**.
+4. The ring fills up while the speaker loads the player. When it asks you to, open the Spotify app
+   on the same Wi-Fi, play something, tap the devices symbol, and choose the speaker.
+
+The key is only for you. Everyone else who sets up a speaker needs a key of their own.
+
+To stop using it, open **Spotify settings** on the Stage and press **Remove Spotify from this
+speaker**. That deletes the key and the login from the speaker.
+
+## Good to know
+
+- **It is loaded again after every start.** Spotify doesn't allow passing Soloist on, so each
+  speaker gets it straight from Spotify, about 13 MB. It is unpacked and run in memory. Nothing
+  but your key and login is ever written to the flash storage, which only survives a limited
+  number of writes. After switching the speaker on, Spotify is ready as soon as that is done.
+- **It keeps itself up to date.** Each version of Soloist only works for 90 days. Once a week, when
+  the speaker has been quiet for a while, Encore looks for a new one.
+- **The volume is shared.** The ring, the dashboard and the volume in the Spotify app are one and
+  the same.
+- **Spotify isn't mixed with anything.** That is one of Spotify's rules. When the voice assistant
+  answers, the music pauses and goes on afterwards. When a phone starts to play over Bluetooth,
+  Spotify stops, and the other way around.
+- **No voice control.** Also one of Spotify's rules. Buttons and automations in Home Assistant work,
+  but commands that come from the assistant within ten seconds after you spoke are ignored.
+- **Some controls may be missing.** Spotify decides what is possible, depending on the
+  subscription and on what is playing.
+- **Sound quality** is a setting of the Spotify app, under *Media quality*. **Even out loudness** is
+  in the Spotify settings on the Stage.
+
+## When it doesn't work
+
+The Stage says what is wrong and has a button for what you can do about it.
+
+| It says | What it means |
+|---------|---------------|
+| Waiting for the internet | The speaker isn't on your Wi-Fi, has no internet, or couldn't set its clock yet. |
+| Can't reach Spotify | The download failed. The speaker tries again by itself. |
+| Spotify didn't accept the key | Generate a new key and enter it. An old key stops working when you replace it. |
+| Not enough memory | Something else needs the memory. Restart the speaker. |
+| Encore needs an update | Spotify's new player needs something this version of Encore doesn't have. |
+| Spotify's player keeps stopping | It has stopped six times in a row. The log has its last words. |
+| Not part of this build | Encore was built with `SKIP_SPOTIFY=1`. |
+
+If the speaker doesn't show up in the Spotify app, check that the phone is on the same network, and
+that the router doesn't keep devices apart (often called *client isolation* or *guest network*).
+A follower in a [group](groups.md) doesn't show up on purpose: choose the group instead.
+
+The log is on the Logs page, or in `/lsync/encore/encore.log`. It never contains your key or what
+you play.
+
+## How it works
+
+```
+Spotify app ──Wi-Fi──► Soloist, locked into a folder in RAM
+     ▲                    │ sound              ▲ commands, events
+     │ finds the          ▼                    │ (WebSocket)
+     │ speaker      libpulse stand-in ──► Encore ──► mixer ──► speaker
+     └── mDNS, by Encore                       └──► dashboard, ring, Home Assistant
+```
+
+### Starting
+
+`spotify/life.rs` goes through these steps, and starts over when something goes wrong:
+
+1. Wait for the network and the clock, without which no encrypted connection works.
+2. Make a RAM disk and put in the libraries from the Encore binary.
+3. Fetch Soloist from `soloist-builds.spotifycdn.com` over HTTPS and unpack it while it arrives.
+4. Make the program and its libraries read-only.
+5. Give Soloist the saved login, or a new key on its standard input.
+6. Start it, connect to its WebSocket, find the port where it waits for Spotify apps, and announce
+   that over mDNS.
+
+### Locked in
+
+Soloist is closed source, replaces itself every few weeks and listens on the network, while
+everything else on the speaker runs as root. So Encore trusts it with as little as possible
+(`spotify/room.rs`):
+
+- It has a user of its own (5317) without any rights, and can't get any
+  (`no_new_privs`).
+- It sees a root folder with nothing in it but itself, its libraries, and a few harmless devices.
+  It can't change any of that, and nothing can be started from where it can write.
+- It can't see or touch other processes, and gets no open files from Encore.
+- Its memory is limited, and if the speaker runs out of memory, it is the first to go.
+- It can't use the dashboard's API, which trusts everyone on the home network.
+- What it writes to its log is cleaned of names, titles and codes before Encore logs it.
+
+### Sound
+
+Soloist plays through PulseAudio. The speaker doesn't have that, so Encore brings a small library
+with the same functions (`encore/crates/encore-pulse`), which passes the sound on through a local
+socket (`encore/crates/encore-audio-link`). On the other side, `spotify/audio.rs` and
+`spotify/deck.rs` bring it to the speaker's 48 kHz and into the mixer, and report back what has
+been heard, so that the position in the app is right.
+
+### The libraries
+
+Soloist needs glibc and the C++ library. `scripts/build/build_spotify_runtime.py` takes them,
+unmodified, from Debian packages with fixed checksums, adds the PulseAudio stand-in, checks that
+everything fits together, and packs it. `make encore` runs it and makes the result part of the
+binary. That adds 2 MB. `SKIP_SPOTIFY=1 make encore` builds without it.
+
+### The API
+
+| Request | Does |
+|---------|------|
+| `POST /api/spotify` with `{"key": "...", "agreed": true}` | Sets Spotify up, or replaces the key |
+| `DELETE /api/spotify` | Removes the key and the login |
+| `POST /api/spotify/retry` | Tries again now |
+
+`agreed` means that the owner has accepted the terms the dashboard shows. Nothing ever returns the
+key. How far the setup is comes over the WebSocket as `SpotifySetup`, what plays as
+`SpotifyStatus`.
+
+### Testing
+
+`make test` covers most of it. Two more need Linux:
+
+- `make test-spotify` locks a stand-in for Soloist in as root and takes it through a whole life:
+  setup, music, calls in between, crashes, wrong keys, restarts.
+- `make test-spotify-arm` does the same on emulated 32-bit ARM with the libraries from Debian.
+
+To see the dashboard in every state without a speaker, serve `encore/web` and open it with
+`?demo=` and a stage or a problem, for example `?demo=needs_key`, `?demo=downloading` or
+`?demo=key`.

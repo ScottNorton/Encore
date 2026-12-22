@@ -157,10 +157,8 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 
 ### Spotify Connect not appearing
 
-1. Check Encore log: `grep -i spotify /lsync/encore/encore.log`
-2. Verify WiFi is connected (Spotify needs network access for mDNS discovery)
-3. Check config: Spotify must be enabled in the web dashboard settings
-4. Restart the Spotify subsystem from the dashboard, or reboot the device
+The Stage in the dashboard says how far Spotify is, and what to do if something is wrong.
+[Spotify](spotify.md#when-it-doesnt-work) explains each message.
 
 ### Web dashboard not loading
 

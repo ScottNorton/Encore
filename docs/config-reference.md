@@ -48,12 +48,7 @@ bands = []
 
 [spotify]
 enabled = true
-bitrate = "320"
-gapless = true
-normalisation = false
-normalisation_type = "auto"
-normalisation_pregain_db = 0.0
-# cache_path is unset by default
+loudness = "auto"
 
 [bluetooth]
 enabled = true
@@ -112,7 +107,7 @@ General device identity.
 |--------|--------|------------|-------------|
 | `name` | string | `"Encore"` | Display name shown in Spotify Connect, Bluetooth pairing, mDNS, and the web dashboard. |
 
-Changes take effect on reboot (mDNS and Spotify Connect names are set at startup).
+Changes take effect on reboot, except for Spotify, which takes a new name once the music has stopped.
 
 ---
 
@@ -223,19 +218,16 @@ across reboots.
 
 ### `[spotify]`
 
-Spotify Connect integration via librespot.
+Spotify Connect through Spotify's own player. See [Spotify](spotify.md) for how to set it up.
 
 | Field                      | Type           | Default   | Description |
 |----------------------------|----------------|-----------|-------------|
-| `enabled`                  | bool           | `true`    | Enable Spotify Connect. Device appears in Spotify app when enabled. |
-| `cache_path`               | string or null | *unset*   | Directory for cached Spotify audio files. `null`/omitted = no caching. |
-| `bitrate`                  | string         | `"320"`   | Audio bitrate: `"96"`, `"160"`, or `"320"` (kbps). |
-| `gapless`                  | bool           | `true`    | Enable gapless playback between tracks. |
-| `normalisation`            | bool           | `false`   | Enable volume normalization (ReplayGain). |
-| `normalisation_type`       | string         | `"auto"`  | Normalization mode: `"auto"`, `"album"`, or `"track"`. |
-| `normalisation_pregain_db` | f32            | `0.0`     | Pre-gain offset in dB applied before normalization. |
+| `enabled`                  | bool           | `true`    | Load and run Spotify's player once a key has been entered. |
+| `loudness`                 | string         | `"auto"`  | Evens out quiet and loud songs: `"off"`, `"quiet"`, `"normal"`, `"loud"`, or `"auto"` for what Spotify suggests. |
 
-Some Spotify changes require a reboot. Disabling Spotify removes the Spotify tab from the dashboard.
+Changes from the dashboard take effect once the music has stopped. The key isn't in this file:
+the dashboard hands it over, and it is kept with the login in `/lsync/encore/spotify/`. Settings
+of earlier versions, such as `bitrate`, are ignored. Quality is set in the Spotify app.
 
 ---
 

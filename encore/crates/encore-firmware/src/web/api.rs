@@ -28,7 +28,10 @@ pub async fn setup_handler() -> Json<Value> {
 
 /// POST /api/setup/complete — finalize first-boot setup.
 /// Creates the config file with device name and AP keep-alive preference.
-pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+pub async fn setup_complete_handler(
+    State(state): State<Arc<super::AppState>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
     let device_name = body
         .get("device_name")
         .and_then(|v| v.as_str())
@@ -53,6 +56,9 @@ pub async fn setup_complete_handler(Json(body): Json<Value>) -> (StatusCode, Jso
     match cfg.save(path) {
         Ok(()) => {
             info!("Setup: config saved to {}", CONFIG_PATH);
+            if let Some(spotify) = &state.spotify {
+                crate::spotify::publish_settings(&spotify.settings_tx, &cfg);
+            }
             (StatusCode::OK, Json(json!({ "status": "complete" })))
         }
         Err(e) => {
@@ -167,6 +173,9 @@ pub async fn config_save_handler(
         Ok(()) => {
             info!("API: config saved to {}", CONFIG_PATH);
             crate::wyoming::publish_access(&state.voice_access_tx, &config.wyoming);
+            if let Some(spotify) = &state.spotify {
+                crate::spotify::publish_settings(&spotify.settings_tx, &config);
+            }
             // Refresh open dashboards: they save their whole copy of the config,
             // so an old one would undo this save.
             let refresh = encore_common::protocol::ClientMsg::RequestConfig;
@@ -688,9 +697,15 @@ pub async fn reboot_handler() -> impl axum::response::IntoResponse {
 /// wpa_supplicant.conf, then reboots. The device comes back in setup/AP mode with
 /// defaults. Recoverable, and deliberately NOT wired to the physical reset button so
 /// it cannot be triggered by accident.
-pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
+pub async fn factory_reset_handler(
+    State(state): State<Arc<super::AppState>>,
+) -> impl axum::response::IntoResponse {
     use std::process::Command;
 
+    // The next owner must not find someone's Spotify login. Asking first stops Soloist, which
+    // would otherwise save it again.
+    let _ = forget_spotify(&state).await;
+    let _ = std::fs::remove_dir_all(crate::spotify::FOLDER);
     let _ = std::fs::remove_file("/lsync/encore/config.toml");
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
     let _ = Command::new("sync").output();
@@ -701,6 +716,107 @@ pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
     });
 
     axum::Json(serde_json::json!({ "status": "resetting", "delay_secs": 3 }))
+}
+
+// ── Spotify ──
+
+/// What the dashboard sends to set Spotify up. Not `Debug`, because it contains the key.
+#[derive(serde::Deserialize)]
+pub struct SpotifySetupBody {
+    key: String,
+    /// The person has seen and accepted the terms for using Spotify on this speaker.
+    #[serde(default)]
+    agreed: bool,
+}
+
+/// How long the module may take to answer. It usually does at once.
+const SPOTIFY_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn refusal(status: StatusCode, why: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({ "error": why })))
+}
+
+/// POST /api/spotify — store the owner's own Soloist key and start using it.
+///
+/// This doesn't go over the WebSocket like most settings, because the answer matters, and so that
+/// the key can't end up in a message that is logged or sent on. Nothing ever returns it.
+pub async fn spotify_setup_handler(
+    State(state): State<Arc<super::AppState>>,
+    body: Result<Json<SpotifySetupBody>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    let Some(spotify) = &state.spotify else {
+        return refusal(StatusCode::NOT_FOUND, "Spotify isn't available");
+    };
+    // The reason for a rejection could quote the key, so it is left out.
+    let Ok(Json(body)) = body else {
+        return refusal(StatusCode::BAD_REQUEST, "The request wasn't understood");
+    };
+    if !body.agreed {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "Please agree to the terms for using Spotify first",
+        );
+    }
+    let Some(key) = crate::spotify::login::Key::new(&body.key) else {
+        return refusal(
+            StatusCode::BAD_REQUEST,
+            "That doesn't look like a key. Copy it again, without any spaces",
+        );
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let request = crate::spotify::SetupRequest::UseKey(key, tx);
+    answer(ask_spotify(&spotify.setup_tx, request, rx).await)
+}
+
+/// DELETE /api/spotify — remove Soloist, the key and the login from this speaker.
+pub async fn spotify_forget_handler(
+    State(state): State<Arc<super::AppState>>,
+) -> (StatusCode, Json<Value>) {
+    answer(forget_spotify(&state).await)
+}
+
+async fn forget_spotify(state: &super::AppState) -> Result<(), String> {
+    let Some(spotify) = &state.spotify else {
+        return Ok(());
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let request = crate::spotify::SetupRequest::Forget(tx);
+    ask_spotify(&spotify.setup_tx, request, rx).await
+}
+
+/// POST /api/spotify/retry — try again after a problem, without waiting.
+pub async fn spotify_retry_handler(
+    State(state): State<Arc<super::AppState>>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(spotify) = &state.spotify {
+        let _ = spotify
+            .setup_tx
+            .try_send(crate::spotify::SetupRequest::Retry);
+    }
+    answer(Ok(()))
+}
+
+async fn ask_spotify(
+    to: &tokio::sync::mpsc::Sender<crate::spotify::SetupRequest>,
+    request: crate::spotify::SetupRequest,
+    answer: tokio::sync::oneshot::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    let busy = || "Spotify is busy on this speaker. Try again in a moment".to_string();
+    let asked = async {
+        to.send(request).await.ok()?;
+        answer.await.ok()
+    };
+    match tokio::time::timeout(SPOTIFY_ANSWER, asked).await {
+        Ok(Some(result)) => result,
+        _ => Err(busy()),
+    }
+}
+
+fn answer(result: Result<(), String>) -> (StatusCode, Json<Value>) {
+    match result {
+        Ok(()) => (StatusCode::OK, Json(json!({ "status": "ok" }))),
+        Err(why) => refusal(StatusCode::INTERNAL_SERVER_ERROR, &why),
+    }
 }
 
 // ── OTA update ──

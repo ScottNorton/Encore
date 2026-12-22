@@ -26,7 +26,6 @@ mod mcu;
 mod network;
 #[cfg(target_os = "linux")]
 mod sense;
-#[cfg(target_os = "linux")]
 mod spotify;
 mod subsystem;
 #[cfg(target_os = "linux")]
@@ -140,6 +139,14 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     tracing_subscriber::fmt::init();
 
+    // The settings hold the Wi-Fi password, and not everything on this speaker runs as root any
+    // more. Saving them does this too, but someone who never changes anything is safe as well.
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::set_permissions(
+        "/lsync/encore/config.toml",
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    );
+
     info!("Encore v{} starting", encore_common::VERSION);
 
     // Check if supervisor flagged safe mode (OTA binary crashed, running fallback)
@@ -228,6 +235,21 @@ async fn main() -> anyhow::Result<()> {
             .allowed_client(),
         );
         web.set_voice_access_tx(voice_access_tx.clone());
+        // Spotify: what the web server shows and passes on, and the settings that matter to it.
+        let (spotify_setup_tx, spotify_setup_rx) = mpsc::channel::<spotify::SetupRequest>(4);
+        let spotify_screen = spotify::Screen::new(ws_tx.clone());
+        let (spotify_settings_tx, spotify_settings_rx) =
+            tokio::sync::watch::channel(spotify::Settings::from(
+                &encore_common::config::EncoreConfigFile::load(std::path::Path::new(
+                    "/lsync/encore/config.toml",
+                ))
+                .unwrap_or_default(),
+            ));
+        web.set_spotify(web::SpotifyAccess {
+            screen: spotify_screen.clone(),
+            setup_tx: spotify_setup_tx,
+            settings_tx: spotify_settings_tx.clone(),
+        });
         let debug_state = Arc::new(debug::DebugState::new());
         web.set_debug_state(debug_state);
         let client_rx = web.take_client_rx();
@@ -420,12 +442,6 @@ async fn main() -> anyhow::Result<()> {
                     txt: vec!["VERSION=1.0".into()],
                 },
                 network::mdns::MdnsService {
-                    service_type: "_spotify-connect._tcp".into(),
-                    instance_name: cfg.device.name.clone(),
-                    port: spotify::ZEROCONF_PORT,
-                    txt: vec!["VERSION=1.0".into(), "CPath=/".into()],
-                },
-                network::mdns::MdnsService {
                     service_type: "_encore-group._tcp".into(),
                     instance_name: cfg.device.name.clone(),
                     port: group::peer::GROUP_PORT,
@@ -541,17 +557,20 @@ async fn main() -> anyhow::Result<()> {
             group_sub.set_bt_name_tx(bt_name_tx);
             group_sub.set_mesh_enabled(cfg.bluetooth.mesh_enabled);
 
-            // Spotify-zone signal: group decides (advertise, zone_name); forward it
-            // to the network subsystem as a NetworkCmd. Mirrors the mDNS→group
-            // forwarder above. Keeps GroupSubsystem free of cfg(linux) network types.
+            // Spotify-zone signal: the group decides whether this speaker shows up in the
+            // Spotify apps, and under which name. Mirrors the mDNS→group forwarder above and
+            // keeps GroupSubsystem free of cfg(linux) network types.
             let (zone_tx, mut zone_rx) = mpsc::channel::<(bool, String)>(4);
             group_sub.set_zone_tx(zone_tx);
             {
                 let net_tx = network_cmd_tx.clone();
+                let settings_tx = spotify_settings_tx.clone();
                 tokio::spawn(async move {
-                    while let Some((advertise, name)) = zone_rx.recv().await {
-                        let _ = net_tx
-                            .try_send(network::NetworkCmd::SetSpotifyZone { advertise, name });
+                    while let Some((visible, name)) = zone_rx.recv().await {
+                        let _ = net_tx.try_send(network::NetworkCmd::SetSpotifyVisible(visible));
+                        if visible {
+                            spotify::publish_group_name(&settings_tx, &name);
+                        }
                     }
                 });
             }
@@ -560,24 +579,36 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── Spotify Connect ──
+        // Always there, also when it is switched off or not set up yet: the dashboard can
+        // change that at any time. The ring publishes the volume, which Spotify shares.
+        let (volume_tx, volume_rx) = tokio::sync::watch::channel(led::DEFAULT_VOLUME);
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            if cfg.spotify.enabled {
-                let mut spotify_sub = spotify::SpotifySubsystem::new(
-                    spotify_slot,
-                    Some(cfg.device.name.clone()),
-                    Some(spotify_cmd_rx),
-                    Some(ws_tx.clone()),
-                );
-                spotify_sub.set_suspend_rx(spotify_suspend_rx);
-                spotify_sub.set_group_tx(group_cmd_tx.clone());
-                mgr.start(Box::new(spotify_sub));
-            } else {
-                info!("Spotify: disabled in config, skipping");
-            }
+            let (led_tx, audio_tx) = (led_tx.clone(), audio_cmd_tx.clone());
+            let (group_tx, volume_tx) = (group_cmd_tx.clone(), volume_tx.clone());
+            let set_volume = move |level: u8| {
+                if let Some(led_tx) = &led_tx {
+                    let _ = led_tx.try_send(led::LedCmd::SetVolume(level));
+                } else {
+                    let _ = audio_tx.try_send(audio::subsystem::AudioCmd::SetVolume(level));
+                    volume_tx.send_replace(level);
+                }
+                let _ = group_tx.try_send(group::GroupCmd::SetVolume(level));
+            };
+            mgr.start(Box::new(spotify::SpotifySubsystem::new(spotify::Links {
+                music: spotify_slot,
+                bluetooth: bt_slot.clone(),
+                voice: wyoming_slot.clone(),
+                actions: spotify_cmd_rx,
+                setup: spotify_setup_rx,
+                settings: spotify_settings_rx,
+                screen: spotify_screen,
+                volume: volume_rx,
+                set_volume: Box::new(set_volume),
+                network: network_cmd_tx.clone(),
+                group: group_cmd_tx.clone(),
+                phone: bt_cmd_tx.clone(),
+                suspend: spotify_suspend_rx,
+            })));
         }
 
         // ── Bluetooth A2DP sink ──
@@ -630,6 +661,7 @@ async fn main() -> anyhow::Result<()> {
                 led::LedSubsystem::new(led_rx, audio_cmd_tx.clone(), button_tx, mcu, vol_step);
             led_sub.set_ws_tx(ws_tx.clone());
             led_sub.set_group_tx(group_cmd_tx.clone());
+            led_sub.set_volume_tx(volume_tx);
             mgr.start(Box::new(led_sub));
             Some(button_rx)
         } else {
@@ -756,7 +788,14 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             }
                             ClientMsg::SpotifyControl(action) => {
-                                let _ = spotify_tx_ha.try_send(action);
+                                // Spotify doesn't allow controlling its music by voice, so what
+                                // the assistant makes of a spoken command stops here. Buttons
+                                // and automations in Home Assistant are fine.
+                                if wyoming::was_used_within(Duration::from_secs(10)) {
+                                    info!("Spotify: ignored a command that was spoken");
+                                } else {
+                                    let _ = spotify_tx_ha.try_send(action);
+                                }
                             }
                             // The HA discovery advertises a Group Mode switch and a
                             // Group Volume number; forward them like the WS router
@@ -809,7 +848,7 @@ async fn main() -> anyhow::Result<()> {
                     match action {
                         led::ButtonAction::PlayPause => {
                             info!("Button: play/pause");
-                            let _ = spotify_tx_btn.try_send(SpotifyAction::Play);
+                            let _ = spotify_tx_btn.try_send(SpotifyAction::PlayPause);
                             let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
                                 action: "play".into(),
                             });
@@ -907,11 +946,9 @@ async fn main() -> anyhow::Result<()> {
                         ClientMsg::SaveConfig(config) => {
                             let vol_step = config.volume_ring_step;
                             let device_name = config.device_name.clone();
-                            let spotify_enabled = config.spotify_enabled;
                             let existing =
                                 encore_common::config::EncoreConfigFile::load(config_path)
                                     .unwrap_or_default();
-                            let old_spotify_enabled = existing.spotify.enabled;
                             let old_mesh_enabled = existing.bluetooth.mesh_enabled;
                             let mesh_enabled = config.bluetooth_mesh_enabled;
                             let cfg = config.to_file_merge(&existing);
@@ -920,6 +957,7 @@ async fn main() -> anyhow::Result<()> {
                             } else {
                                 info!("ClientMsg: config saved");
                                 wyoming::publish_access(&voice_access_tx, &cfg.wyoming);
+                                spotify::publish_settings(&spotify_settings_tx, &cfg);
                                 broadcast_config(&ws_tx_route);
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));
@@ -927,14 +965,6 @@ async fn main() -> anyhow::Result<()> {
                                 // Notify network subsystem if device name changed
                                 let _ = network_cmd_tx
                                     .try_send(network::NetworkCmd::SetDeviceName(device_name));
-                                // Notify Spotify subsystem if enabled state changed
-                                if spotify_enabled != old_spotify_enabled {
-                                    let _ = spotify_cmd_tx.try_send(
-                                        encore_common::protocol::SpotifyAction::SetEnabled {
-                                            enabled: spotify_enabled,
-                                        },
-                                    );
-                                }
                                 // Apply a BT mesh-mode change live (the group
                                 // re-broadcasts to BT), so it takes effect without
                                 // a reboot.

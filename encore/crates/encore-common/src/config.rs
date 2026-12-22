@@ -296,29 +296,27 @@ impl DrcConfig {
 pub struct SpotifyConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    pub cache_path: Option<String>,
-    #[serde(default = "default_bitrate")]
-    pub bitrate: String,
-    #[serde(default = "default_true")]
-    pub gapless: bool,
-    #[serde(default)]
-    pub normalisation: bool,
-    #[serde(default = "default_norm_type")]
-    pub normalisation_type: String,
-    #[serde(default)]
-    pub normalisation_pregain_db: f32,
+    /// Evens out how loud different tracks are: "off", "quiet", "normal", "loud", or "auto" for
+    /// Spotify's own choice.
+    #[serde(default = "default_loudness")]
+    pub loudness: String,
+}
+
+impl SpotifyConfig {
+    /// The setting as Soloist's `--volume-normalization` takes it.
+    pub fn loudness(&self) -> &'static str {
+        ["off", "quiet", "normal", "loud"]
+            .into_iter()
+            .find(|known| *known == self.loudness)
+            .unwrap_or("auto")
+    }
 }
 
 impl Default for SpotifyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            cache_path: None,
-            bitrate: default_bitrate(),
-            gapless: true,
-            normalisation: false,
-            normalisation_type: default_norm_type(),
-            normalisation_pregain_db: 0.0,
+            loudness: default_loudness(),
         }
     }
 }
@@ -503,10 +501,7 @@ impl Default for SenseConfig {
 fn default_true() -> bool {
     true
 }
-fn default_bitrate() -> String {
-    "320".into()
-}
-fn default_norm_type() -> String {
+pub(crate) fn default_loudness() -> String {
     "auto".into()
 }
 fn default_debug_mode() -> String {
@@ -568,6 +563,8 @@ impl EncoreConfigFile {
     /// and every other setting. Write a temp sibling, fsync it, then rename over
     /// the target (atomic on the same filesystem), so a reader always sees either
     /// the complete old file or the complete new one, never a partial one.
+    ///
+    /// Only root may read it, because it holds the Wi-Fi and MQTT passwords.
     #[cfg(feature = "toml")]
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
         use std::io::Write;
@@ -576,8 +573,14 @@ impl EncoreConfigFile {
         }
         let content = toml::to_string_pretty(self)?;
         let tmp = path.with_extension("toml.tmp");
+        // A leftover from an interrupted save would keep its old permissions.
+        let _ = std::fs::remove_file(&tmp);
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut how = std::fs::OpenOptions::new();
+            how.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+            let mut f = how.open(&tmp)?;
             f.write_all(content.as_bytes())?;
             f.sync_all()?;
         }
@@ -682,11 +685,7 @@ mod tests {
         assert_eq!(cfg.audio.tts_duck_percent, 80);
         assert_eq!(cfg.audio.volume_ring_step, 2);
         assert!(cfg.spotify.enabled);
-        assert_eq!(cfg.spotify.bitrate, "320");
-        assert!(cfg.spotify.gapless);
-        assert!(!cfg.spotify.normalisation);
-        assert_eq!(cfg.spotify.normalisation_type, "auto");
-        assert_eq!(cfg.spotify.normalisation_pregain_db, 0.0);
+        assert_eq!(cfg.spotify.loudness(), "auto");
         assert!(cfg.bluetooth.enabled);
         assert!(cfg.bluetooth.discoverable);
         assert!(!cfg.homeassistant.enabled);
@@ -759,12 +758,7 @@ mqtt_port = 1883
             drc: DrcConfig::default(),
             spotify: SpotifyConfig {
                 enabled: false,
-                cache_path: Some("/tmp/spotify".into()),
-                bitrate: "160".into(),
-                gapless: false,
-                normalisation: true,
-                normalisation_type: "album".into(),
-                normalisation_pregain_db: -3.0,
+                loudness: "quiet".into(),
             },
             bluetooth: BluetoothConfig {
                 enabled: true,
@@ -806,12 +800,7 @@ mqtt_port = 1883
         assert_eq!(parsed.device.name, "Test Speaker");
         assert_eq!(parsed.audio.master_volume, 42);
         assert!(!parsed.spotify.enabled);
-        assert_eq!(parsed.spotify.cache_path.as_deref(), Some("/tmp/spotify"));
-        assert_eq!(parsed.spotify.bitrate, "160");
-        assert!(!parsed.spotify.gapless);
-        assert!(parsed.spotify.normalisation);
-        assert_eq!(parsed.spotify.normalisation_type, "album");
-        assert!((parsed.spotify.normalisation_pregain_db - (-3.0)).abs() < f32::EPSILON);
+        assert_eq!(parsed.spotify.loudness(), "quiet");
         assert!(!parsed.bluetooth.discoverable);
         assert!(parsed.homeassistant.enabled);
         assert_eq!(
@@ -878,6 +867,12 @@ mqtt_port = 1883
         assert_eq!(EncoreConfigFile::load(&path).unwrap().device.name, "B");
         // The temp sibling must not linger after a successful save.
         assert!(!path.with_extension("toml.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "it holds passwords");
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -886,13 +881,16 @@ mqtt_port = 1883
     fn section_present_but_field_missing_uses_serde_default() {
         // When [spotify] section exists but `enabled` is omitted,
         // serde uses field-level default = "default_true" → enabled=true
+        // The other settings are from before Encore 0.2 and mean nothing any more.
         let toml_str = r#"
 [spotify]
 cache_path = "/tmp/spotify"
+bitrate = "160"
+loudness = "deafening"
 "#;
         let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
         assert!(cfg.spotify.enabled); // field-level default kicks in
-        assert_eq!(cfg.spotify.cache_path.as_deref(), Some("/tmp/spotify"));
+        assert_eq!(cfg.spotify.loudness(), "auto", "nothing else gets through");
     }
 
     #[test]

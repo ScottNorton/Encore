@@ -41,10 +41,12 @@ pub enum NetworkCmd {
     SetApRequested(bool),
     /// Device name changed — re-register mDNS + DHCP hostname.
     SetDeviceName(String),
-    /// Group coordinator changed the Spotify Connect zone. `advertise=false`
-    /// removes the `_spotify-connect._tcp` advert entirely (follower disappears
-    /// from the picker); `advertise=true` (re)advertises it under `name`.
-    SetSpotifyZone { advertise: bool, name: String },
+    /// Whether this speaker may appear in the Spotify apps. The followers of a
+    /// group don't, because their coordinator plays for all of them.
+    SetSpotifyVisible(bool),
+    /// Where Spotify apps can reach Soloist, and under which name. `None` while
+    /// it isn't running.
+    SetSpotifyDoor(Option<(u16, String)>),
 }
 
 /// Internal state machine states.
@@ -86,10 +88,20 @@ fn ap_ssid() -> String {
 /// How many monitor ticks to wait before retrying WiFi connection.
 /// At 5s interval, 12 ticks = 60 seconds between retries.
 const WIFI_RETRY_TICKS: u16 = 12;
+/// What Spotify apps look for on the network.
+const SPOTIFY_SERVICE: &str = "_spotify-connect._tcp";
 /// Consecutive poor-signal readings (< -75 dBm) before logging a warning.
 const POOR_SIGNAL_WARN_TICKS: u8 = 3;
 /// Ticks between AP bring-up attempts after a failed reconcile (6 × 5s = 30s).
 const AP_RECONCILE_TICKS: u8 = 6;
+
+/// Whether the speaker is on someone's Wi-Fi, rather than only offering its own.
+fn is_connected(state: &NetState) -> bool {
+    matches!(
+        state,
+        NetState::ApConnected { .. } | NetState::WifiOnly { .. }
+    )
+}
 
 pub struct NetworkSubsystem {
     ws_tx: Option<broadcast::Sender<String>>,
@@ -111,6 +123,9 @@ pub struct NetworkSubsystem {
     network_state_cache: NetworkStateCache,
     /// LED command channel — lights the wifi-setup animation in AP mode.
     led_tx: Option<mpsc::Sender<crate::led::LedCmd>>,
+    /// Both have to agree before Spotify is announced.
+    spotify_visible: bool,
+    spotify_door: Option<(u16, String)>,
 }
 
 impl NetworkSubsystem {
@@ -132,6 +147,35 @@ impl NetworkSubsystem {
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
             led_tx: None,
+            spotify_visible: true,
+            spotify_door: None,
+        }
+    }
+
+    /// Brings the announcement for the Spotify apps in line with what is known.
+    /// Soloist can't make it itself, because Encore has the port for that.
+    fn announce_spotify(&mut self, connected: bool) {
+        let door = self.spotify_door.as_ref().filter(|_| self.spotify_visible);
+        let wanted = door.map(|(port, name)| mdns::MdnsService {
+            service_type: SPOTIFY_SERVICE.into(),
+            instance_name: name.clone(),
+            port: *port,
+            txt: vec!["VERSION=1.0".into(), "CPath=/zc".into(), "Stack=SP".into()],
+        });
+        let is_spotify = |s: &&mdns::MdnsService| s.service_type == SPOTIFY_SERVICE;
+        let current = self.mdns_services.iter().find(is_spotify);
+        let key = |s: &mdns::MdnsService| (s.port, s.instance_name.clone());
+        if current.map(key) == wanted.as_ref().map(key) {
+            return;
+        }
+        info!("Network: Spotify is announced: {}", wanted.is_some());
+        self.mdns_services
+            .retain(|s| s.service_type != SPOTIFY_SERVICE);
+        self.mdns_services.extend(wanted);
+        // The responder takes its services when it starts.
+        self.unregister_mdns();
+        if connected {
+            self.register_mdns();
         }
     }
 
@@ -962,35 +1006,13 @@ impl Subsystem for NetworkSubsystem {
                                 self.broadcast_state(&proto);
                             }
                         }
-                        Some(NetworkCmd::SetSpotifyZone { advertise, name }) => {
-                            // The group coordinator owns the single Spotify Connect
-                            // identity. Rename or remove the `_spotify-connect` mDNS
-                            // entry, then restart the responder (register_mdns is a
-                            // no-op while one exists, so unregister first — mirrors
-                            // SetDeviceName).
-                            let svc_type = "_spotify-connect._tcp";
-                            let current = self
-                                .mdns_services
-                                .iter()
-                                .find(|s| s.service_type == svc_type)
-                                .map(|s| s.instance_name.clone());
-                            let desired = if advertise { Some(name.clone()) } else { None };
-                            if current != desired {
-                                info!("Network: spotify zone {:?} -> {:?}", current, desired);
-                                self.mdns_services.retain(|s| s.service_type != svc_type);
-                                if let Some(n) = desired {
-                                    self.mdns_services.push(mdns::MdnsService {
-                                        service_type: svc_type.into(),
-                                        instance_name: n,
-                                        port: crate::spotify::ZEROCONF_PORT,
-                                        txt: vec!["VERSION=1.0".into(), "CPath=/".into()],
-                                    });
-                                }
-                                self.unregister_mdns();
-                                if matches!(state, NetState::ApConnected { .. } | NetState::WifiOnly { .. }) {
-                                    self.register_mdns();
-                                }
-                            }
+                        Some(NetworkCmd::SetSpotifyVisible(visible)) => {
+                            self.spotify_visible = visible;
+                            self.announce_spotify(is_connected(&state));
+                        }
+                        Some(NetworkCmd::SetSpotifyDoor(door)) => {
+                            self.spotify_door = door;
+                            self.announce_spotify(is_connected(&state));
                         }
                         None => {
                             info!("Network: command channel closed");

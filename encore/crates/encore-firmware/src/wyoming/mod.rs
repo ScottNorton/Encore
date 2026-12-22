@@ -86,6 +86,19 @@ pub fn publish_access(
     tx.send_if_modified(|current| std::mem::replace(current, access) != access);
 }
 
+/// When someone last talked to the assistant on this speaker.
+static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn note_use() {
+    *LAST_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+/// Whether someone talked to the assistant on this speaker within the last `time`.
+pub fn was_used_within(time: std::time::Duration) -> bool {
+    let last = LAST_USE.lock().unwrap_or_else(|e| e.into_inner());
+    last.is_some_and(|at| at.elapsed() < time)
+}
+
 /// Wyoming voice satellite subsystem.
 #[cfg(target_os = "linux")]
 pub struct WyomingSubsystem {
@@ -535,6 +548,12 @@ impl Session {
             .unwrap_or_default()
             .as_secs();
 
+        if matches!(
+            event.event_type.as_str(),
+            "detection" | "voice-started" | "voice-stopped" | "transcript" | "audio-start"
+        ) {
+            note_use();
+        }
         match event.event_type.as_str() {
             "detection" => {
                 let name = event

@@ -67,6 +67,16 @@ pub struct AppState {
     pub network_state_cache: crate::network::NetworkStateCache,
     /// Updated when settings are saved, so voice opens or closes at once.
     pub voice_access_tx: VoiceAccessTx,
+    pub spotify: Option<SpotifyAccess>,
+}
+
+/// What the web server needs to set Spotify up and to show it.
+#[derive(Clone)]
+pub struct SpotifyAccess {
+    pub screen: Arc<crate::spotify::Screen>,
+    pub setup_tx: mpsc::Sender<crate::spotify::SetupRequest>,
+    /// Updated when settings are saved.
+    pub settings_tx: tokio::sync::watch::Sender<crate::spotify::Settings>,
 }
 
 type VoiceAccessTx = tokio::sync::watch::Sender<Option<std::net::Ipv4Addr>>;
@@ -96,6 +106,7 @@ pub struct WebSubsystem {
     network_state_cache: crate::network::NetworkStateCache,
     /// Who may use the voice satellite (read by the Wyoming subsystem).
     voice_access_tx: VoiceAccessTx,
+    spotify: Option<SpotifyAccess>,
 }
 
 impl WebSubsystem {
@@ -114,6 +125,7 @@ impl WebSubsystem {
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
             voice_access_tx: tokio::sync::watch::channel(None).0,
+            spotify: None,
         }
     }
 
@@ -142,6 +154,11 @@ impl WebSubsystem {
     /// Set the channel that tells the Wyoming subsystem who may connect.
     pub fn set_voice_access_tx(&mut self, tx: VoiceAccessTx) {
         self.voice_access_tx = tx;
+    }
+
+    /// Set how to reach Spotify. Must be set before run().
+    pub fn set_spotify(&mut self, spotify: SpotifyAccess) {
+        self.spotify = Some(spotify);
     }
 
     /// Set safe mode flag (OTA binary crashed, running fallback).
@@ -194,6 +211,7 @@ impl Subsystem for WebSubsystem {
             wifi_result_cache: self.wifi_result_cache.clone(),
             network_state_cache: self.network_state_cache.clone(),
             voice_access_tx: self.voice_access_tx.clone(),
+            spotify: self.spotify.clone(),
         });
 
         // Spawn 1Hz system status broadcaster
@@ -285,6 +303,11 @@ impl Subsystem for WebSubsystem {
             .route("/api/wifi/scan", get(api::wifi_scan_handler))
             .route("/api/reboot", post(api::reboot_handler))
             .route("/api/factory-reset", post(api::factory_reset_handler))
+            .route(
+                "/api/spotify",
+                post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
+            )
+            .route("/api/spotify/retry", post(api::spotify_retry_handler))
             .route("/ca.crt", get(tls::ca_cert_handler))
             .route("/ws", get(ws::ws_handler))
             .fallback(static_handler)
@@ -588,6 +611,10 @@ impl axum::serve::Listener for TlsListener {
                         continue;
                     }
                 };
+                if crate::spotify::room::is_soloist(addr) {
+                    tracing::warn!("Web: refused a connection from Soloist");
+                    continue;
+                }
                 let acceptor = self.acceptor.current();
                 match acceptor.accept(stream).await {
                     Ok(tls) => return (tls, addr),
@@ -647,6 +674,11 @@ async fn run_http_portal(
         .route("/api/wifi/scan", get(api::wifi_scan_handler))
         .route("/api/reboot", post(api::reboot_handler))
         .route("/api/factory-reset", post(api::factory_reset_handler))
+        .route(
+            "/api/spotify",
+            post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
+        )
+        .route("/api/spotify/retry", post(api::spotify_retry_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))
         .route("/ws", get(ws::ws_handler))
         .fallback(portal_fallback)
@@ -714,11 +746,15 @@ async fn http_local_gate(
     next: axum::middleware::Next,
     https_port: u16,
 ) -> Response {
-    let local = req
+    let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        // No peer info — fail closed, upgrade to HTTPS.
-        .is_some_and(|ci| on_local_link(ci.0.ip()));
+        .map(|ci| ci.0);
+    // No peer info — fail closed, upgrade to HTTPS.
+    let local = peer.is_some_and(|p| on_local_link(p.ip()));
+    if local && peer.is_some_and(crate::spotify::room::is_soloist) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
     if local || req.uri().path() == "/ca.crt" {
         return next.run(req).await;
     }

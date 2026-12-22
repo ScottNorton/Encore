@@ -67,6 +67,14 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
+    // How far Spotify is set up and what it plays, or the page would stay empty
+    // until the next change.
+    if let Some(spotify) = &state.spotify {
+        for json in spotify.screen.greeting() {
+            let _ = socket.send(Message::Text(json.into())).await;
+        }
+    }
+
     loop {
         tokio::select! {
             // Forward ServerMsg broadcasts to this client (JSON text)

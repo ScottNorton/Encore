@@ -11,7 +11,7 @@ use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
 use tracing::{debug, info};
 
@@ -48,7 +48,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(1000 / FPS);
 const VOL_ARC_FRAMES: u32 = FPS as u32 * 2; // 2 seconds
 
 /// Default volume at startup (percent).
-const DEFAULT_VOLUME: u8 = 30;
+pub const DEFAULT_VOLUME: u8 = 30;
 
 /// Cache of stock .bin animation files (loaded once at startup).
 struct AnimationCache {
@@ -122,6 +122,7 @@ pub struct LedSubsystem {
     mcu: Arc<std::sync::Mutex<Mcu>>,
     ws_tx: Option<broadcast::Sender<String>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    volume_tx: Option<watch::Sender<u8>>,
     brightness: u8,
     volume: u8,
     vol_step: u8,
@@ -142,6 +143,7 @@ impl LedSubsystem {
             mcu,
             ws_tx: None,
             group_cmd_tx: None,
+            volume_tx: None,
             brightness: 100,
             volume: DEFAULT_VOLUME,
             vol_step: vol_step.clamp(1, 5),
@@ -157,6 +159,11 @@ impl LedSubsystem {
         self.group_cmd_tx = Some(tx);
     }
 
+    /// Set where the current volume is published, for whoever shares it.
+    pub fn set_volume_tx(&mut self, tx: watch::Sender<u8>) {
+        self.volume_tx = Some(tx);
+    }
+
     fn broadcast_led(&self, anim: &LedAnimation) {
         if let Some(ref tx) = self.ws_tx {
             let msg = ServerMsg::LedStateChanged(anim.clone());
@@ -167,6 +174,9 @@ impl LedSubsystem {
     }
 
     fn broadcast_volume(&self) {
+        if let Some(tx) = &self.volume_tx {
+            tx.send_replace(self.volume);
+        }
         if let Some(ref tx) = self.ws_tx {
             let msg = ServerMsg::VolumeChanged {
                 source: encore_common::protocol::SourceId::System,

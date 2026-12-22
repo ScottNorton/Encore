@@ -1577,9 +1577,47 @@ fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>
     Some((host, port, user, password))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMusicSource {
+    None,
+    Spotify,
+    Sendspin,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayPauseTarget {
+    Sendspin,
+    SpotifyAndGroup,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_play_pause_target(
+    sendspin_playing: bool,
+    spotify_active: bool,
+    sendspin_connected: bool,
+    spotify_enabled: bool,
+    last_playing: ActiveMusicSource,
+) -> PlayPauseTarget {
+    if sendspin_playing {
+        PlayPauseTarget::Sendspin
+    } else if spotify_active {
+        PlayPauseTarget::SpotifyAndGroup
+    } else if last_playing == ActiveMusicSource::Sendspin && sendspin_connected {
+        PlayPauseTarget::Sendspin
+    } else if last_playing == ActiveMusicSource::Spotify {
+        PlayPauseTarget::SpotifyAndGroup
+    } else if !spotify_enabled && sendspin_connected {
+        PlayPauseTarget::Sendspin
+    } else {
+        PlayPauseTarget::SpotifyAndGroup
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_ha_config;
+    use super::{parse_ha_config, select_play_pause_target, ActiveMusicSource, PlayPauseTarget};
 
     #[test]
     fn uses_dashboard_mqtt_settings_after_save() {
@@ -1662,43 +1700,5 @@ host = "legacy.example"
             select_play_pause_target(false, false, true, true, ActiveMusicSource::None),
             PlayPauseTarget::SpotifyAndGroup
         );
-    }
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveMusicSource {
-    None,
-    Spotify,
-    Sendspin,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlayPauseTarget {
-    Sendspin,
-    SpotifyAndGroup,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn select_play_pause_target(
-    sendspin_playing: bool,
-    spotify_active: bool,
-    sendspin_connected: bool,
-    spotify_enabled: bool,
-    last_playing: ActiveMusicSource,
-) -> PlayPauseTarget {
-    if sendspin_playing {
-        PlayPauseTarget::Sendspin
-    } else if spotify_active {
-        PlayPauseTarget::SpotifyAndGroup
-    } else if last_playing == ActiveMusicSource::Sendspin && sendspin_connected {
-        PlayPauseTarget::Sendspin
-    } else if last_playing == ActiveMusicSource::Spotify {
-        PlayPauseTarget::SpotifyAndGroup
-    } else if !spotify_enabled && sendspin_connected {
-        PlayPauseTarget::Sendspin
-    } else {
-        PlayPauseTarget::SpotifyAndGroup
     }
 }

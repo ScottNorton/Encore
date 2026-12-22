@@ -249,7 +249,15 @@ async fn main() -> anyhow::Result<()> {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
             ))
-            .unwrap_or_default();
+            .unwrap_or_else(|e| {
+                tracing::error!(
+                    "Config: /lsync/encore/config.toml can't be used, starting with the \
+                     default settings: {}. Fix the file and reboot. Saving settings before \
+                     that starts a new file and keeps this one as config.toml.bad.",
+                    e
+                );
+                Default::default()
+            });
             audio.apply_power_config(&cfg.audio);
             audio.apply_eq_config(&cfg.eq);
             audio.apply_drc_config(&cfg.drc);
@@ -364,26 +372,19 @@ async fn main() -> anyhow::Result<()> {
         mgr.start(Box::new(wdt));
 
         // ── Resolve group peer_id early (before mDNS starts advertising) ──
-        let group_peer_id = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            cfg.group.peer_id.clone().unwrap_or_else(|| {
-                let id = format!(
+        let group_peer_id = encore_common::config::EncoreConfigFile::ensure_peer_id(
+            std::path::Path::new("/lsync/encore/config.toml"),
+            || {
+                format!(
                     "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
                     rand_u32(),
                     rand_u16(),
                     rand_u16(),
                     rand_u16(),
                     rand_u48()
-                );
-                let mut save_cfg = cfg;
-                save_cfg.group.peer_id = Some(id.clone());
-                let _ = save_cfg.save(std::path::Path::new("/lsync/encore/config.toml"));
-                id
-            })
-        };
+                )
+            },
+        );
 
         // ── Network ──
         let (network_cmd_tx, network_cmd_rx) = mpsc::channel::<network::NetworkCmd>(32);

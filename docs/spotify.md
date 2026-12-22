@@ -39,6 +39,8 @@ speaker**. That deletes the key and the login from the speaker.
   but commands that come from the assistant within ten seconds after you spoke are ignored.
 - **Some controls may be missing.** Spotify decides what is possible, depending on the
   subscription and on what is playing.
+- **Update the apps too.** The desktop and mobile apps only show the setup if they are as new as the
+  speaker's software. The dashboard in the browser always is.
 - **Sound quality** is a setting of the Spotify app, under *Media quality*. **Even out loudness** is
   in the Spotify settings on the Stage.
 

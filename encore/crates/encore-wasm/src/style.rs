@@ -114,7 +114,7 @@ const CSS: &str = r#"
     --text-secondary: #5c5036;
     --text-tertiary: #7a6c4c;
     --text-muted: #7a6c4c;
-    --text-on-accent: #1c1509;
+    --text-on-accent: #fffaf0;
     --accent-active: #7d5d1e;
     --accent-glow: #c79a3a;
     --accent-soft: rgba(168,134,47,0.12);
@@ -156,7 +156,7 @@ const CSS: &str = r#"
         --text-secondary: #5c5036;
         --text-tertiary: #7a6c4c;
         --text-muted: #7a6c4c;
-        --text-on-accent: #1c1509;
+        --text-on-accent: #fffaf0;
         --accent-active: #7d5d1e;
         --accent-glow: #c79a3a;
         --accent-soft: rgba(168,134,47,0.12);
@@ -1876,7 +1876,7 @@ canvas {
     font-weight: 600;
     letter-spacing: 0.02em;
     background: var(--orange);
-    color: var(--text-on-accent);
+    color: #14110d; /* dark in both themes, because the orange is light in both */
     animation: reconnect-pulse 1.6s ease-in-out infinite;
 }
 @keyframes reconnect-pulse {
@@ -1892,3 +1892,51 @@ canvas {
     }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::CSS;
+    use crate::brand::palette;
+
+    /// How much lighter one colour is than another, as the accessibility guidelines (WCAG)
+    /// measure it. They ask for 4.5 for text.
+    fn contrast(a: &str, b: &str) -> f64 {
+        let brightness = |hex: &str| {
+            let part = |i| {
+                let v = u8::from_str_radix(&hex[i..i + 2], 16).unwrap() as f64 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(1) + 0.7152 * part(3) + 0.0722 * part(5)
+        };
+        let (a, b) = (brightness(a), brightness(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The values of a token, in the order in which the stylesheet sets them: for the dark theme,
+    /// for the light one, and for the light one if it comes from the system's settings.
+    fn token(name: &str) -> Vec<&'static str> {
+        let value = |line: &'static str| line.trim().strip_prefix(name)?.strip_prefix(':');
+        let all = CSS.lines().filter_map(value);
+        all.map(|v| v.trim().trim_end_matches(';')).collect()
+    }
+
+    #[test]
+    fn buttons_can_be_read_in_both_themes() {
+        assert_eq!(contrast("#000000", "#ffffff").round(), 21.0);
+        let texts = token("--text-on-accent");
+        let gold = [
+            palette::ACCENT,
+            palette::ACCENT_LIGHT,
+            palette::ACCENT_LIGHT,
+        ];
+        assert_eq!(texts.len(), gold.len(), "{texts:?}");
+        for (text, gold) in texts.iter().zip(gold) {
+            let found = contrast(text, gold);
+            assert!(found >= 4.5, "{text} on {gold} is only {found:.1}");
+        }
+    }
+}

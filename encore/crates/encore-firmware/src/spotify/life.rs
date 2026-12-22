@@ -31,7 +31,7 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::future::Future;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -140,6 +140,8 @@ pub struct SpotifySubsystem {
     saved_at: Option<Instant>,
     /// Failed attempts to sign in with the saved login, in a row.
     refused: u8,
+    /// Someone may be signed in, so what Soloist says can be about them.
+    in_use: bool,
     health: Option<Arc<SubsystemHealth>>,
 }
 
@@ -184,6 +186,7 @@ impl SpotifySubsystem {
             safe: Safe::open(Path::new(site.folder).join("login")),
             saved_at: None,
             refused: 0,
+            in_use: false,
             health: None,
         }
     }
@@ -273,10 +276,13 @@ impl SpotifySubsystem {
                 return Break::Trouble(Trouble::Other);
             }
         };
-        let end = match self.move_in(&room, shutdown).await {
+        let mut end = match self.move_in(&room, shutdown).await {
             Ok(tag) => self.keep_playing(&room, tag, shutdown).await,
             Err(b) => b,
         };
+        if room.was_breached() && end != Break::Shutdown {
+            end = Break::Trouble(Trouble::Other);
+        }
         self.close_down(room).await;
         end
     }
@@ -308,7 +314,9 @@ impl SpotifySubsystem {
         };
         self.show(Stage::Starting, None);
         // This writes as root, so it has to come before anything of Soloist's runs in there.
+        self.in_use = false;
         if let Some(login) = self.safe.login().cloned() {
+            self.in_use = login.may_have_account();
             let data = room.data();
             let restored = blocking(move || login.restore(&data, room::hand_over)).await;
             if let Err(e) = restored {
@@ -322,17 +330,18 @@ impl SpotifySubsystem {
             keeper::version(&at)
         });
         match self.during(shutdown, tried).await? {
-            Ok((Ended::Fine, version)) => {
-                let version = version.unwrap_or_default();
+            Ok(answer) if answer.end == Ended::Fine => {
+                let version = system::version(&answer.text).unwrap_or_default();
                 info!("Spotify: Soloist {version} is ready in RAM");
                 self.links.screen.setup(|s| s.version = version);
             }
-            Ok((Ended::Expired, _)) => {
+            Ok(answer) if answer.end == Ended::Expired => {
                 warn!("Spotify: Soloist says it has expired. Is the speaker's clock right?");
                 return Err(Break::Trouble(Trouble::Other));
             }
-            Ok((end, _)) => {
-                warn!("Spotify: Soloist can't run here. It ended {end}");
+            Ok(answer) => {
+                let (end, why) = (answer.end, answer.problem.unwrap_or_default());
+                warn!("Spotify: Soloist can't run here. It ended {end}. {why}");
                 return Err(Break::Trouble(Trouble::WontRun));
             }
             Err(e) => {
@@ -349,7 +358,11 @@ impl SpotifySubsystem {
             return Ok(());
         };
         let at = room.clone();
-        match blocking(move || keeper::store_key(&at, key.reveal())).await {
+        let stored = blocking(move || keeper::store_key(&at, key.reveal())).await;
+        if room.was_breached() {
+            return Err(Break::Trouble(Trouble::Other));
+        }
+        match stored {
             Ok(Ended::Fine) => {}
             Ok(end) => {
                 warn!("Spotify: Soloist didn't take the key. It ended {end}");
@@ -416,6 +429,9 @@ impl SpotifySubsystem {
             let at = room.clone();
             if !matches!(blocking(move || Ok(at.stop_all(PATIENCE))).await, Ok(true)) {
                 warn!("Spotify: Soloist can't be stopped");
+                return Break::Trouble(Trouble::Other);
+            }
+            if room.was_breached() {
                 return Break::Trouble(Trouble::Other);
             }
             match over {
@@ -543,7 +559,7 @@ impl SpotifySubsystem {
             "--integrator-name",
             "encore",
         ]);
-        let mut running = match command.and_then(Running::start) {
+        let mut running = match command.and_then(|c| Running::start(c, self.in_use)) {
             Ok(r) => r,
             Err(e) => return e.into(),
         };
@@ -606,6 +622,7 @@ impl SpotifySubsystem {
                         }
                         if !was && session.playback.is_signed_in() {
                             info!("Spotify: signed in");
+                            self.in_use = true;
                             running.notes().in_use = true;
                             self.refused = 0;
                             let recent = self.saved_at.map_or(Duration::ZERO, |t| {
@@ -665,18 +682,9 @@ impl SpotifySubsystem {
                     saving = None;
                     self.store(login, false);
                 }
-                _ = tick.tick() => {
-                    session.tick(&self.links);
-                    if room::trespasses(&session.own) {
-                        warn!("Spotify: Soloist reached for another part of the speaker");
-                        return Over::Break(Break::Trouble(Trouble::Other));
-                    }
-                }
+                _ = tick.tick() => session.tick(&self.links),
                 _ = check.tick() => {
                     self.beat();
-                    if let Ok(own) = room::own_addresses() {
-                        session.own = own;
-                    }
                     let free = free_memory();
                     if free < LEAST_MB {
                         warn!("Spotify: only {free} MB of memory is left, making room");
@@ -798,8 +806,6 @@ struct Session {
     /// How long there hasn't been one, not counting time without a network.
     without_door: Instant,
     interface: &'static CStr,
-    /// All of the speaker's own addresses.
-    own: Vec<Ipv4Addr>,
 }
 
 impl Session {
@@ -828,7 +834,6 @@ impl Session {
             door: None,
             without_door: now,
             interface,
-            own: room::own_addresses().unwrap_or_default(),
         };
         s.volume.repeat();
         s
@@ -994,9 +999,12 @@ fn free_memory() -> u64 {
 
 /// The speaker's own address on a network.
 fn address_on(interface: &CStr) -> Option<Ipv4Addr> {
-    let all = room::interfaces().ok()?;
-    let mut here = all.into_iter().filter(|(name, _)| **name == *interface);
-    here.next().map(|(_, address)| address)
+    let all = room::interfaces().ok()?.into_iter();
+    let mut here = all.filter(|(name, _)| **name == *interface);
+    here.find_map(|(_, address)| match address {
+        IpAddr::V4(address) => Some(address),
+        IpAddr::V6(_) => None,
+    })
 }
 
 /// Downloads and unpacks Soloist at the same time.
@@ -1020,7 +1028,7 @@ async fn fetch(room: Arc<Room>, screen: Arc<Screen>) -> Result<Option<String>, S
 }
 
 fn open_ports() -> Vec<u16> {
-    let tables = room::tcp_tables();
+    let tables = room::tcp_tables().unwrap_or_default();
     tables
         .iter()
         .flat_map(|table| system::listening_ports(table, UID))

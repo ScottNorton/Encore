@@ -54,7 +54,7 @@ The Stage says what is wrong and has a button for what you can do about it.
 | Can't reach Spotify | The download failed. The speaker tries again by itself. |
 | Spotify didn't accept the key | Generate a new key and enter it. An old key stops working when you replace it. |
 | Not enough memory | Something else needs the memory. Restart the speaker. |
-| Encore needs an update | Spotify's new player needs something this version of Encore doesn't have. |
+| Encore needs an update | Spotify's new player needs something this version of Encore doesn't have. The log says what. |
 | Spotify's player keeps stopping | It has stopped six times in a row. The log has its last words. |
 | Not part of this build | Encore was built with `SKIP_SPOTIFY=1`. |
 
@@ -99,9 +99,10 @@ everything else on the speaker runs as root. So Encore trusts it with as little 
 - It can't see or touch other processes, and gets no open files from Encore.
 - Its processes, open files and folders have limits. Encore ends it when the speaker gets short of
   memory, and if the memory runs out all at once, it is the first to go.
-- It can't use the dashboard's API, which trusts everyone on the home network. Nothing can keep it
-  from connecting to other services on the speaker, such as SSH, but Encore looks for that ten
-  times a second and ends the player when it finds it.
+- It can't use the dashboard's API, which trusts everyone on the home network.
+- Nothing can keep it from connecting to other services on the speaker, such as SSH, whose password
+  is public. But a guard looks for that ten times a second for as long as the player's folder
+  exists, and ends the player at once.
 - Ending it ends every process of its user at the same moment, whatever they do to hide.
 - Its own messages only reach the log when they are about a problem, without anything in quotes,
   and not more than a dozen in five minutes. Once someone has signed in, only known technical words

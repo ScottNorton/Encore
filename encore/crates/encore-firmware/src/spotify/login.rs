@@ -140,6 +140,11 @@ impl Login {
         self.files.is_empty() && self.new_key.is_none()
     }
 
+    /// Whether someone may have signed in with it. A new key alone says nothing about anyone.
+    pub fn may_have_account(&self) -> bool {
+        !self.files.is_empty()
+    }
+
     /// Puts the files back, passing every new file and folder to `hand_over`. This runs as root,
     /// so it has to come before Soloist can do anything in the folder. If a link is there all the
     /// same, it leads nowhere, because every folder on the way is opened itself and held open.

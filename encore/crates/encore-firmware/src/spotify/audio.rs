@@ -392,7 +392,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             pa_threaded_mainloop_lock(m);
-            let t = *pa_stream_get_timing_info(s);
+            let t = pa_stream_get_timing_info(s).as_ref().unwrap();
             assert_eq!((t.read_index, t.write_index), (480_008, 480_008));
             pa_stream_disconnect(s);
             pa_stream_unref(s);

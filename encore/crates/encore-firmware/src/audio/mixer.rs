@@ -103,7 +103,9 @@ impl MixerSlot {
         // after half a day of sound, and one that was left behind would then lie ahead again.
         let d = self.discard_to.load(Ordering::Relaxed);
         if (r.wrapping_sub(d) as isize) > 0 {
-            self.discard_to.store(r, Ordering::Release);
+            // Unless someone else has just discarded what is queued.
+            let (done, failed) = (Ordering::Release, Ordering::Relaxed);
+            let _ = self.discard_to.compare_exchange(d, r, done, failed);
         }
 
         let buf = unsafe { &mut *self.buf.get() };

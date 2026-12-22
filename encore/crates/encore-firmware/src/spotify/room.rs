@@ -18,11 +18,14 @@ use super::{archive, system};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{fchown, symlink, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Soloist's user and group. Nothing else on the speaker uses this number.
@@ -48,8 +51,12 @@ const MOST_INODES: u32 = 2048;
 const LOADER: &str = "/rt/ld-linux-armhf.so.3";
 const PROGRAM: &str = "bin/soloist";
 
+/// How often the guard looks. Logging in over SSH takes longer than this.
+const GLANCE: Duration = Duration::from_millis(100);
+
 pub struct Room {
     dir: PathBuf,
+    guard: Guard,
 }
 
 fn check(what: &str, result: libc::c_int) -> io::Result<()> {
@@ -80,6 +87,7 @@ impl Room {
     pub fn new(dir: &Path) -> io::Result<Room> {
         let room = Room {
             dir: dir.to_path_buf(),
+            guard: Guard::start()?,
         };
         if !room.clear() {
             return Err(io::Error::other("an earlier Soloist can't be stopped"));
@@ -245,28 +253,44 @@ impl Room {
         Ok(c)
     }
 
+    /// Whether Soloist has reached for something else on this speaker. It has been stopped then,
+    /// and shouldn't be started again.
+    pub fn was_breached(&self) -> bool {
+        self.guard.watch.caught.load(Ordering::Acquire)
+    }
+
     /// Stops everything Soloist's user is running, by asking first if there is any patience.
     /// Returns whether all of it is gone.
     pub fn stop_all(&self, patience: Duration) -> bool {
-        let wait = |time: Duration| {
+        let gone_within = |time: Duration| {
             let until = Instant::now() + time;
-            while !processes().is_empty() && Instant::now() < until {
+            loop {
+                // If this can't be told, something may be left.
+                if processes().is_ok_and(|all| all.is_empty()) {
+                    return true;
+                }
+                if Instant::now() >= until {
+                    return false;
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        if !patience.is_zero() && !processes().is_empty() {
+        if !patience.is_zero() {
             // Soloist ignores the usual signal for this.
             let _ = signal_all(libc::SIGINT);
-            wait(patience);
+            gone_within(patience);
         }
+        // Even if nothing is in sight, because a program that keeps replacing itself can slip
+        // through a look around. It can't slip through this.
+        let mut problem = None;
         for _ in 0..30 {
-            if processes().is_empty() {
+            problem = signal_all(libc::SIGKILL).err();
+            if gone_within(Duration::from_millis(100)) && problem.is_none() {
                 return true;
             }
-            if let Err(e) = signal_all(libc::SIGKILL) {
-                tracing::warn!("Spotify: Soloist can't be stopped: {e}");
-            }
-            wait(Duration::from_millis(100));
+        }
+        if let Some(e) = problem {
+            tracing::warn!("Spotify: nothing can be stopped: {e}");
         }
         false
     }
@@ -296,41 +320,103 @@ pub fn hand_over(file: &fs::File) -> io::Result<()> {
     fchown(file, Some(UID), Some(UID))
 }
 
+/// Watches Soloist for as long as its room exists. Connections to other parts of this speaker
+/// can't be prevented, and everyone knows the SSH password. But they can be noticed and cut off
+/// before they are of any use. This has a thread of its own, so that nothing can hold it up.
+struct Guard {
+    watch: Arc<Watch>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Watch {
+    over: AtomicBool,
+    caught: AtomicBool,
+}
+
+impl Guard {
+    fn start() -> io::Result<Guard> {
+        let watch = Arc::new(Watch::default());
+        let mine = watch.clone();
+        let thread = std::thread::Builder::new()
+            .name("spotify-guard".into())
+            .spawn(move || mine.keep())?;
+        Ok(Guard {
+            watch,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.watch.over.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Watch {
+    fn keep(&self) {
+        let (mut ours, mut round, mut blind) = (Vec::new(), 0, 0);
+        while !self.over.load(Ordering::Acquire) {
+            // They change with the network, which is seldom.
+            if round % 10 == 0 {
+                ours = own_addresses().unwrap_or(ours);
+            }
+            round += 1;
+            let breach = match tcp_tables() {
+                Ok(tables) => {
+                    blind = 0;
+                    system::trespasses(&tables, UID, |address| is_own(address, &ours))
+                }
+                // It mustn't stay out of sight for long.
+                Err(_) => {
+                    blind += 1;
+                    blind > 10
+                }
+            };
+            if breach {
+                let stopped = signal_all(libc::SIGKILL);
+                if !self.caught.swap(true, Ordering::AcqRel) {
+                    let how = if stopped.is_ok() { "stopped" } else { "found" };
+                    tracing::warn!("Spotify: {how} Soloist reaching for the rest of the speaker");
+                }
+            }
+            std::thread::park_timeout(GLANCE);
+        }
+    }
+}
+
 /// Whether to let a connection to one of Encore's own servers in. Soloist has no business there,
 /// and the dashboard trusts everyone who can reach it. Connections from the network are fine. One
 /// from this speaker has to belong to a program that isn't Soloist, beyond doubt.
 pub fn is_welcome(peer: SocketAddr) -> bool {
     match own_addresses() {
         Ok(ours) if !is_own(peer.ip(), &ours) => true,
-        Ok(_) => system::made_by_another(&tcp_tables(), peer, UID),
+        Ok(_) => tcp_tables().is_ok_and(|all| system::made_by_another(&all, peer, UID)),
         Err(_) => false,
     }
 }
 
-/// Whether Soloist is trying to get at something else on this speaker, such as SSH, whose
-/// password everyone knows.
-pub fn trespasses(ours: &[Ipv4Addr]) -> bool {
-    let here = |address| is_own(address, ours);
-    tcp_tables()
-        .iter()
-        .any(|table| system::trespasses(table, UID, here))
+fn is_own(address: IpAddr, ours: &[IpAddr]) -> bool {
+    let address = address.to_canonical();
+    address.is_loopback() || address.is_unspecified() || ours.contains(&address)
 }
 
-fn is_own(address: IpAddr, ours: &[Ipv4Addr]) -> bool {
-    match address.to_canonical() {
-        IpAddr::V4(a) => a.is_loopback() || a.is_unspecified() || ours.contains(&a),
-        // Encore's servers don't use it, but others on the speaker may.
-        IpAddr::V6(a) => a.is_loopback() || a.is_unspecified(),
-    }
-}
-
-/// The kernel's lists of connections. A list that can't be read is empty.
-pub fn tcp_tables() -> [String; 2] {
-    ["/proc/net/tcp", "/proc/net/tcp6"].map(|t| fs::read_to_string(t).unwrap_or_default())
+/// The kernel's lists of connections, for IPv4 and IPv6. The second is empty without IPv6.
+pub fn tcp_tables() -> io::Result<[String; 2]> {
+    let read = |list| match fs::read_to_string(list) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    };
+    Ok([read("/proc/net/tcp")?, read("/proc/net/tcp6")?])
 }
 
 /// The addresses of this speaker, by network interface.
-pub fn interfaces() -> io::Result<Vec<(CString, Ipv4Addr)>> {
+pub fn interfaces() -> io::Result<Vec<(CString, IpAddr)>> {
     let mut list = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
         return Err(io::Error::last_os_error());
@@ -338,36 +424,48 @@ pub fn interfaces() -> io::Result<Vec<(CString, Ipv4Addr)>> {
     let (mut found, mut at) = (Vec::new(), list);
     while let Some(i) = unsafe { at.as_ref() } {
         at = i.ifa_next;
-        if !i.ifa_addr.is_null() && unsafe { (*i.ifa_addr).sa_family } as i32 == libc::AF_INET {
-            let address = unsafe { (*i.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr };
+        // The family says what the pointer really leads to.
+        let family = unsafe { i.ifa_addr.as_ref() }.map(|a| a.sa_family as libc::c_int);
+        let address = match family {
+            Some(libc::AF_INET) => unsafe { i.ifa_addr.cast::<libc::sockaddr_in>().as_ref() }
+                .map(|a| IpAddr::from(a.sin_addr.s_addr.to_ne_bytes())),
+            Some(libc::AF_INET6) => unsafe { i.ifa_addr.cast::<libc::sockaddr_in6>().as_ref() }
+                .map(|a| IpAddr::from(a.sin6_addr.s6_addr)),
+            _ => None,
+        };
+        if let Some(address) = address {
             let name = unsafe { CStr::from_ptr(i.ifa_name) }.to_owned();
-            found.push((name, Ipv4Addr::from(u32::from_be(address))));
+            found.push((name, address));
         }
     }
     unsafe { libc::freeifaddrs(list) };
     Ok(found)
 }
 
-pub fn own_addresses() -> io::Result<Vec<Ipv4Addr>> {
-    Ok(interfaces()?
-        .into_iter()
-        .map(|(_, address)| address)
-        .collect())
+fn own_addresses() -> io::Result<Vec<IpAddr>> {
+    let all = interfaces()?.into_iter();
+    Ok(all.map(|(_, address)| address).collect())
 }
 
-/// Every live process of Soloist's user.
-pub fn processes() -> Vec<libc::pid_t> {
-    let Ok(all) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    all.flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse().ok())
-        .filter(|pid| {
-            // As bytes, because a process can give itself a name that isn't text.
-            let status = fs::read(format!("/proc/{pid}/status")).unwrap_or_default();
-            system::owner(&String::from_utf8_lossy(&status)) == Some(UID)
-        })
-        .collect()
+/// Every live process of Soloist's user that is in sight. An error means that this can't be told.
+pub fn processes() -> io::Result<Vec<libc::pid_t>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        // As bytes, because a process can give itself a name that isn't text.
+        match fs::read(format!("/proc/{pid}/status")) {
+            Ok(status) if system::owner(&String::from_utf8_lossy(&status)) == Some(UID) => {
+                found.push(pid);
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {} // ended
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
 }
 
 /// Sends a signal to all of Soloist's processes at the same moment. The kernel picks them, so
@@ -393,7 +491,11 @@ fn signal_all(signal: libc::c_int) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::EPERM))
     };
     unsafe { stopper.pre_exec(work) };
-    stopper.spawn()?.wait().map(|_| ())
+    if stopper.spawn()?.wait()?.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the signal wasn't sent"))
+    }
 }
 
 fn done(r: libc::c_int) -> io::Result<()> {
@@ -615,7 +717,7 @@ pub mod tests {
             .spawn()
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(processes().len(), 1);
+        assert_eq!(processes().unwrap().len(), 1);
         let waiter = std::thread::spawn(move || stubborn.wait().unwrap());
         room.stop_all(Duration::from_millis(300));
         let end = waiter.join().unwrap();

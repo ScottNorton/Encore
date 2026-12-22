@@ -61,17 +61,22 @@ pub fn made_by_another(tables: &[String], peer: SocketAddr, uid: u32) -> bool {
     found.peek().is_some() && found.all(|s| s.owner.is_some_and(|owner| owner != uid))
 }
 
-/// Whether `uid` is connecting to something else that runs on this speaker, such as SSH. `ours`
-/// says which addresses are the speaker's own.
-pub fn trespasses(table: &str, uid: u32, ours: impl Fn(IpAddr) -> bool) -> bool {
+/// Whether `uid` is connecting to something else that runs on this speaker, such as SSH, or has
+/// opened far more connections than a player needs. `ours` says which addresses are the speaker's
+/// own.
+pub fn trespasses(tables: &[String], uid: u32, ours: impl Fn(IpAddr) -> bool) -> bool {
     const DNS: u16 = 53;
-    let doors: Vec<u16> = sockets(table)
+    const MOST: usize = 500;
+    // From all tables together: an IPv6 socket can lead to an IPv4 service, and the reverse.
+    let all = || tables.iter().flat_map(|t| sockets(t));
+    let doors: Vec<u16> = all()
         .filter(|s| s.listens && s.owner != Some(uid))
         .map(|s| s.local.1)
         .filter(|port| *port != DNS)
         .collect();
-    let mut made = sockets(table).filter(|s| !s.listens && s.owner == Some(uid));
-    made.any(|s| ours(s.remote.0) && doors.contains(&s.remote.1))
+    let made = all().filter(|s| !s.listens && s.owner == Some(uid));
+    let mut made = made.enumerate();
+    made.any(|(i, s)| i >= MOST || ours(s.remote.0) && doors.contains(&s.remote.1))
 }
 
 /// Memory that can still be used, in MB, from `/proc/meminfo`.
@@ -366,32 +371,44 @@ mod tests {
 
     #[test]
     fn reaching_for_other_parts_of_the_speaker_is_noticed() {
-        let ours = |a: IpAddr| a.is_loopback() || a.to_string() == "10.0.2.15";
-        let line = |to: &str, uid: u32| {
-            format!("{TCP}   9: 0100007F:D000 {to} 02 00000000:00000000 00:00000000 00000000 {uid} 0 99 1 0 100 0 0 10 0\n")
+        let ours = |a: IpAddr| {
+            let a = a.to_canonical();
+            a.is_loopback() || ["10.0.2.15", "fe80::1"].contains(&a.to_string().as_str())
         };
-        assert!(!trespasses(TCP, 5317, ours), "443 isn't open here");
-        assert!(trespasses(&line("0100007F:0016", 5317), 5317, ours), "SSH");
-        assert!(
-            trespasses(&line("0F02000A:0016", 5317), 5317, ours),
-            "at the other address"
-        );
-        assert!(
-            !trespasses(&line("0100007F:0016", 0), 5317, ours),
-            "someone else may"
-        );
-        assert!(
-            !trespasses(&line("08080808:0016", 5317), 5317, ours),
-            "not here"
-        );
-        assert!(
-            !trespasses(&line("0100007F:0035", 5317), 5317, ours),
-            "asking for a name"
-        );
-        assert!(
-            !trespasses(&line("0100007F:B000", 5317), 5317, ours),
-            "its own port"
-        );
+        let line = |from: &str, to: &str, uid: u32| {
+            format!("   9: {from} {to} 02 00000000:00000000 00:00000000 00000000 {uid} 0 99 1 0 100 0 0 10 0\n")
+        };
+        let to = |to: &str, uid| {
+            [
+                TCP.to_string() + &line("0100007F:D000", to, uid),
+                String::new(),
+            ]
+        };
+        let caught = |tables: &[String]| trespasses(tables, 5317, ours);
+        assert!(!caught(&[TCP.to_string()]), "443 isn't open here");
+        assert!(caught(&to("0100007F:0016", 5317)), "SSH");
+        assert!(caught(&to("0F02000A:0016", 5317)), "at the other address");
+        assert!(!caught(&to("0100007F:0016", 0)), "someone else may");
+        assert!(!caught(&to("08080808:0016", 5317)), "not here");
+        assert!(!caught(&to("0100007F:0035", 5317)), "asking for a name");
+        assert!(!caught(&to("0100007F:B000", 5317)), "its own port");
+
+        // The service is in one table and the connection in the other.
+        let mapped = "0000000000000000FFFF00000100007F";
+        let six = |to: &str| "h\n".to_string() + &line(&format!("{mapped}:D000"), to, 5317);
+        assert!(caught(&[TCP.to_string(), six(&format!("{mapped}:0016"))]));
+        assert!(!caught(&[TCP.to_string(), six(&format!("{mapped}:0017"))]));
+        assert!(caught(&[
+            TCP.to_string(),
+            six("000080FE000000000000000001000000:0016")
+        ]));
+        assert!(!caught(&[
+            TCP.to_string(),
+            six("B80D0120000000000000000001000000:0016")
+        ]));
+
+        let many = |n| "h\n".to_string() + &line("0F02000A:D000", "08080808:01BB", 5317).repeat(n);
+        assert!(!caught(&[many(500)]) && caught(&[many(501)]));
     }
 
     #[test]

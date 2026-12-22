@@ -253,7 +253,7 @@ impl Player {
 
     fn indexes(&self, s: *mut pa_stream) -> (i64, i64) {
         self.locked(|| unsafe {
-            let t = &*pa_stream_get_timing_info(s);
+            let t = pa_stream_get_timing_info(s).as_ref().unwrap();
             (t.write_index, t.read_index)
         })
     }
@@ -532,7 +532,7 @@ fn the_loop_serves_events_of_the_programs_own() {
     unsafe {
         let m = pa_threaded_mainloop_new();
         let api = pa_threaded_mainloop_get_api(m);
-        let a = &*api;
+        let a = api.as_ref().unwrap();
         let (mut out, into) = UnixStream::pair().unwrap();
         let mut soon = timeval::now();
         soon.tv_usec += 20_000;
@@ -593,7 +593,7 @@ fn the_position_does_not_jump_after_a_pause() {
     assert_eq!(e.next(), Got::Cork(false));
     // Programs add the time since then to the position while the stream plays.
     let age = p.locked(|| unsafe {
-        let t = &*pa_stream_get_timing_info(s);
+        let t = pa_stream_get_timing_info(s).as_ref().unwrap();
         let mut now: timeval = std::mem::zeroed();
         pa_gettimeofday(&mut now);
         now.micros() - t.timestamp.micros()

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -103,10 +104,15 @@ impl Running {
     /// Starts the program on a thread of its own, which stays until the program has ended. The
     /// kernel ends the program together with the thread that started it, so that thread must not
     /// be one that comes and goes.
-    pub fn start(mut command: Command) -> io::Result<Running> {
-        let (started, start) = std::sync::mpsc::channel();
+    ///
+    /// `in_use` says whether someone may be signed in from the start.
+    pub fn start(mut command: Command, in_use: bool) -> io::Result<Running> {
+        let (started, start) = channel();
         let (tell, ended) = watch::channel(None);
-        let notes = Arc::new(Mutex::new(Notes::default()));
+        let notes = Arc::new(Mutex::new(Notes {
+            in_use,
+            ..Notes::default()
+        }));
         let (out_notes, err_notes) = (notes.clone(), notes.clone());
         std::thread::Builder::new()
             .name("spotify-keeper".into())
@@ -161,31 +167,24 @@ impl Running {
     }
 }
 
-/// Runs a program to its end and returns the first thing it said. Blocks, for at most `limit`.
-pub fn ask(
-    mut command: Command,
-    input: Option<&[u8]>,
-    limit: Duration,
-) -> io::Result<(Ended, String)> {
+/// What came of a short run.
+pub struct Answer {
+    pub end: Ended,
+    /// The first thing it said.
+    pub text: String,
+    /// What it complained about first, without anything private.
+    pub problem: Option<String>,
+}
+
+/// Runs a program to its end. Blocks, for at most `limit`.
+pub fn ask(mut command: Command, input: Option<&[u8]>, limit: Duration) -> io::Result<Answer> {
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
     let mut child = command.spawn()?;
     let until = Instant::now() + limit;
-    // These threads end when nobody holds the other end any more. That may be long after the
-    // program itself has ended, so nothing here waits for them without a limit.
-    let (tell, heard) = std::sync::mpsc::channel();
-    if let Some(mut from) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = from.by_ref().take(4096).read_to_end(&mut text);
-            let _ = tell.send(String::from_utf8_lossy(&text).into_owned());
-            let _ = io::copy(&mut from, &mut io::sink());
-        });
-    }
-    if let Some(mut errors) = child.stderr.take() {
-        std::thread::spawn(move || io::copy(&mut errors, &mut io::sink()));
-    }
+    let answer = child.stdout.take().map(first_words);
+    let errors = child.stderr.take().map(first_words);
     if let (Some(input), Some(mut to)) = (input, child.stdin.take()) {
         // It may end without reading, which its exit code explains better than a broken pipe.
         let _ = to.write_all(input).and_then(|()| to.write_all(b"\n"));
@@ -201,23 +200,55 @@ pub fn ask(
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    let left = until.saturating_duration_since(Instant::now());
-    let text = heard.recv_timeout(left).unwrap_or_default();
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty());
-    Ok((Ended::from(status), first.unwrap_or_default().to_string()))
+    let hear = |words: Option<Receiver<String>>| {
+        let left = until.saturating_duration_since(Instant::now());
+        words.and_then(|w| w.recv_timeout(left).ok())
+    };
+    let (answer, errors) = (hear(answer).unwrap_or_default(), hear(errors));
+    let errors = errors.unwrap_or_default();
+    let said = |text: &'_ str| {
+        text.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    let problem = errors
+        .lines()
+        .map(str::trim)
+        .find(|l| system::is_problem(l));
+    Ok(Answer {
+        end: Ended::from(status),
+        text: said(&answer).unwrap_or_default(),
+        problem: problem
+            .map(str::to_string)
+            .or_else(|| said(&errors))
+            .map(|l| system::redact(&l)),
+    })
+}
+
+/// The beginning of a program's output, as soon as all of it is there. The thread for this ends
+/// when nobody holds the other end any more. That may be long after the program itself has ended,
+/// so don't wait for it without a limit.
+fn first_words(mut from: impl Read + Send + 'static) -> Receiver<String> {
+    let (tell, heard) = channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = from.by_ref().take(4096).read_to_end(&mut text);
+        let _ = tell.send(String::from_utf8_lossy(&text).into_owned());
+        let _ = io::copy(&mut from, &mut io::sink());
+    });
+    heard
 }
 
 /// Which version is this, and does it run here at all?
-pub fn version(room: &Room) -> io::Result<(Ended, Option<String>)> {
-    let (end, line) = ask(room.soloist(&["--version"])?, None, Duration::from_secs(30))?;
-    Ok((end, system::version(&line)))
+pub fn version(room: &Room) -> io::Result<Answer> {
+    ask(room.soloist(&["--version"])?, None, Duration::from_secs(30))
 }
 
 /// Has Soloist store a key in its own folder. This way it never shows up in a list of processes.
 pub fn store_key(room: &Room, key: &str) -> io::Result<Ended> {
     let command = room.soloist(&["setup-api-key", "--data-dir", "/rw/data"])?;
-    let (end, _) = ask(command, Some(key.as_bytes()), Duration::from_secs(30))?;
-    Ok(end)
+    Ok(ask(command, Some(key.as_bytes()), Duration::from_secs(30))?.end)
 }
 
 #[cfg(test)]
@@ -235,10 +266,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_end_and_the_last_words_are_noticed() {
-        let mut r = Running::start(shell(
-            "echo now playing Secret Song; echo 'failed: \"Secret Song\"'; \
+        let mut r = Running::start(
+            shell(
+                "echo now playing Secret Song; echo 'failed: \"Secret Song\"'; \
              echo 'error: check your API key' >&2; exit 3",
-        ))
+            ),
+            false,
+        )
         .unwrap();
         assert_eq!(r.ended().await, Ended::Code(3));
         assert_eq!(r.has_ended(), Some(Ended::Code(3)));
@@ -252,17 +286,18 @@ mod tests {
             ("exit 10", Ended::Expired),
             ("kill -9 $$", Ended::Signal(9)),
         ] {
-            let mut r = Running::start(shell(script)).unwrap();
+            let mut r = Running::start(shell(script), false).unwrap();
             assert_eq!(r.ended().await, end, "{script}");
         }
-        assert!(Running::start(Command::new("/no/such/program")).is_err());
+        assert!(Running::start(Command::new("/no/such/program"), false).is_err());
     }
 
     #[tokio::test]
     async fn a_talkative_program_is_not_held_up() {
-        let mut r = Running::start(shell(
-            "i=0; while [ $i -lt 20000 ]; do echo \"error $i\"; i=$((i+1)); done",
-        ))
+        let mut r = Running::start(
+            shell("i=0; while [ $i -lt 20000 ]; do echo \"error $i\"; i=$((i+1)); done"),
+            false,
+        )
         .unwrap();
         let end = tokio::time::timeout(Duration::from_secs(20), r.ended()).await;
         assert_eq!(end.unwrap(), Ended::Fine);
@@ -273,18 +308,45 @@ mod tests {
     fn questions_are_answered_or_given_up() {
         let limit = Duration::from_secs(10);
         let echo = shell("read -r k; echo; echo \"  got $k\"; echo more; exit 1");
-        let (end, line) = ask(echo, Some(b"it"), limit).unwrap();
-        assert_eq!((end, line.as_str()), (Ended::Code(1), "got it"));
+        let a = ask(echo, Some(b"it"), limit).unwrap();
+        assert_eq!((a.end, a.text.as_str()), (Ended::Code(1), "got it"));
+        assert_eq!(a.problem, None);
         // One that doesn't listen.
-        let (end, _) = ask(shell("exit 0"), Some(&[b'x'; 100_000]), limit).unwrap();
-        assert_eq!(end, Ended::Fine);
+        let a = ask(shell("exit 0"), Some(&[b'x'; 100_000]), limit).unwrap();
+        assert_eq!(a.end, Ended::Fine);
         let slow = ask(shell("exec sleep 30"), None, Duration::from_millis(200));
-        assert_eq!(slow.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(slow.err().unwrap().kind(), io::ErrorKind::TimedOut);
         // One that leaves a child behind, which keeps the output open.
         let (start, short) = (Instant::now(), Duration::from_millis(500));
-        let (end, _) = ask(shell("echo hi; sleep 5 & exit 0"), None, short).unwrap();
-        assert_eq!(end, Ended::Fine);
+        let a = ask(shell("echo hi; sleep 5 & exit 0"), None, short).unwrap();
+        assert_eq!(a.end, Ended::Fine);
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_says_why() {
+        // What the loader says when something is missing. It's the first thing to know then.
+        let a = ask(
+            shell(
+                "echo hello >&2; echo \"/bin/soloist: /rt/libc.so.6: version \\`GLIBC_2.43' \
+                 not found (required by /bin/soloist)\" >&2; exit 1",
+            ),
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(a.end, Ended::Code(1));
+        let problem = a.problem.unwrap();
+        assert!(
+            problem.contains("GLIBC_2.43") && problem.contains("not found"),
+            "{problem}"
+        );
+        let other = ask(
+            shell("echo Killed >&2; exit 2"),
+            None,
+            Duration::from_secs(10),
+        );
+        assert_eq!(other.unwrap().problem.as_deref(), Some("Killed"));
     }
 
     #[test]

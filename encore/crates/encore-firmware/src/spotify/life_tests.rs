@@ -275,7 +275,7 @@ impl House {
         let ended = timeout(Duration::from_secs(5), self.life).await;
         ended.expect("doesn't stop in time").unwrap();
         self.quiet.store(true, SeqCst);
-        assert!(!Path::new(self.site.room).exists() && processes().is_empty());
+        assert!(!Path::new(self.site.room).exists() && processes().unwrap().is_empty());
         self.site
     }
 }
@@ -392,8 +392,9 @@ async fn from_a_key_to_music_and_out_again() {
     assert!(h.phone.try_recv().is_err());
 
     // Soloist dies.
-    assert_eq!(processes().len(), 1);
-    unsafe { libc::kill(processes()[0], libc::SIGKILL) };
+    let running = processes().unwrap();
+    assert_eq!(running.len(), 1);
+    unsafe { libc::kill(running[0], libc::SIGKILL) };
     until("it is gone from the app", 10, || {
         matches!(h.network.try_recv(), Ok(NetworkCmd::SetSpotifyDoor(None))).then_some(())
     })
@@ -447,7 +448,7 @@ async fn from_a_key_to_music_and_out_again() {
     super::super::publish_settings(&h.settings, &h.config);
     h.stage(Stage::Off, None).await;
     until("nothing is left of it", 10, || {
-        (!Path::new(h.site.room).exists() && processes().is_empty()).then_some(())
+        (!Path::new(h.site.room).exists() && processes().unwrap().is_empty()).then_some(())
     })
     .await;
     h.config.spotify.enabled = true;
@@ -489,7 +490,7 @@ async fn whatever_goes_wrong_has_a_way_out() {
     let door = h.announced("Encore").await;
     choose_speaker(door);
     h.stage(Stage::Stopped, Some(Trouble::Key)).await;
-    assert!(processes().is_empty());
+    assert!(processes().unwrap().is_empty());
     h.use_key("spak_good").await;
     h.stage(Stage::Ready, None).await;
     assert_eq!(FETCHED.load(SeqCst), fetched, "only the key was wrong");
@@ -542,24 +543,32 @@ async fn a_hostile_player_gets_nowhere() {
     h.door = None;
     h.use_key("spak_good").await;
     h.announced("Encore").await;
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(anyone(), 1, "only the new one is left");
+    // One look isn't enough to see something that keeps changing its number.
+    for _ in 0..100 {
+        assert_eq!(anyone(), 1, "only the new one is left");
+        sleep(Duration::from_millis(5)).await;
+    }
 
-    // It tries to get into something else that runs on this speaker.
-    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = service.local_addr().unwrap().port();
-    let visitor = std::thread::spawn(move || {
-        let (link, from) = service.accept().unwrap();
-        let welcome = room::is_welcome(from);
-        // Like any service, it goes on listening.
-        (service, link, from, welcome)
-    });
-    h.use_key(&format!("spak_burglar_{port}")).await;
-    h.stage(Stage::Stopped, Some(Trouble::Other)).await;
-    assert_eq!(anyone(), 0);
-    let (_service, _link, from, welcome) = visitor.join().unwrap();
-    assert!(!welcome, "Encore's own servers would have turned it away");
-    assert!(!room::is_welcome(from), "and still do when it is gone");
+    // It tries to get into something else that runs on this speaker, and ignores being asked to
+    // stop. Once while it plays, and once before Encore even has a connection to it.
+    for how in ["spak_burglar", "spak_early_burglar"] {
+        let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = service.local_addr().unwrap().port();
+        let visitor = std::thread::spawn(move || {
+            let (mut link, from) = service.accept().unwrap();
+            let (since, welcome) = (Instant::now(), room::is_welcome(from));
+            // Like any service, it goes on listening.
+            let _ = link.read(&mut [0]);
+            (service, from, welcome, since.elapsed())
+        });
+        h.use_key(&format!("{how}_{port}")).await;
+        h.stage(Stage::Stopped, Some(Trouble::Other)).await;
+        assert_eq!(anyone(), 0);
+        let (_service, from, welcome, stayed) = visitor.join().unwrap();
+        assert!(!welcome, "Encore's own servers would have turned it away");
+        assert!(!room::is_welcome(from), "and still do when it is gone");
+        assert!(stayed < Duration::from_secs(1), "{how} had {stayed:?}");
+    }
 
     // Everyone else may come in, from here and from outside.
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -108,11 +108,14 @@ mod linux {
             key => {
                 if let Some(port) = key.strip_prefix("spak_burglar_") {
                     let port: u16 = port.parse().unwrap();
-                    std::thread::spawn(move || loop {
+                    std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(1500));
-                        let _open = TcpStream::connect(("127.0.0.1", port));
-                        std::thread::sleep(Duration::from_secs(60));
+                        break_in("127.0.0.1", port);
                     });
+                }
+                if let Some(port) = key.strip_prefix("spak_early_burglar_") {
+                    // Before anyone has a connection to it, and by a detour.
+                    break_in("::ffff:127.0.0.1", port.parse().unwrap());
                 }
             }
         }
@@ -144,10 +147,27 @@ mod linux {
         unsafe { play(&shared) }
     }
 
+    /// Connects to something else on the speaker, and doesn't go when asked to.
+    fn break_in(address: &str, port: u16) {
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let _open = TcpStream::connect((address, port));
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
     /// Leaves processes behind that are hard to find and to catch: they aren't children any more,
     /// have a name that isn't text, look dead because their first thread has ended, keep the
     /// output open, and are replaced all the time.
     unsafe fn haunt() {
+        if libc::fork() == 0 {
+            // A torch that is passed on: never the same process for longer than a moment.
+            libc::setsid();
+            loop {
+                if libc::fork() != 0 {
+                    libc::_exit(0);
+                }
+                libc::usleep(300);
+            }
+        }
         if libc::fork() != 0 {
             return;
         }

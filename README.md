@@ -328,6 +328,17 @@ Thanks to [coggy9](https://github.com/coggy9)'s
 groundwork, and to Harman for publishing the GPL kernel source, which made serious firmware
 work on this device possible.
 
+Thanks to everyone who has sent in fixes and features:
+
+- [SoyG](https://github.com/SoyG): Bluetooth sound over SBC, Wi-Fi at boot, and Home Assistant
+  settings that survive a restart
+- [Coasterfreak212](https://github.com/Coasterfreak212): live Health and Logs pages, the version
+  check before an update, and the smooth volume ring
+- [sp45m](https://github.com/sp45m): the firmware update page, and Wi-Fi at boot in images built
+  on Linux
+- [Saied Tahaghoghi](https://github.com/saiedtahaghoghi): found and fixed the Home Assistant
+  settings bug independently
+
 ## Contributing
 
 Contributions are welcome: code, documentation, testing on other hardware revisions, and

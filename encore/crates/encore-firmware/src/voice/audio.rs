@@ -353,12 +353,12 @@ mod tests {
     #[test]
     fn local_vad_silences_quiet_audio_and_flushes_preroll_on_speech() {
         let mut vad = LocalVad::new();
-        let quiet = vec![40i16; 320];
+        let quiet = [40i16; 320];
         assert!(vad.process(&quiet).is_empty());
         assert!(vad.process(&quiet).is_empty());
         assert!(vad.process(&quiet).is_empty());
 
-        let loud = vec![6000i16; 320];
+        let loud = [6000i16; 320];
         let emitted = vad.process(&loud);
         assert_eq!(emitted.len(), 4);
         assert_eq!(vad.process(&quiet).len(), 1);
@@ -366,11 +366,11 @@ mod tests {
 
     #[test]
     fn pcm_speech_level_tracks_amplitude() {
-        let silence = vec![0i32; 512];
+        let silence = [0i32; 512];
         assert_eq!(pcm_i32_speech_level(&silence), 0);
 
-        let soft: Vec<i32> = vec![(1200i32) << 16; 512];
-        let loud: Vec<i32> = vec![(16000i32) << 16; 512];
+        let soft = [(1200i32) << 16; 512];
+        let loud = [(16000i32) << 16; 512];
         let soft_lvl = pcm_i32_speech_level(&soft);
         let loud_lvl = pcm_i32_speech_level(&loud);
         assert!(soft_lvl > 10 && soft_lvl < loud_lvl);

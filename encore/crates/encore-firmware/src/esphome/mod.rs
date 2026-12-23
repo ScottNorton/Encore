@@ -108,7 +108,7 @@ pub async fn run_esphome_loop(
                 false,
                 "disabled",
                 has_key,
-                fp,
+                &fp,
                 "Suspended by group",
             );
             tokio::select! {
@@ -140,7 +140,7 @@ pub async fn run_esphome_loop(
                 false,
                 "idle",
                 false,
-                String::new(),
+                "",
                 "Generate or set a Noise encryption key to enable ESPHome",
             );
             tokio::select! {
@@ -158,11 +158,7 @@ pub async fn run_esphome_loop(
             continue;
         };
 
-        let port = if cfg.esphome_port == 0 {
-            DEFAULT_PORT
-        } else {
-            cfg.esphome_port
-        };
+        let port = effective_port(&cfg);
         match bind_listener(port) {
             Ok(l) => {
                 info!(
@@ -178,7 +174,7 @@ pub async fn run_esphome_loop(
                 } else {
                     "Waiting for Home Assistant (Noise encrypted)".to_string()
                 };
-                broadcast_idle_status(res, &cfg, false, "idle", true, fp, &detail);
+                broadcast_idle_status(res, &cfg, false, "idle", true, &fp, &detail);
                 break (psk, l);
             }
             Err(e) => {
@@ -189,7 +185,7 @@ pub async fn run_esphome_loop(
                     false,
                     "error",
                     true,
-                    fp,
+                    &fp,
                     &format!("Bind port {port} failed: {e}"),
                 );
                 tokio::select! {
@@ -291,7 +287,7 @@ pub async fn run_esphome_loop(
                         } else {
                             "Waiting for Home Assistant (Noise encrypted)".to_string()
                         };
-                        broadcast_idle_status(res, &cfg, false, "idle", true, fp, &detail);
+                        broadcast_idle_status(res, &cfg, false, "idle", true, &fp, &detail);
                     }
                     Err(e) => warn!("ESPHome: accept error: {}", e),
                 }
@@ -320,6 +316,15 @@ async fn recv_cmd(res: &mut VoiceResources) -> Option<VoiceSubsystemCmd> {
 }
 
 #[cfg(target_os = "linux")]
+fn effective_port(cfg: &VoiceRuntimeConfig) -> u16 {
+    if cfg.esphome_port == 0 {
+        DEFAULT_PORT
+    } else {
+        cfg.esphome_port
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn waiting_detail(cfg: &VoiceRuntimeConfig, has_key: bool) -> String {
     if !has_key {
         "Generate or set a Noise encryption key to enable ESPHome".to_string()
@@ -341,8 +346,8 @@ fn handle_idle_cmd(
     match cmd? {
         VoiceSubsystemCmd::UpdateConfig(new_cfg) => {
             let needs_reload = new_cfg.enabled != cfg.enabled
-                || new_cfg.protocol != cfg.protocol
-                || new_cfg.esphome_port != cfg.esphome_port
+                || new_cfg.normalized_protocol() != cfg.normalized_protocol()
+                || effective_port(&new_cfg) != effective_port(cfg)
                 || new_cfg.allowed_ip != cfg.allowed_ip
                 || new_cfg.device_name != cfg.device_name;
             *cfg = new_cfg;
@@ -350,13 +355,13 @@ fn handle_idle_cmd(
                 return Some(VoiceLoopExit::Reload(cfg.clone()));
             }
             let detail = waiting_detail(cfg, has_key);
-            broadcast_idle_status(res, cfg, false, "idle", has_key, fp.to_string(), &detail);
+            broadcast_idle_status(res, cfg, false, "idle", has_key, fp, &detail);
             None
         }
         VoiceSubsystemCmd::EsphomeKeyUpdated => Some(VoiceLoopExit::Reload(cfg.clone())),
         VoiceSubsystemCmd::RequestStatus => {
             let detail = waiting_detail(cfg, has_key);
-            broadcast_idle_status(res, cfg, false, "idle", has_key, fp.to_string(), &detail);
+            broadcast_idle_status(res, cfg, false, "idle", has_key, fp, &detail);
             None
         }
         VoiceSubsystemCmd::Trigger => {
@@ -374,7 +379,7 @@ fn broadcast_idle_status(
     connected: bool,
     state: &str,
     has_key: bool,
-    fp: String,
+    fp: &str,
     detail: &str,
 ) {
     res.interruptible.store(false, Ordering::Release);
@@ -384,17 +389,13 @@ fn broadcast_idle_status(
             enabled: cfg.enabled,
             connected,
             state: state.into(),
-            port: if cfg.esphome_port == 0 {
-                DEFAULT_PORT
-            } else {
-                cfg.esphome_port
-            },
+            port: effective_port(cfg),
             wake_word: String::new(),
             last_transcript: String::new(),
             led_style: normalize_led_style(&cfg.led_style),
             local_vad: cfg.local_vad,
             esphome_has_key: has_key,
-            esphome_key_fingerprint: fp,
+            esphome_key_fingerprint: fp.to_string(),
             status_detail: detail.to_string(),
         });
         if let Ok(json) = serde_json::to_string(&msg) {
@@ -524,6 +525,8 @@ impl EsphomeSession {
             }
         });
 
+        let mut cmd_rx = res.cmd_rx.take();
+        let mut mic_rx = res.mic_rx.take();
         let mut ws_rx = res.ws_tx.as_ref().map(|tx| tx.subscribe());
         let mut shutdown_rx = ctx.shutdown.resubscribe();
         let mut pace_tick = tokio::time::interval(Duration::from_millis(30));
@@ -572,7 +575,13 @@ impl EsphomeSession {
                         }
                     }
                 }
-                cmd = recv_cmd(res) => {
+                cmd = async {
+                    if let Some(ref mut rx) = cmd_rx {
+                        rx.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
                     if let Some(cmd) = cmd {
                         if let Some(exit) = self.handle_cmd(cmd, &mut writer, res).await {
                             exit_reason = Some(exit);
@@ -601,7 +610,7 @@ impl EsphomeSession {
                     }
                 }
                 mic_data = async {
-                    if let Some(ref mut consumer) = res.mic_rx {
+                    if let Some(ref mut consumer) = mic_rx {
                         consumer.rx.recv().await
                     } else {
                         std::future::pending().await
@@ -641,6 +650,8 @@ impl EsphomeSession {
         }
 
         reader_task.abort();
+        res.cmd_rx = cmd_rx;
+        res.mic_rx = mic_rx;
         exit_reason
     }
 
@@ -1179,8 +1190,8 @@ impl EsphomeSession {
             }
             VoiceSubsystemCmd::UpdateConfig(new_cfg) => {
                 let needs_reload = new_cfg.enabled != self.cfg.enabled
-                    || new_cfg.protocol != self.cfg.protocol
-                    || new_cfg.esphome_port != self.cfg.esphome_port
+                    || new_cfg.normalized_protocol() != self.cfg.normalized_protocol()
+                    || effective_port(&new_cfg) != effective_port(&self.cfg)
                     || new_cfg.allowed_ip != self.cfg.allowed_ip
                     || new_cfg.device_name != self.cfg.device_name;
                 self.cfg = new_cfg;
@@ -1870,7 +1881,7 @@ mod tests {
         let (vol_tx, vol_rx) = mpsc::channel(8);
         let (ws_tx, _ws_rx) = broadcast::channel(32);
         let (shutdown_tx, shutdown_rx) = broadcast::channel(4);
-        let (_suspend_tx, mut suspend_rx) = tokio::sync::watch::channel(false);
+        let (suspend_tx, mut suspend_rx) = tokio::sync::watch::channel(false);
 
         let slot = MixerSlot::new();
         slot.set_voice(true);
@@ -1912,6 +1923,7 @@ mod tests {
         };
 
         let server_task = tokio::spawn(async move {
+            let _keep_suspend = suspend_tx;
             let (stream, peer) = listener.accept().await.unwrap();
             let (sr, sw) = stream.into_split();
             let (nr, nw) = noise::accept_handshake(sr, sw, &psk, "kitchen-invoke", "aabbccddeeff")
@@ -2072,7 +2084,7 @@ mod tests {
 
     #[tokio::test]
     async fn wake_tts_continue_conversation_and_announce_fallback_flow() {
-        let wav = build_pcm_wav(48_000, &vec![4000i16; 1024]);
+        let wav = build_pcm_wav(48_000, &[4000i16; 1024]);
         let (http_addr, http_task) = spawn_mock_http_server(wav).await;
         let psk = [0x22u8; 32];
         let (mut cr, mut cw, _cmd_tx, _vol_rx, _slot, _intr, shutdown_tx, server, drainer) =

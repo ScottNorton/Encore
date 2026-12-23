@@ -952,7 +952,7 @@ mod tests {
 
         // Misc encoders exercised cleanly
         let fin = encode_voice_assistant_announce_finished(true);
-        assert_eq!(fin, vec![0x08, 0x01]);
+        assert_eq!(fin, [0x08, 0x01]);
         let audio = encode_voice_assistant_audio(&[1, 2, 3, 4], true);
         assert!(!audio.is_empty());
         assert!(encode_empty_voice_assistant_configuration_response().is_empty());
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(truncate_utf8("hello", 10), "hello");
 
         // All message constants referenced
-        let _ids = [
+        let ids = [
             MSG_HELLO_REQUEST,
             MSG_HELLO_RESPONSE,
             MSG_DISCONNECT_REQUEST,
@@ -1039,6 +1039,6 @@ mod tests {
             MSG_DEVICE_CAPABILITIES_REQUEST,
             MSG_DEVICE_CAPABILITIES_RESPONSE,
         ];
-        assert_eq!(_ids.len(), 30);
+        assert_eq!(ids.len(), 30);
     }
 }

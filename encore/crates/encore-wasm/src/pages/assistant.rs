@@ -163,6 +163,15 @@ pub fn render(container: &web_sys::Element) {
     let esp_section = dom::create_div();
     esp_section.set_id("ast-esphome-section");
     dom::set_style(&esp_section, "margin-top", "10px");
+    dom::set_style(
+        &esp_section,
+        "display",
+        if initial_proto == "wyoming" {
+            "none"
+        } else {
+            ""
+        },
+    );
     dom::append(
         &esp_section,
         &TextField::create(
@@ -257,6 +266,15 @@ pub fn render(container: &web_sys::Element) {
     let wyoming_section = dom::create_div();
     wyoming_section.set_id("ast-wyoming-section");
     dom::set_style(&wyoming_section, "margin-top", "10px");
+    dom::set_style(
+        &wyoming_section,
+        "display",
+        if initial_proto == "wyoming" {
+            ""
+        } else {
+            "none"
+        },
+    );
     dom::append(
         &wyoming_section,
         &TextField::create(
@@ -277,8 +295,6 @@ pub fn render(container: &web_sys::Element) {
     dom::set_style(&wy_note, "margin-top", "4px");
     dom::append(&wyoming_section, &wy_note);
     dom::append(&wy_card, &wyoming_section);
-
-    set_protocol_sections(initial_proto);
 
     let wy_actions = dom::create_div();
     dom::set_class(&wy_actions, "flex gap-8 mt-12");

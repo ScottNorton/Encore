@@ -723,6 +723,8 @@ impl Session {
             }
         });
 
+        let mut cmd_rx = res.cmd_rx.take();
+        let mut mic_rx = res.mic_rx.take();
         let mut shutdown_rx = ctx.shutdown.resubscribe();
         let mut pace_tick = tokio::time::interval(Duration::from_millis(30));
         pace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -743,7 +745,7 @@ impl Session {
                     }
                 }
                 mic_data = async {
-                    if let Some(ref mut consumer) = res.mic_rx {
+                    if let Some(ref mut consumer) = mic_rx {
                         consumer.rx.recv().await
                     } else {
                         std::future::pending().await
@@ -795,7 +797,13 @@ impl Session {
                         }
                     }
                 }
-                cmd = recv_cmd(res) => {
+                cmd = async {
+                    if let Some(ref mut rx) = cmd_rx {
+                        rx.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
                     if let Some(cmd) = cmd {
                         match cmd {
                             VoiceSubsystemCmd::Trigger => {
@@ -901,6 +909,8 @@ impl Session {
         }
 
         reader_task.abort();
+        res.cmd_rx = cmd_rx;
+        res.mic_rx = mic_rx;
         exit_reason
     }
 

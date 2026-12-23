@@ -576,7 +576,7 @@ async fn stream_wav_body(
         pending.drain(..8);
 
         if &chunk_id == b"fmt " {
-            if chunk_size < 16 || chunk_size > 4096 {
+            if !(16..=4096).contains(&chunk_size) {
                 return Err(AudioStreamError::NotWav("invalid fmt chunk size".into()));
             }
             let padded = (chunk_size as usize) + ((chunk_size as usize) & 1);

@@ -1029,7 +1029,7 @@ impl Subsystem for NetworkSubsystem {
                                     service_renamed = true;
                                 } else if svc.service_type == "_esphomelib._tcp" {
                                     let expected_txt = format!("friendly_name={name}");
-                                    let has_txt = svc.txt.iter().any(|t| t == &expected_txt);
+                                    let has_txt = svc.txt.contains(&expected_txt);
                                     if svc.instance_name != esphome_instance || !has_txt {
                                         svc.instance_name = esphome_instance.clone();
                                         svc.txt.retain(|t| !t.starts_with("friendly_name="));

@@ -1431,11 +1431,9 @@ impl EsphomeSession {
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         pb.eof = true;
-                        if let Ok(res_done) = pb.done_rx.try_recv() {
-                            if let Err(err) = res_done {
-                                warn!("ESPHome: playback stream error: {err}");
-                                pb.result_ok = false;
-                            }
+                        if let Ok(Err(err)) = pb.done_rx.try_recv() {
+                            warn!("ESPHome: playback stream error: {err}");
+                            pb.result_ok = false;
                         }
                         break;
                     }

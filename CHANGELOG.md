@@ -11,6 +11,13 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 - The version string in [`encore/Cargo.toml`](encore/Cargo.toml) propagates automatically to startup logs, `/api/status`, Home Assistant MQTT (`sw_version`), Music Assistant / Sendspin (`software_version`), and the WebUI (Dashboard, About, and Firmware Update panels).
 
 ---
+## `0.1.0-cf.17` — 2026-12-22
+
+### Fixed
+- **ESPHome wake-word & multi-turn follow-up arming:** Updated `VA_SUBSCRIBE_API_AUDIO` from `1` to `1 << 2` (`4`) to match `aioesphomeapi/model.py` (where `api.proto` lists `1`), and switched `va_subscribed` to trust `SubscribeVoiceAssistantRequest.subscribe` (matching upstream ESPHome C++). Previously, `4 & 1 == 0` left `va_subscribed` false, preventing HA-side wake word and follow-up turns from arming.
+- **ESPHome Push-to-Talk transition race:** Dropped redundant stop packets before `start_stt_ptt` and added an explicit `ignore_stale_run_end` flag (set when PTT replaces an armed wake-word pipeline, cleared on `RunStart`) so a stale `RunEnd` from the cancelled wake-word run cannot send `VoiceAssistantAudio(end=true)` into the new PTT stream and trigger `stt-no-text-recognized`.
+
+---
 
 ## `0.1.0-cf.16` — 2026-12-22
 

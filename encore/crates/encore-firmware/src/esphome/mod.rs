@@ -728,7 +728,7 @@ impl EsphomeSession {
             }
             MSG_SUBSCRIBE_VOICE_ASSISTANT_REQUEST => {
                 let req = SubscribeVoiceAssistantRequest::decode(payload)?;
-                self.va_subscribed = req.subscribe && (req.flags & VA_SUBSCRIBE_API_AUDIO != 0);
+                self.va_subscribed = req.subscribe;
                 info!(
                     "ESPHome: voice subscription updated (subscribed={}, flags={})",
                     self.va_subscribed, req.flags
@@ -1156,11 +1156,8 @@ impl EsphomeSession {
                 self.stop_timer_chime(res);
                 self.abort_playback(writer, res, true).await;
                 if self.streaming_mic {
-                    self.stop_mic_stream(writer).await;
-                    let stop_msg = encode_voice_assistant_request(false, "", 0);
-                    let _ = writer
-                        .write_packet(MSG_VOICE_ASSISTANT_REQUEST, &stop_msg)
-                        .await;
+                    self.streaming_mic = false;
+                    self.mic_accum.clear();
                 }
                 self.continue_conversation = false;
                 if let Err(e) = self.start_stt_ptt(writer, res).await {

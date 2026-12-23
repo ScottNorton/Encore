@@ -75,7 +75,7 @@ pub const MEDIA_PLAYER_FEATURES: u32 = MP_FEATURE_VOLUME_SET
     | MP_FEATURE_MEDIA_ANNOUNCE;
 
 // ── Voice Assistant flags & enums ──
-pub const VA_SUBSCRIBE_API_AUDIO: u32 = 1;
+pub const VA_SUBSCRIBE_API_AUDIO: u32 = 1 << 2; // 4 in aioesphomeapi/model.py (api.proto lists 1)
 pub const VA_REQUEST_USE_VAD: u32 = 1;
 pub const VA_REQUEST_USE_WAKE_WORD: u32 = 2;
 

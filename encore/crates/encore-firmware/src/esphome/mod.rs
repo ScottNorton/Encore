@@ -921,6 +921,10 @@ impl EsphomeSession {
                 }
             }
             VoiceAssistantEvent::RunEnd => {
+                if self.ptt_active && !self.streaming_mic {
+                    debug!("ESPHome: ignoring stale RunEnd while starting PTT");
+                    return Ok(());
+                }
                 self.stop_mic_stream(writer).await;
                 if self.playback.is_none() && self.phase != "timer" {
                     self.ptt_active = false;

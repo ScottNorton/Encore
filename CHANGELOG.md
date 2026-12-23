@@ -12,6 +12,16 @@ This fork uses `<upstream-version>-cf.<revision>` (SemVer):
 
 ---
 
+## `0.1.0-cf.16` — 2026-12-22
+
+### Added
+- **ESPHome Native API Voice Satellite** (`feat/esphome-voice-satellite`):
+  - **Option B2 Assist Satellite:** Hand-rolled protobuf ESPHome Native API (`VOICE_ASSISTANT | API_AUDIO | TIMERS | ANNOUNCE | START_CONVERSATION`, `SPEAKER` bit off) with a scoped `media_player` (`VOLUME_SET | VOLUME_MUTE | PLAY_MEDIA | STOP | MEDIA_ANNOUNCE`, omitting `PLAY`/`PAUSE`/`NEXT`/`PREVIOUS` to coexist with Sendspin / Music Assistant). Supports HA-side wake word (openWakeWord), push-to-talk, `continue_conversation`, `ask_question`, `start_conversation`, announcements (with local two-note preannounce chime fallback for non-WAV `preannounce.mp3`), and timers.
+  - **Mandatory Noise Encryption & Security:** `Noise_NNpsk0_25519_ChaChaPoly_SHA256` with an owner-only (`0600`) 32-byte PSK keystore at `/lsync/encore/esphome_key` (never in `config.toml`, never logged, never returned over `/ws` or `GET /api/config`, deleted on factory reset). Write-only `POST /api/esphome/key/generate` (display-once, `Cache-Control: no-store`) and `POST /api/esphome/key`, SSRF-safe HA-pinned HTTP/HTTPS WAV fetcher (`webpki-roots` TLS with hostname SNI for port 8123 / DuckDNS HTTPS, no DNS, no redirects, 16 MiB cap, chunked and `0xFFFFFFFF` streaming WAV support), and capture-thread hardware mic-mute silencing.
+  - **Unified Voice Coordinator & Mutual Exclusion:** Single `VoiceSubsystem` toggling live between ESPHome (`_esphomelib._tcp`:`6053`, requires Noise PSK) and Wyoming (`_wyoming._tcp`:`10700`, requires `allowed_ip`). Voice is off by default, uses `local_vad = true` by default (UI/docs disclose continuous LAN mic streaming when disabled), uses neutral `"stock"` / `"classic"` LED styles (accepting legacy `"cortana"`), caps TTS buffering at 120 s, and uses separate `Listening` (20 s) and `Thinking` (60 s) watchdogs.
+
+---
+
 ## `0.1.0-cf.15` — 2026-12-22
 
 ### Changed

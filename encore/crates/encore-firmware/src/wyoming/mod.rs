@@ -1,37 +1,31 @@
-//! Wyoming voice satellite subsystem.
+//! Wyoming voice satellite loop managed by [`crate::voice::VoiceSubsystem`].
 //!
 //! TCP server on port 10700 (configurable). Advertised via mDNS as
-//! `_wyoming._tcp.local.` so Home Assistant auto-discovers it.
+//! `_wyoming._tcp.local.` only when enabled with an `allowed_ip` set.
 //!
 //! Home Assistant connects and routes audio through its Assist voice pipeline
 //! (openWakeWord / microWakeWord → Whisper → LLM/Intent → Piper TTS) as well
 //! as `assist_satellite.announce` announcements and voice timers.
-//!
-//! Mic audio comes from the native ALSA capture pipeline (16 kHz mono S16,
-//! far-field beamformed by the SHARC DSP) and is streamed as `audio-chunk`
-//! events. TTS responses and announcements are buffered and paced into
-//! `MixerSlot` so arbitrary-length speech plays smoothly to completion before
-//! emitting `played` back to Home Assistant, while driving live voice-reactive
-//! Cortana LED animations on the 13-LED ring.
 
 pub mod protocol;
 
 #[cfg(target_os = "linux")]
-use crate::audio::capture::CaptureConsumer;
-#[cfg(target_os = "linux")]
-use crate::audio::mixer::MixerSlot;
-#[cfg(target_os = "linux")]
-use crate::audio::resample::resample_linear;
-#[cfg(target_os = "linux")]
 use crate::led::LedCmd;
 #[cfg(target_os = "linux")]
-use crate::subsystem::{Subsystem, SubsystemContext};
+use crate::subsystem::SubsystemContext;
+#[cfg(target_os = "linux")]
+use crate::voice::audio::{
+    decode_tts_to_mixer_stereo, generate_timer_chime_cycle, normalize_led_style,
+    pcm_i32_speech_level, set_tcp_keepalive, LocalVad, MAX_TTS_QUEUE_SAMPLES, MIC_RATE, MIXER_RATE,
+};
+#[cfg(target_os = "linux")]
+use crate::voice::{VoiceLoopExit, VoiceResources, VoiceRuntimeConfig, VoiceSubsystemCmd};
 #[cfg(target_os = "linux")]
 use crate::wakeword::VoiceCmd;
 #[cfg(target_os = "linux")]
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
-use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState, VoiceStatus};
+use encore_common::protocol::{LedAnimation, ServerMsg, VoiceStatus};
 #[cfg(target_os = "linux")]
 use protocol::{read_event, write_event, WyomingEvent};
 #[cfg(target_os = "linux")]
@@ -39,13 +33,17 @@ use serde_json::json;
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
-use std::sync::Arc;
+use std::net::IpAddr;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 #[cfg(target_os = "linux")]
 use tokio::io::BufReader;
 #[cfg(target_os = "linux")]
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 #[cfg(target_os = "linux")]
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 #[cfg(target_os = "linux")]
 use tokio::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
@@ -55,468 +53,311 @@ use tracing::{debug, info, warn};
 pub const DEFAULT_PORT: u16 = 10700;
 #[cfg(target_os = "linux")]
 const DEFAULT_NAME: &str = "Invoke";
-
-// Mic capture settings (from capture pipeline — 16 kHz mono S16)
-#[cfg(target_os = "linux")]
-const MIC_RATE: u32 = 16000;
 #[cfg(target_os = "linux")]
 const MIC_WIDTH: u16 = 2; // S16_LE
 #[cfg(target_os = "linux")]
 const MIC_CHANNELS: u16 = 1;
-
-// Mixer output rate (must match audio subsystem)
 #[cfg(target_os = "linux")]
-const MIXER_RATE: u32 = 48000;
-
-/// Runtime commands sent to the Wyoming subsystem from buttons, WebUI, or config saves.
-#[derive(Debug, Clone)]
-pub enum WyomingCmd {
-    /// Push-to-talk trigger (long-press top touch or WebUI "Talk" button).
-    Trigger,
-    /// Cancel an active timer/alarm alert LED on any button press.
-    CancelAlert,
-    /// Re-broadcast current `VoiceStatus` to connected WebUI clients.
-    RequestStatus,
-    /// Live-update Wyoming settings without rebooting.
-    UpdateConfig {
-        enabled: bool,
-        led_style: String,
-        local_vad: bool,
-    },
-}
-
-/// Pure-Rust energy + zero-crossing-rate local Voice Activity Detector (VAD)
-/// with a ~500 ms pre-roll ring buffer and 1.5 s hangover.
-///
-/// Optional (off by default): when enabled, silences LAN streaming while the
-/// room is quiet and flushes the pre-roll buffer on speech onset so wake-word
-/// detection in Home Assistant never clips the first syllable.
-pub struct LocalVad {
-    /// Pre-roll ring buffer (up to ~500 ms at 16 kHz = 8000 samples).
-    pre_roll: VecDeque<Vec<i16>>,
-    pre_roll_samples: usize,
-    max_pre_roll_samples: usize,
-    /// Remaining hangover samples to keep streaming after speech drops.
-    hangover_remaining: usize,
-    hangover_samples: usize,
-    /// Smoothed background noise floor (RMS in i16 units).
-    noise_floor: f32,
-    active: bool,
-}
-
-impl LocalVad {
-    pub fn new() -> Self {
-        Self {
-            pre_roll: VecDeque::new(),
-            pre_roll_samples: 0,
-            max_pre_roll_samples: 8000, // 500 ms @ 16 kHz
-            hangover_remaining: 0,
-            hangover_samples: 24000, // 1500 ms @ 16 kHz
-            noise_floor: 180.0,
-            active: false,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.pre_roll.clear();
-        self.pre_roll_samples = 0;
-        self.hangover_remaining = 0;
-        self.active = false;
-    }
-
-    /// Feed a 16 kHz mono S16 chunk. Returns chunks to stream to Home Assistant
-    /// (empty when silent; flushed pre-roll + current chunk on speech onset).
-    pub fn process(&mut self, samples: &[i16]) -> Vec<Vec<i16>> {
-        if samples.is_empty() {
-            return Vec::new();
-        }
-        let rms = chunk_rms_i16(samples);
-        let threshold = (self.noise_floor * 2.6).max(320.0);
-        let is_speech = rms >= threshold;
-
-        if is_speech {
-            self.hangover_remaining = self.hangover_samples;
-            if !self.active {
-                self.active = true;
-                let mut out: Vec<Vec<i16>> = self.pre_roll.drain(..).collect();
-                self.pre_roll_samples = 0;
-                out.push(samples.to_vec());
-                return out;
-            }
-            return vec![samples.to_vec()];
-        }
-
-        // Adapt noise floor slowly during non-speech
-        self.noise_floor = (self.noise_floor * 0.985 + rms * 0.015).clamp(60.0, 2000.0);
-
-        if self.active {
-            if self.hangover_remaining > samples.len() {
-                self.hangover_remaining -= samples.len();
-                return vec![samples.to_vec()];
-            }
-            self.hangover_remaining = 0;
-            self.active = false;
-        }
-
-        // Buffer into pre-roll ring while silent
-        self.pre_roll.push_back(samples.to_vec());
-        self.pre_roll_samples += samples.len();
-        while self.pre_roll_samples > self.max_pre_roll_samples {
-            if let Some(old) = self.pre_roll.pop_front() {
-                self.pre_roll_samples = self.pre_roll_samples.saturating_sub(old.len());
-            } else {
-                break;
-            }
-        }
-
-        Vec::new()
-    }
-}
-
-impl Default for LocalVad {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Compute RMS amplitude of an `i16` PCM slice.
-fn chunk_rms_i16(samples: &[i16]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&s| {
-            let f = s as f64;
-            f * f
-        })
-        .sum();
-    (sum_sq / samples.len() as f64).sqrt() as f32
-}
-
-/// Compute normalized speech envelope level (`0..=100`) from stereo 32-bit PCM
-/// samples (`i16 << 16`) for driving the voice-reactive `CortanaSpeaking` LED.
-pub fn pcm_i32_speech_level(samples: &[i32]) -> u8 {
-    if samples.is_empty() {
-        return 0;
-    }
-    let sum_sq: f64 = samples
-        .iter()
-        .map(|&s| {
-            let norm = (s >> 16) as f64 / 32768.0;
-            norm * norm
-        })
-        .sum();
-    let rms = (sum_sq / samples.len() as f64).sqrt();
-    // Speech RMS typically sits around 0.03..0.25; curve softly into 0..=100.
-    let shaped = (rms * 4.5).sqrt().clamp(0.0, 1.0);
-    (shaped * 100.0).round() as u8
-}
-
-/// Convert raw S16_LE PCM bytes (mono or stereo) at `src_rate` into 48 kHz
-/// stereo `i32` (`i16 << 16`) samples suitable for `MixerSlot`.
+const LISTENING_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(target_os = "linux")]
-fn decode_tts_to_mixer_stereo(data: &[u8], src_rate: u32, channels: u16) -> Vec<i32> {
-    if data.len() < 2 {
-        return Vec::new();
-    }
-    let raw: Vec<i16> = data
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect();
+const THINKING_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
+const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-    if channels >= 2 {
-        let mut left = Vec::with_capacity(raw.len() / 2);
-        let mut right = Vec::with_capacity(raw.len() / 2);
-        for pair in raw.chunks_exact(2) {
-            left.push(pair[0]);
-            right.push(pair[1]);
-        }
-        let l_res = resample_linear(&left, src_rate, MIXER_RATE);
-        let r_res = resample_linear(&right, src_rate, MIXER_RATE);
-        let n = l_res.len().min(r_res.len());
-        let mut stereo = Vec::with_capacity(n * 2);
-        for i in 0..n {
-            stereo.push((l_res[i] as i32) << 16);
-            stereo.push((r_res[i] as i32) << 16);
-        }
-        stereo
+#[cfg(target_os = "linux")]
+fn effective_port(cfg: &VoiceRuntimeConfig) -> u16 {
+    if cfg.wyoming_port == 0 {
+        DEFAULT_PORT
     } else {
-        let resampled = resample_linear(&raw, src_rate, MIXER_RATE);
-        let mut stereo = Vec::with_capacity(resampled.len() * 2);
-        for &s in &resampled {
-            let s32 = (s as i32) << 16;
-            stereo.push(s32);
-            stereo.push(s32);
-        }
-        stereo
+        cfg.wyoming_port
     }
 }
 
-/// Wyoming voice satellite subsystem.
 #[cfg(target_os = "linux")]
-pub struct WyomingSubsystem {
-    port: u16,
-    name: String,
-    enabled: bool,
-    led_style: String,
-    local_vad: bool,
-    slot: Arc<MixerSlot>,
-    mic_rx: Option<CaptureConsumer>,
-    voice_cmd_tx: Option<mpsc::Sender<VoiceCmd>>,
-    led_tx: Option<mpsc::Sender<LedCmd>>,
-    cmd_rx: Option<mpsc::Receiver<WyomingCmd>>,
-    ws_tx: Option<broadcast::Sender<String>>,
-    suspend_rx: Option<tokio::sync::watch::Receiver<bool>>,
-    /// True while Wyoming TTS or a timer alert is active, so a hardware tap
-    /// can interrupt voice without also toggling music playback.
-    interruptible: Arc<std::sync::atomic::AtomicBool>,
+fn effective_name(cfg: &VoiceRuntimeConfig) -> String {
+    let trimmed = cfg.device_name.trim();
+    if trimmed.is_empty() {
+        DEFAULT_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(target_os = "linux")]
-impl WyomingSubsystem {
-    pub fn new(
-        slot: Arc<MixerSlot>,
-        mic_rx: CaptureConsumer,
-        voice_cmd_tx: Option<mpsc::Sender<VoiceCmd>>,
-        port: Option<u16>,
-        name: Option<String>,
-        led_tx: Option<mpsc::Sender<LedCmd>>,
-        cmd_rx: Option<mpsc::Receiver<WyomingCmd>>,
-        ws_tx: Option<broadcast::Sender<String>>,
-        enabled: bool,
-        led_style: String,
-        local_vad: bool,
-    ) -> Self {
-        Self {
-            port: port.filter(|&p| p > 0).unwrap_or(DEFAULT_PORT),
-            name: name
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_NAME.to_string()),
-            enabled,
-            led_style: if led_style == "stock" {
-                "stock".to_string()
-            } else {
-                "cortana".to_string()
-            },
-            local_vad,
-            slot,
-            mic_rx: Some(mic_rx),
-            voice_cmd_tx,
-            led_tx,
-            cmd_rx,
-            ws_tx,
-            suspend_rx: None,
-            interruptible: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+fn waiting_detail(cfg: &VoiceRuntimeConfig) -> String {
+    if let Some(ip) = cfg.allowed_ip {
+        format!("Waiting for Home Assistant ({ip} only)")
+    } else {
+        "Set Allowed Home Assistant IP to enable Wyoming".to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_listener(port: u16) -> Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4().context("create Wyoming socket")?;
+    socket.set_reuseaddr(true).ok();
+    socket
+        .bind(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+        .context("bind Wyoming TCP")?;
+    socket.listen(16).context("listen Wyoming TCP")
+}
+
+#[cfg(target_os = "linux")]
+async fn recv_cmd(res: &mut VoiceResources) -> Option<VoiceSubsystemCmd> {
+    if let Some(ref mut rx) = res.cmd_rx {
+        rx.recv().await
+    } else {
+        std::future::pending().await
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn broadcast_idle_status(
+    res: &VoiceResources,
+    cfg: &VoiceRuntimeConfig,
+    key_path: &Path,
+    state: &str,
+    detail: &str,
+) {
+    res.interruptible.store(false, Ordering::Release);
+    let (has_key, fp) = crate::esphome::noise::psk_status(key_path);
+    if let Some(ref tx) = res.ws_tx {
+        let msg = ServerMsg::VoiceStatus(VoiceStatus {
+            protocol: "wyoming".into(),
+            enabled: cfg.enabled,
+            connected: false,
+            state: state.into(),
+            port: effective_port(cfg),
+            wake_word: String::new(),
+            last_transcript: String::new(),
+            led_style: normalize_led_style(&cfg.led_style),
+            local_vad: cfg.local_vad,
+            esphome_has_key: has_key,
+            esphome_key_fingerprint: fp,
+            status_detail: detail.to_string(),
+        });
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let _ = tx.send(json);
         }
     }
+}
 
-    /// Shared flag set while Wyoming TTS or a timer alert is active.
-    pub fn interruptible_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(&self.interruptible)
-    }
-
-    /// Set the suspend channel for group sync (follower mode pauses Wyoming).
-    pub fn set_suspend_rx(&mut self, rx: tokio::sync::watch::Receiver<bool>) {
-        self.suspend_rx = Some(rx);
-    }
-
-    fn broadcast_idle_status(&self) {
-        if let Some(ref tx) = self.ws_tx {
-            let msg = ServerMsg::VoiceStatus(VoiceStatus {
-                enabled: self.enabled,
-                connected: false,
-                state: if self.enabled {
-                    "idle".into()
-                } else {
-                    "disabled".into()
-                },
-                port: self.port,
-                wake_word: String::new(),
-                last_transcript: String::new(),
-                led_style: self.led_style.clone(),
-                local_vad: self.local_vad,
-            });
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _ = tx.send(json);
+#[cfg(target_os = "linux")]
+fn handle_idle_cmd(
+    cmd: Option<VoiceSubsystemCmd>,
+    cfg: &mut VoiceRuntimeConfig,
+    res: &VoiceResources,
+    key_path: &Path,
+) -> Option<VoiceLoopExit> {
+    match cmd? {
+        VoiceSubsystemCmd::UpdateConfig(new_cfg) => {
+            let needs_reload = new_cfg.enabled != cfg.enabled
+                || new_cfg.normalized_protocol() != cfg.normalized_protocol()
+                || effective_port(&new_cfg) != effective_port(cfg)
+                || new_cfg.allowed_ip != cfg.allowed_ip
+                || new_cfg.device_name != cfg.device_name;
+            *cfg = new_cfg;
+            if needs_reload {
+                return Some(VoiceLoopExit::Reload(cfg.clone()));
             }
+            let detail = waiting_detail(cfg);
+            broadcast_idle_status(res, cfg, key_path, "idle", &detail);
+            None
         }
+        VoiceSubsystemCmd::EsphomeKeyUpdated | VoiceSubsystemCmd::RequestStatus => {
+            let detail = waiting_detail(cfg);
+            broadcast_idle_status(res, cfg, key_path, "idle", &detail);
+            None
+        }
+        VoiceSubsystemCmd::Trigger => {
+            info!("Wyoming: PTT trigger ignored (no Home Assistant connected)");
+            None
+        }
+        VoiceSubsystemCmd::CancelAlert => None,
     }
 }
 
-/// Enable TCP keepalive on an accepted satellite connection so a silently dead
-/// peer (half-open: the HA host vanished with no FIN/RST — e.g. the satellite's
-/// link flips from USB-RNDIS to Wi-Fi) is detected by the kernel within ~35s.
+/// Main Wyoming accept loop managed by [`crate::voice::VoiceSubsystem`].
 #[cfg(target_os = "linux")]
-fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
-    use std::os::unix::io::AsRawFd;
-    let fd = stream.as_raw_fd();
-    let on: libc::c_int = 1;
-    let idle: libc::c_int = 20;
-    let intvl: libc::c_int = 5;
-    let cnt: libc::c_int = 3;
-    let set = |level: libc::c_int, name: libc::c_int, val: &libc::c_int| unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            val as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, &on);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt);
-}
+pub async fn run_wyoming_loop(
+    mut cfg: VoiceRuntimeConfig,
+    res: &mut VoiceResources,
+    key_path: &Path,
+    ctx: &SubsystemContext,
+    suspend_rx: &mut tokio::sync::watch::Receiver<bool>,
+    mut suspended: bool,
+) -> VoiceLoopExit {
+    let mut refused_logged: Option<Instant> = None;
+    let mut shutdown_rx = ctx.shutdown.resubscribe();
 
-#[cfg(target_os = "linux")]
-#[async_trait::async_trait]
-impl Subsystem for WyomingSubsystem {
-    fn name(&self) -> &'static str {
-        "wyoming"
-    }
-
-    async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
-        ctx.health.set_state(SubsystemState::Running);
-
-        let socket = tokio::net::TcpSocket::new_v4().context("create Wyoming socket")?;
-        socket.set_reuseaddr(true).ok();
-        socket
-            .bind(std::net::SocketAddr::from(([0, 0, 0, 0], self.port)))
-            .context("bind Wyoming TCP")?;
-        let listener = socket.listen(128).context("listen Wyoming TCP")?;
-
-        info!(
-            "Wyoming: listening on port {} (name='{}', enabled={}, led_style={}, local_vad={})",
-            self.port, self.name, self.enabled, self.led_style, self.local_vad
-        );
-        self.broadcast_idle_status();
-
-        let has_suspend = self.suspend_rx.is_some();
-        let (_suspend_dummy_tx, suspend_dummy_rx) = tokio::sync::watch::channel(false);
-        let mut suspend_rx = self.suspend_rx.take().unwrap_or(suspend_dummy_rx);
-        let mut suspended = false;
-
-        loop {
-            let can_accept = self.enabled && !suspended;
+    // Open TCP listener only when unsuspended and an allowed Home Assistant IP is configured.
+    let (allowed_ip, listener) = loop {
+        if suspended {
+            broadcast_idle_status(res, &cfg, key_path, "disabled", "Suspended by group");
             tokio::select! {
-                accept = listener.accept(), if can_accept => {
-                    match accept {
-                        Ok((stream, addr)) => {
-                            info!("Wyoming: client connected from {}", addr);
-                            set_tcp_keepalive(&stream);
-                            let (read_half, write_half) = stream.into_split();
-                            let reader = BufReader::new(read_half);
+                biased;
+                _ = shutdown_rx.recv() => return VoiceLoopExit::Shutdown,
+                Ok(()) = suspend_rx.changed() => {
+                    suspended = *suspend_rx.borrow_and_update();
+                    if !suspended {
+                        return VoiceLoopExit::Reload(cfg);
+                    }
+                }
+                cmd = recv_cmd(res) => {
+                    if let Some(exit) = handle_idle_cmd(cmd, &mut cfg, res, key_path) {
+                        return exit;
+                    }
+                }
+            }
+            continue;
+        }
 
-                            let cmd_rx = self.cmd_rx.take();
-                            let mic_rx = self.mic_rx.take();
-                            let mut session = Session::new(
-                                &self.name,
-                                self.port,
-                                self.enabled,
-                                self.led_style.clone(),
-                                self.local_vad,
-                                self.slot.clone(),
-                                mic_rx,
-                                self.voice_cmd_tx.clone(),
-                                self.led_tx.clone(),
-                                cmd_rx,
-                                self.ws_tx.clone(),
-                                self.interruptible.clone(),
-                            );
-                            match session.run(reader, write_half, &ctx).await {
-                                Ok(()) => info!("Wyoming: session ended normally"),
-                                Err(e) => warn!("Wyoming: session error: {}", e),
-                            }
-                            // Recover owned resources and any live config updates
-                            self.enabled = session.enabled;
-                            self.led_style = session.led_style;
-                            self.local_vad = session.local_vad;
-                            self.cmd_rx = session.cmd_rx.take();
-                            self.mic_rx = session.mic_rx.take();
-                            self.broadcast_idle_status();
-                            ctx.health.inc_msg();
-                        }
-                        Err(e) => {
-                            warn!("Wyoming: accept error: {}", e);
-                        }
+        let Some(allowed_ip) = cfg.allowed_ip else {
+            let port = effective_port(&cfg);
+            info!(
+                "Wyoming: no allowed_ip configured, keeping port {} closed",
+                port
+            );
+            broadcast_idle_status(
+                res,
+                &cfg,
+                key_path,
+                "idle",
+                "Set Allowed Home Assistant IP to enable Wyoming",
+            );
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.recv() => return VoiceLoopExit::Shutdown,
+                Ok(()) = suspend_rx.changed() => {
+                    suspended = *suspend_rx.borrow_and_update();
+                }
+                cmd = recv_cmd(res) => {
+                    if let Some(exit) = handle_idle_cmd(cmd, &mut cfg, res, key_path) {
+                        return exit;
                     }
                 }
-                cmd = async {
-                    if let Some(ref mut rx) = self.cmd_rx {
-                        rx.recv().await
-                    } else {
-                        std::future::pending().await
+            }
+            continue;
+        };
+
+        let port = effective_port(&cfg);
+        match bind_listener(port) {
+            Ok(l) => {
+                info!(
+                    "Wyoming: listening on port {} (name='{}', allowed_ip={}, led_style={}, local_vad={})",
+                    port,
+                    effective_name(&cfg),
+                    allowed_ip,
+                    normalize_led_style(&cfg.led_style),
+                    cfg.local_vad
+                );
+                let detail = waiting_detail(&cfg);
+                broadcast_idle_status(res, &cfg, key_path, "idle", &detail);
+                break (allowed_ip, l);
+            }
+            Err(e) => {
+                warn!("Wyoming: failed to bind TCP port {}: {}", port, e);
+                broadcast_idle_status(
+                    res,
+                    &cfg,
+                    key_path,
+                    "error",
+                    &format!("Bind port {port} failed: {e}"),
+                );
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.recv() => return VoiceLoopExit::Shutdown,
+                    Ok(()) = suspend_rx.changed() => {
+                        suspended = *suspend_rx.borrow_and_update();
                     }
-                } => {
-                    if let Some(cmd) = cmd {
-                        match cmd {
-                            WyomingCmd::UpdateConfig { enabled, led_style, local_vad } => {
-                                self.enabled = enabled;
-                                self.led_style = if led_style == "stock" {
-                                    "stock".to_string()
-                                } else {
-                                    "cortana".to_string()
-                                };
-                                self.local_vad = local_vad;
-                                info!(
-                                    "Wyoming: config updated (enabled={}, led_style={}, local_vad={})",
-                                    self.enabled, self.led_style, self.local_vad
-                                );
-                                self.broadcast_idle_status();
-                            }
-                            WyomingCmd::RequestStatus => {
-                                self.broadcast_idle_status();
-                            }
-                            WyomingCmd::Trigger => {
-                                info!("Wyoming: PTT trigger ignored (no Home Assistant connected)");
-                            }
-                            WyomingCmd::CancelAlert => {}
+                    cmd = recv_cmd(res) => {
+                        if let Some(exit) = handle_idle_cmd(cmd, &mut cfg, res, key_path) {
+                            return exit;
                         }
                     }
-                }
-                Ok(()) = suspend_rx.changed(), if has_suspend => {
-                    let suspend = *suspend_rx.borrow_and_update();
-                    if suspend && !suspended {
-                        info!("Wyoming: suspended by group (follower mode)");
-                        suspended = true;
-                        self.slot.set_active(false);
-                        self.slot.set_duck_requested(false);
-                    } else if !suspend && suspended {
-                        info!("Wyoming: resumed by group");
-                        suspended = false;
-                    }
-                }
-                _ = ctx.shutdown.recv() => {
-                    info!("Wyoming: shutdown");
-                    break;
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
             }
         }
+    };
 
-        Ok(())
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => {
+                info!("Wyoming: shutdown");
+                return VoiceLoopExit::Shutdown;
+            }
+            Ok(()) = suspend_rx.changed() => {
+                if *suspend_rx.borrow_and_update() {
+                    info!("Wyoming: suspended by group (follower mode)");
+                    return VoiceLoopExit::Reload(cfg);
+                }
+            }
+            cmd = recv_cmd(res) => {
+                if let Some(exit) = handle_idle_cmd(cmd, &mut cfg, res, key_path) {
+                    return exit;
+                }
+            }
+            accept = listener.accept() => {
+                match accept {
+                    Ok((stream, addr)) => {
+                        let peer_v4 = match addr.ip() {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+                        };
+                        if peer_v4 != Some(allowed_ip) {
+                            let should_log = refused_logged
+                                .is_none_or(|t| t.elapsed() >= REFUSED_LOG_INTERVAL);
+                            if should_log {
+                                warn!(
+                                    "Wyoming: refused connection from {} (allowed={})",
+                                    addr, allowed_ip
+                                );
+                                refused_logged = Some(Instant::now());
+                            }
+                            drop(stream);
+                            continue;
+                        }
+
+                        info!("Wyoming: client connected from {}", addr);
+                        set_tcp_keepalive(&stream);
+                        let (read_half, write_half) = stream.into_split();
+                        let reader = BufReader::new(read_half);
+
+                        let mut session = Session::new(cfg.clone(), key_path);
+                        let exit = session
+                            .run(reader, write_half, res, ctx, suspend_rx)
+                            .await;
+                        session.cleanup(res, key_path);
+                        ctx.health.inc_msg();
+                        if let Some(exit) = exit {
+                            return exit;
+                        }
+                        cfg = session.cfg;
+                        let detail = waiting_detail(&cfg);
+                        broadcast_idle_status(res, &cfg, key_path, "idle", &detail);
+                    }
+                    Err(e) => {
+                        warn!("Wyoming: accept error: {}", e);
+                    }
+                }
+            }
+        }
     }
 }
 
-/// A single Home Assistant client session through the full voice cycle.
+/// A single Home Assistant client session through the full Wyoming voice cycle.
 #[cfg(target_os = "linux")]
 struct Session {
+    cfg: VoiceRuntimeConfig,
     name: String,
-    port: u16,
-    enabled: bool,
-    led_style: String,
-    local_vad: bool,
-    slot: Arc<MixerSlot>,
-    mic_rx: Option<CaptureConsumer>,
-    voice_cmd_tx: Option<mpsc::Sender<VoiceCmd>>,
-    led_tx: Option<mpsc::Sender<LedCmd>>,
-    cmd_rx: Option<mpsc::Receiver<WyomingCmd>>,
-    ws_tx: Option<broadcast::Sender<String>>,
+    key_fingerprint: String,
+    has_key: bool,
     /// Incoming TTS audio format.
     tts_rate: u32,
     tts_channels: u16,
-    /// Unbounded queue of resampled 48 kHz stereo `i32` samples awaiting MixerSlot.
+    /// Bounded queue (120 s max) of resampled 48 kHz stereo `i32` samples awaiting MixerSlot.
     tts_queue: VecDeque<i32>,
     /// True from `audio-start` until the last sample drains out of `MixerSlot`.
     tts_active: bool,
@@ -534,48 +375,26 @@ struct Session {
     last_transcript: String,
     /// Auto-clear error LED after a brief display window.
     error_clear_at: Option<Instant>,
-    /// Watchdog deadline for `listening` / `thinking` phases so a dropped HA
-    /// pipeline never leaves the Cortana ring or music ducking stuck.
+    /// Separate watchdogs: 20 s for `listening`, 60 s for `thinking`.
     phase_deadline: Option<Instant>,
-    /// Shared flag set while TTS or a timer alert is active.
-    interruptible: Arc<std::sync::atomic::AtomicBool>,
-    /// True while a synthesized timer alert chime is looping on `self.slot`.
+    /// True while a synthesized timer alert chime is looping on `res.slot`.
     timer_chime_active: bool,
     /// Auto-stop deadline for an unattended timer alert (60 s).
     timer_deadline: Option<Instant>,
-    /// Local VAD state (used only when `local_vad == true`).
+    /// Local VAD state (used only when `cfg.local_vad == true`).
     vad: LocalVad,
 }
 
 #[cfg(target_os = "linux")]
 impl Session {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        name: &str,
-        port: u16,
-        enabled: bool,
-        led_style: String,
-        local_vad: bool,
-        slot: Arc<MixerSlot>,
-        mic_rx: Option<CaptureConsumer>,
-        voice_cmd_tx: Option<mpsc::Sender<VoiceCmd>>,
-        led_tx: Option<mpsc::Sender<LedCmd>>,
-        cmd_rx: Option<mpsc::Receiver<WyomingCmd>>,
-        ws_tx: Option<broadcast::Sender<String>>,
-        interruptible: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    fn new(cfg: VoiceRuntimeConfig, key_path: &Path) -> Self {
+        let (has_key, key_fingerprint) = crate::esphome::noise::psk_status(key_path);
+        let name = effective_name(&cfg);
         Self {
-            name: name.to_string(),
-            port,
-            enabled,
-            led_style,
-            local_vad,
-            slot,
-            mic_rx,
-            voice_cmd_tx,
-            led_tx,
-            cmd_rx,
-            ws_tx,
+            cfg,
+            name,
+            key_fingerprint,
+            has_key,
             tts_rate: 22050,
             tts_channels: 1,
             tts_queue: VecDeque::new(),
@@ -589,26 +408,25 @@ impl Session {
             last_transcript: String::new(),
             error_clear_at: None,
             phase_deadline: None,
-            interruptible,
             timer_chime_active: false,
             timer_deadline: None,
             vad: LocalVad::new(),
         }
     }
 
-    fn start_timer_chime(&mut self) {
+    fn start_timer_chime(&mut self, res: &VoiceResources) {
         self.timer_chime_active = true;
         self.timer_deadline = Some(Instant::now() + Duration::from_secs(60));
-        self.slot.set_active(true);
-        self.slot.set_duck_requested(true);
+        res.slot.set_active(true);
+        res.slot.set_duck_requested(true);
         if !self.tts_active {
             self.tts_queue.clear();
             self.tts_queue.extend(generate_timer_chime_cycle());
-            self.pump_tts();
+            self.pump_tts(res);
         }
     }
 
-    fn stop_timer_chime(&mut self) {
+    fn stop_timer_chime(&mut self, res: &VoiceResources) {
         if !self.timer_chime_active {
             return;
         }
@@ -616,58 +434,74 @@ impl Session {
         self.timer_deadline = None;
         if !self.tts_active {
             self.tts_queue.clear();
-            self.slot.clear();
-            self.slot.set_active(false);
-            self.slot.set_duck_requested(false);
+            res.slot.clear();
+            res.slot.set_active(false);
+            res.slot.set_duck_requested(false);
         }
     }
 
-    fn send_led(&self, cmd: LedCmd) {
-        if let Some(ref tx) = self.led_tx {
+    fn send_led(&self, res: &VoiceResources, cmd: LedCmd) {
+        if let Some(ref tx) = res.led_tx {
             let _ = tx.try_send(cmd);
         }
     }
 
-    fn send_voice_led(&self, stock_bin: &str, repeat: bool, fallback: LedAnimation) {
-        let name = if self.led_style == "stock" {
+    fn send_voice_led(
+        &self,
+        res: &VoiceResources,
+        stock_bin: &str,
+        repeat: bool,
+        fallback: LedAnimation,
+    ) {
+        let name = if normalize_led_style(&self.cfg.led_style) == "stock" {
             stock_bin.to_string()
         } else {
             String::new()
         };
-        self.send_led(LedCmd::PlayBinOrFallback {
-            name,
-            repeat,
-            fallback,
-        });
+        self.send_led(
+            res,
+            LedCmd::PlayBinOrFallback {
+                name,
+                repeat,
+                fallback,
+            },
+        );
     }
 
-    fn send_voice_cmd(&self, cmd: VoiceCmd) {
-        if let Some(ref tx) = self.voice_cmd_tx {
+    fn send_voice_cmd(&self, res: &VoiceResources, cmd: VoiceCmd) {
+        if let Some(ref tx) = res.voice_cmd_tx {
             let _ = tx.try_send(cmd);
         }
     }
 
-    fn broadcast_status(&mut self, connected: bool) {
+    fn refresh_key_status(&mut self, key_path: &Path) {
+        let (has_key, fp) = crate::esphome::noise::psk_status(key_path);
+        self.has_key = has_key;
+        self.key_fingerprint = fp;
+    }
+
+    fn broadcast_status(&self, res: &VoiceResources, connected: bool) {
         let busy_voice = self.tts_active || self.phase == "timer";
-        self.interruptible
-            .store(busy_voice, std::sync::atomic::Ordering::Release);
-        if matches!(self.phase.as_str(), "listening" | "thinking") {
-            if self.phase_deadline.is_none() {
-                self.phase_deadline = Some(Instant::now() + Duration::from_secs(20));
-            }
-        } else {
-            self.phase_deadline = None;
-        }
-        if let Some(ref tx) = self.ws_tx {
+        res.interruptible.store(busy_voice, Ordering::Release);
+        if let Some(ref tx) = res.ws_tx {
+            let detail = if connected {
+                "Connected (Wyoming)".to_string()
+            } else {
+                waiting_detail(&self.cfg)
+            };
             let msg = ServerMsg::VoiceStatus(VoiceStatus {
-                enabled: self.enabled,
+                protocol: "wyoming".into(),
+                enabled: self.cfg.enabled,
                 connected,
                 state: self.phase.clone(),
-                port: self.port,
+                port: effective_port(&self.cfg),
                 wake_word: self.wake_word.clone(),
                 last_transcript: self.last_transcript.clone(),
-                led_style: self.led_style.clone(),
-                local_vad: self.local_vad,
+                led_style: normalize_led_style(&self.cfg.led_style),
+                local_vad: self.cfg.local_vad,
+                esphome_has_key: self.has_key,
+                esphome_key_fingerprint: self.key_fingerprint.clone(),
+                status_detail: detail,
             });
             if let Ok(json) = serde_json::to_string(&msg) {
                 let _ = tx.send(json);
@@ -679,15 +513,33 @@ impl Session {
         &mut self,
         mut reader: BufReader<OwnedReadHalf>,
         mut writer: OwnedWriteHalf,
+        res: &mut VoiceResources,
         ctx: &SubsystemContext,
-    ) -> Result<()> {
-        if !self.handshake(&mut reader, &mut writer).await? {
-            return Ok(());
+        suspend_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<VoiceLoopExit> {
+        let mut shutdown_rx = ctx.shutdown.resubscribe();
+        let handshake = tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => return Some(VoiceLoopExit::Shutdown),
+            Ok(()) = suspend_rx.changed() => {
+                if *suspend_rx.borrow_and_update() {
+                    return Some(VoiceLoopExit::Reload(self.cfg.clone()));
+                }
+                return None;
+            }
+            r = self.handshake(&mut reader, &mut writer) => r,
+        };
+        match handshake {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                warn!("Wyoming: handshake error: {}", e);
+                return None;
+            }
         }
 
-        let result = self.streaming_loop(reader, &mut writer, ctx).await;
-        self.cleanup();
-        result
+        self.streaming_loop(reader, &mut writer, res, ctx, suspend_rx)
+            .await
     }
 
     // ── Handshake ──
@@ -722,9 +574,6 @@ impl Session {
     }
 
     /// Respond with satellite capabilities.
-    ///
-    /// Empty wake/asr/tts lists tell HA to use its own Assist pipeline services
-    /// (openWakeWord / microWakeWord, Whisper, LLM, Piper).
     async fn send_info(&self, writer: &mut OwnedWriteHalf) -> Result<()> {
         let info = WyomingEvent::new(
             "info",
@@ -778,8 +627,11 @@ impl Session {
     }
 
     /// Start a Push-to-Talk pipeline bypassing wake word (`asr -> tts`).
-    async fn start_ptt_pipeline(&mut self, writer: &mut OwnedWriteHalf) -> Result<()> {
-        // End any pending wake-word audio stream cleanly before starting ASR
+    async fn start_ptt_pipeline(
+        &mut self,
+        writer: &mut OwnedWriteHalf,
+        res: &VoiceResources,
+    ) -> Result<()> {
         let _ = write_event(writer, &WyomingEvent::new("audio-stop", json!({}))).await;
 
         let pipeline = WyomingEvent::new(
@@ -804,10 +656,16 @@ impl Session {
         self.ptt_active = true;
         self.error_clear_at = None;
         self.phase = "listening".to_string();
-        self.slot.set_duck_requested(true);
-        self.send_voice_cmd(VoiceCmd::PipelineStarted);
-        self.send_voice_led("L_101_c_listening", true, LedAnimation::CortanaListening);
-        self.broadcast_status(true);
+        self.phase_deadline = Some(Instant::now() + LISTENING_TIMEOUT);
+        res.slot.set_duck_requested(true);
+        self.send_voice_cmd(res, VoiceCmd::PipelineStarted);
+        self.send_voice_led(
+            res,
+            "L_101_c_listening",
+            true,
+            LedAnimation::CortanaListening,
+        );
+        self.broadcast_status(res, true);
         info!("Wyoming: PTT triggered (asr -> tts)");
         Ok(())
     }
@@ -835,44 +693,57 @@ impl Session {
         &mut self,
         mut reader: BufReader<OwnedReadHalf>,
         writer: &mut OwnedWriteHalf,
+        res: &mut VoiceResources,
         ctx: &SubsystemContext,
-    ) -> Result<()> {
+        suspend_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<VoiceLoopExit> {
         self.streaming = true;
         self.phase = "idle".to_string();
+        self.phase_deadline = None;
         self.vad.reset();
-        self.broadcast_status(true);
+        self.broadcast_status(res, true);
 
-        // Immediately arm hands-free wake-word detection so HA accepts mic chunks
         if let Err(e) = self.start_wake_pipeline(writer).await {
             warn!("Wyoming: failed to start initial wake pipeline: {}", e);
-            return Err(e);
+            return None;
         }
 
         info!("Wyoming: streaming started (capture pipeline -> HA)");
 
         // Read Wyoming events in a dedicated task so `tokio::select!` never
-        // cancels `read_event` mid-frame (between header/data and binary PCM
-        // payload), which would desynchronize the TCP stream.
+        // cancels `read_event` mid-frame.
         let (event_tx, mut event_rx) = mpsc::channel::<Result<Option<WyomingEvent>>>(32);
         let reader_task = tokio::spawn(async move {
             loop {
-                let res = read_event(&mut reader).await;
-                let done = matches!(&res, Ok(None) | Err(_));
-                if event_tx.send(res).await.is_err() || done {
+                let item = read_event(&mut reader).await;
+                let done = matches!(&item, Ok(None) | Err(_));
+                if event_tx.send(item).await.is_err() || done {
                     break;
                 }
             }
         });
 
-        let mut cmd_rx = self.cmd_rx.take();
-        let mut mic_rx = self.mic_rx.take();
-        // 30 ms pacing tick: feeds queued TTS into MixerSlot, updates CortanaSpeaking
-        // envelope level, finishes TTS drain + emits `played`, and clears error LED.
+        let mut cmd_rx = res.cmd_rx.take();
+        let mut mic_rx = res.mic_rx.take();
+        let mut shutdown_rx = ctx.shutdown.resubscribe();
         let mut pace_tick = tokio::time::interval(Duration::from_millis(30));
         pace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut exit_reason: Option<VoiceLoopExit> = None;
 
         while self.streaming {
             tokio::select! {
+                biased;
+                _ = shutdown_rx.recv() => {
+                    exit_reason = Some(VoiceLoopExit::Shutdown);
+                    break;
+                }
+                Ok(()) = suspend_rx.changed() => {
+                    if *suspend_rx.borrow_and_update() {
+                        info!("Wyoming: suspended by group during session");
+                        exit_reason = Some(VoiceLoopExit::Reload(self.cfg.clone()));
+                        break;
+                    }
+                }
                 mic_data = async {
                     if let Some(ref mut consumer) = mic_rx {
                         consumer.rx.recv().await
@@ -883,7 +754,7 @@ impl Session {
                     match mic_data {
                         Some(samples) if !self.muted => {
                             let force_stream = self.phase == "listening" || self.ptt_active;
-                            if self.local_vad && !force_stream {
+                            if self.cfg.local_vad && !force_stream {
                                 let to_send = self.vad.process(&samples);
                                 let mut write_err = false;
                                 for chunk in to_send {
@@ -901,7 +772,7 @@ impl Session {
                                 break;
                             }
                         }
-                        Some(_) => {} // muted during TTS playback
+                        Some(_) => {}
                         None => {
                             warn!("Wyoming: mic capture channel closed");
                             break;
@@ -911,7 +782,7 @@ impl Session {
                 event = event_rx.recv() => {
                     match event {
                         Some(Ok(Some(ev))) => {
-                            if let Err(e) = self.handle_event(ev, writer, ctx).await {
+                            if let Err(e) = self.handle_event(ev, writer, res, ctx).await {
                                 warn!("Wyoming: handle_event error: {}, disconnecting", e);
                                 break;
                             }
@@ -935,76 +806,75 @@ impl Session {
                 } => {
                     if let Some(cmd) = cmd {
                         match cmd {
-                            WyomingCmd::Trigger => {
+                            VoiceSubsystemCmd::Trigger => {
                                 if self.timer_chime_active {
-                                    self.stop_timer_chime();
+                                    self.stop_timer_chime(res);
                                 }
                                 if self.tts_active {
                                     info!("Wyoming: TTS interrupted by Push-to-Talk");
-                                    self.finish_tts(writer).await;
+                                    self.finish_tts(writer, res).await;
                                 }
-                                if let Err(e) = self.start_ptt_pipeline(writer).await {
+                                if let Err(e) = self.start_ptt_pipeline(writer, res).await {
                                     warn!("Wyoming: PTT trigger failed: {}", e);
                                     break;
                                 }
                             }
-                            WyomingCmd::CancelAlert => {
+                            VoiceSubsystemCmd::CancelAlert => {
                                 if self.tts_active {
                                     info!("Wyoming: TTS interrupted by button");
-                                    self.finish_tts(writer).await;
+                                    self.finish_tts(writer, res).await;
                                 } else if self.phase == "timer" {
                                     info!("Wyoming: timer alert cancelled by button");
-                                    self.stop_timer_chime();
+                                    self.stop_timer_chime(res);
                                     self.phase = "idle".to_string();
-                                    self.send_led(LedCmd::VoiceDone);
-                                    self.broadcast_status(true);
+                                    self.send_led(res, LedCmd::VoiceDone);
+                                    self.broadcast_status(res, true);
                                 }
                             }
-                            WyomingCmd::RequestStatus => {
-                                self.broadcast_status(true);
+                            VoiceSubsystemCmd::RequestStatus => {
+                                self.broadcast_status(res, true);
                             }
-                            WyomingCmd::UpdateConfig { enabled, led_style, local_vad } => {
-                                self.enabled = enabled;
-                                self.led_style = if led_style == "stock" {
-                                    "stock".to_string()
-                                } else {
-                                    "cortana".to_string()
-                                };
-                                self.local_vad = local_vad;
+                            VoiceSubsystemCmd::UpdateConfig(new_cfg) => {
+                                let needs_reload = new_cfg.enabled != self.cfg.enabled
+                                    || new_cfg.normalized_protocol() != self.cfg.normalized_protocol()
+                                    || effective_port(&new_cfg) != effective_port(&self.cfg)
+                                    || new_cfg.allowed_ip != self.cfg.allowed_ip
+                                    || new_cfg.device_name != self.cfg.device_name;
+                                self.cfg = new_cfg;
+                                if needs_reload {
+                                    exit_reason = Some(VoiceLoopExit::Reload(self.cfg.clone()));
+                                    break;
+                                }
                                 self.vad.reset();
-                                self.broadcast_status(true);
-                                if !enabled {
-                                    info!("Wyoming: disabled via config, closing session");
-                                    self.streaming = false;
-                                }
+                                self.broadcast_status(res, true);
+                            }
+                            VoiceSubsystemCmd::EsphomeKeyUpdated => {
+                                self.broadcast_status(res, true);
                             }
                         }
                     }
                 }
                 _ = pace_tick.tick() => {
                     if self.tts_active {
-                        self.pump_tts();
-                        // Mixer thread reads in 512-sample periods (256 stereo frames),
-                        // so any tail < 512 samples will never be consumed.
-                        if self.tts_eof && self.tts_queue.is_empty() && self.slot.available() < 512 {
-                            self.finish_tts(writer).await;
+                        self.pump_tts(res);
+                        if self.tts_eof && self.tts_queue.is_empty() && res.slot.available() < 512 {
+                            self.finish_tts(writer, res).await;
                         }
                     } else if self.timer_chime_active {
                         if let Some(deadline) = self.timer_deadline {
                             if Instant::now() >= deadline {
                                 info!("Wyoming: timer alert auto-stopped after 60s");
-                                self.stop_timer_chime();
+                                self.stop_timer_chime(res);
                                 if self.phase == "timer" {
                                     self.phase = "idle".to_string();
-                                    self.send_led(LedCmd::VoiceDone);
-                                    self.broadcast_status(true);
+                                    self.send_led(res, LedCmd::VoiceDone);
+                                    self.broadcast_status(res, true);
                                 }
                             } else {
-                                // Keep at least ~100ms queued so the chime loops gaplessly.
                                 if self.tts_queue.len() < 9600 {
                                     self.tts_queue.extend(generate_timer_chime_cycle());
                                 }
-                                self.pump_tts();
+                                self.pump_tts(res);
                             }
                         }
                     }
@@ -1013,24 +883,21 @@ impl Session {
                             self.error_clear_at = None;
                             if self.phase == "error" {
                                 self.phase = "idle".to_string();
-                                self.send_led(LedCmd::VoiceDone);
-                                self.broadcast_status(true);
+                                self.send_led(res, LedCmd::VoiceDone);
+                                self.broadcast_status(res, true);
                             }
                         }
                     }
                     if let Some(deadline) = self.phase_deadline {
                         if Instant::now() >= deadline {
                             if matches!(self.phase.as_str(), "listening" | "thinking") {
-                                warn!(
-                                    "Wyoming: {} timed out after 20s — resetting to idle",
-                                    self.phase
-                                );
+                                warn!("Wyoming: {} timed out — resetting to idle", self.phase);
                                 self.phase_deadline = None;
                                 self.ptt_active = false;
-                                self.slot.set_duck_requested(false);
+                                res.slot.set_duck_requested(false);
                                 self.phase = "idle".to_string();
-                                self.send_led(LedCmd::VoiceDone);
-                                self.broadcast_status(true);
+                                self.send_led(res, LedCmd::VoiceDone);
+                                self.broadcast_status(res, true);
                                 let _ = self.start_wake_pipeline(writer).await;
                             } else {
                                 self.phase_deadline = None;
@@ -1042,12 +909,9 @@ impl Session {
         }
 
         reader_task.abort();
-
-        // Always restore owned resources for reuse across sessions
-        self.cmd_rx = cmd_rx;
-        self.mic_rx = mic_rx;
-
-        Ok(())
+        res.cmd_rx = cmd_rx;
+        res.mic_rx = mic_rx;
+        exit_reason
     }
 
     // ── Event Handling ──
@@ -1056,6 +920,7 @@ impl Session {
         &mut self,
         event: WyomingEvent,
         writer: &mut OwnedWriteHalf,
+        res: &VoiceResources,
         ctx: &SubsystemContext,
     ) -> Result<()> {
         let now = std::time::SystemTime::now()
@@ -1065,18 +930,17 @@ impl Session {
 
         match event.event_type.as_str() {
             "detect" => {
-                // HA entered WAKE_WORD_START (listening passively for wake word).
-                // Clear any lingering listening/thinking state from a silent pipeline.
                 debug!("Wyoming: detect received (waiting for wake word)");
                 if !self.tts_active && self.phase != "timer" {
                     self.ptt_active = false;
                     self.error_clear_at = None;
-                    self.slot.set_duck_requested(false);
+                    res.slot.set_duck_requested(false);
                     if self.phase != "idle" {
                         self.phase = "idle".to_string();
-                        self.send_voice_cmd(VoiceCmd::PipelineComplete);
-                        self.send_led(LedCmd::VoiceDone);
-                        self.broadcast_status(true);
+                        self.phase_deadline = None;
+                        self.send_voice_cmd(res, VoiceCmd::PipelineComplete);
+                        self.send_led(res, LedCmd::VoiceDone);
+                        self.broadcast_status(res, true);
                     }
                 }
             }
@@ -1093,19 +957,31 @@ impl Session {
                 self.wake_word = name.to_string();
                 self.error_clear_at = None;
                 self.phase = "listening".to_string();
-                self.slot.set_duck_requested(true);
-                self.send_voice_cmd(VoiceCmd::PipelineStarted);
-                self.send_voice_led("L_101_c_listening", true, LedAnimation::CortanaListening);
-                self.broadcast_status(true);
+                self.phase_deadline = Some(Instant::now() + LISTENING_TIMEOUT);
+                res.slot.set_duck_requested(true);
+                self.send_voice_cmd(res, VoiceCmd::PipelineStarted);
+                self.send_voice_led(
+                    res,
+                    "L_101_c_listening",
+                    true,
+                    LedAnimation::CortanaListening,
+                );
+                self.broadcast_status(res, true);
             }
 
             "transcribe" => {
                 debug!("Wyoming: STT started");
                 self.error_clear_at = None;
                 self.phase = "listening".to_string();
-                self.slot.set_duck_requested(true);
-                self.send_voice_led("L_101_c_listening", true, LedAnimation::CortanaListening);
-                self.broadcast_status(true);
+                self.phase_deadline = Some(Instant::now() + LISTENING_TIMEOUT);
+                res.slot.set_duck_requested(true);
+                self.send_voice_led(
+                    res,
+                    "L_101_c_listening",
+                    true,
+                    LedAnimation::CortanaListening,
+                );
+                self.broadcast_status(res, true);
             }
 
             "voice-started" => {
@@ -1115,8 +991,9 @@ impl Session {
             "voice-stopped" => {
                 debug!("Wyoming: voice stopped -> thinking");
                 self.phase = "thinking".to_string();
-                self.send_voice_led("L_104_c_thinking", true, LedAnimation::CortanaThinking);
-                self.broadcast_status(true);
+                self.phase_deadline = Some(Instant::now() + THINKING_TIMEOUT);
+                self.send_voice_led(res, "L_104_c_thinking", true, LedAnimation::CortanaThinking);
+                self.broadcast_status(res, true);
             }
 
             "transcript" => {
@@ -1127,7 +1004,17 @@ impl Session {
                     .unwrap_or("");
                 info!("Wyoming: STT \"{}\"", text);
                 self.last_transcript = text.to_string();
-                self.broadcast_status(true);
+                if self.phase == "listening" {
+                    self.phase = "thinking".to_string();
+                    self.phase_deadline = Some(Instant::now() + THINKING_TIMEOUT);
+                    self.send_voice_led(
+                        res,
+                        "L_104_c_thinking",
+                        true,
+                        LedAnimation::CortanaThinking,
+                    );
+                }
+                self.broadcast_status(res, true);
             }
 
             "synthesize" => {
@@ -1162,23 +1049,25 @@ impl Session {
                     width * 8,
                     channels
                 );
-                self.stop_timer_chime();
+                self.stop_timer_chime(res);
                 self.muted = true;
                 self.error_clear_at = None;
                 self.phase = "speaking".to_string();
-                self.start_playback(rate, channels);
-                self.send_voice_cmd(VoiceCmd::TtsStarted);
+                self.phase_deadline = None;
+                self.start_playback(res, rate, channels);
+                self.send_voice_cmd(res, VoiceCmd::TtsStarted);
                 self.send_voice_led(
+                    res,
                     "L_105_c_cortanaspeaking",
                     true,
                     LedAnimation::CortanaSpeaking { level: 30 },
                 );
-                self.broadcast_status(true);
+                self.broadcast_status(res, true);
             }
 
             "audio-chunk" => {
                 if self.tts_active && !event.payload.is_empty() {
-                    self.enqueue_playback(&event.payload);
+                    self.enqueue_playback(res, &event.payload);
                 }
             }
 
@@ -1189,18 +1078,17 @@ impl Session {
                 debug!(
                     "Wyoming: TTS stream EOF (queued={} samples, slot={} samples)",
                     self.tts_queue.len(),
-                    self.slot.available()
+                    res.slot.available()
                 );
-                // Pad to a full 512-sample mixer period so the final <5ms tail plays cleanly.
-                let total = self.tts_queue.len() + self.slot.available();
+                let total = self.tts_queue.len() + res.slot.available();
                 let rem = total % 512;
                 if rem != 0 {
                     let pad = 512 - rem;
                     self.tts_queue.extend(std::iter::repeat_n(0i32, pad));
                 }
                 self.tts_eof = true;
-                if self.tts_queue.is_empty() && self.slot.available() < 512 {
-                    self.finish_tts(writer).await;
+                if self.tts_queue.is_empty() && res.slot.available() < 512 {
+                    self.finish_tts(writer, res).await;
                 }
             }
 
@@ -1211,18 +1099,20 @@ impl Session {
             "timer-finished" => {
                 info!("Wyoming: timer finished — starting audible chime");
                 self.phase = "timer".to_string();
-                self.start_timer_chime();
-                self.send_voice_led("L_112_c_timer", true, LedAnimation::CortanaError);
-                self.broadcast_status(true);
+                self.phase_deadline = None;
+                self.start_timer_chime(res);
+                self.send_voice_led(res, "L_112_c_timer", true, LedAnimation::CortanaError);
+                self.broadcast_status(res, true);
             }
 
             "timer-cancelled" => {
                 debug!("Wyoming: timer cancelled");
-                self.stop_timer_chime();
+                self.stop_timer_chime(res);
                 if self.phase == "timer" {
                     self.phase = "idle".to_string();
-                    self.send_led(LedCmd::VoiceDone);
-                    self.broadcast_status(true);
+                    self.phase_deadline = None;
+                    self.send_led(res, LedCmd::VoiceDone);
+                    self.broadcast_status(res, true);
                 }
             }
 
@@ -1246,23 +1136,23 @@ impl Session {
                     "Wyoming: HA requested pipeline {} -> {} (restart_on_end={})",
                     start, end, restart_on_end
                 );
-                // Multi-turn follow-up (`continue_conversation` / `assist_satellite.ask_question`):
-                // Home Assistant sends `run-pipeline` with `start_stage: "asr"` right after
-                // `played` to listen for the user's reply without requiring a wake word.
                 if start == "asr" {
-                    self.stop_timer_chime();
+                    self.stop_timer_chime(res);
                     self.muted = false;
                     self.streaming = true;
-                    // Re-arm hands-free wake-word pipeline after this follow-up turn ends
-                    // unless HA explicitly requested `restart_on_end: true`.
                     self.ptt_active = !restart_on_end;
                     self.error_clear_at = None;
                     self.phase = "listening".to_string();
-                    self.phase_deadline = Some(Instant::now() + Duration::from_secs(20));
-                    self.slot.set_duck_requested(true);
-                    self.send_voice_cmd(VoiceCmd::PipelineStarted);
-                    self.send_voice_led("L_101_c_listening", true, LedAnimation::CortanaListening);
-                    self.broadcast_status(true);
+                    self.phase_deadline = Some(Instant::now() + LISTENING_TIMEOUT);
+                    res.slot.set_duck_requested(true);
+                    self.send_voice_cmd(res, VoiceCmd::PipelineStarted);
+                    self.send_voice_led(
+                        res,
+                        "L_101_c_listening",
+                        true,
+                        LedAnimation::CortanaListening,
+                    );
+                    self.broadcast_status(res, true);
                     let audio_start = WyomingEvent::new(
                         "audio-start",
                         json!({
@@ -1300,12 +1190,13 @@ impl Session {
                     .unwrap_or("");
                 warn!("Wyoming: HA error: {}", text);
                 self.muted = false;
-                self.slot.set_duck_requested(false);
+                res.slot.set_duck_requested(false);
                 self.phase = "error".to_string();
+                self.phase_deadline = None;
                 self.error_clear_at = Some(Instant::now() + Duration::from_millis(1800));
-                self.send_voice_cmd(VoiceCmd::Abort);
-                self.send_voice_led("L_108_c_error", false, LedAnimation::CortanaError);
-                self.broadcast_status(true);
+                self.send_voice_cmd(res, VoiceCmd::Abort);
+                self.send_voice_led(res, "L_108_c_error", false, LedAnimation::CortanaError);
+                self.broadcast_status(res, true);
                 if self.ptt_active {
                     self.ptt_active = false;
                     let _ = self.start_wake_pipeline(writer).await;
@@ -1322,63 +1213,60 @@ impl Session {
 
     // ── Buffered & Paced TTS Playback via MixerSlot ──
 
-    fn start_playback(&mut self, rate: u32, channels: u16) {
+    fn start_playback(&mut self, res: &VoiceResources, rate: u32, channels: u16) {
         self.tts_rate = rate.max(8000);
         self.tts_channels = channels.max(1);
         self.tts_queue.clear();
         self.tts_active = true;
         self.tts_eof = false;
-        self.slot.clear();
-        self.slot.set_duck_requested(true);
-        self.slot.set_active(true);
+        res.slot.clear();
+        res.slot.set_duck_requested(true);
+        res.slot.set_active(true);
         debug!(
             "Wyoming: playback started ({}Hz {}ch -> {}Hz stereo via MixerSlot)",
             self.tts_rate, self.tts_channels, MIXER_RATE
         );
     }
 
-    fn enqueue_playback(&mut self, data: &[u8]) {
+    fn enqueue_playback(&mut self, res: &VoiceResources, data: &[u8]) {
         let stereo = decode_tts_to_mixer_stereo(data, self.tts_rate, self.tts_channels);
-        self.tts_queue.extend(stereo);
-        self.pump_tts();
+        let room = MAX_TTS_QUEUE_SAMPLES.saturating_sub(self.tts_queue.len());
+        if stereo.len() <= room {
+            self.tts_queue.extend(stereo);
+        } else {
+            if room > 0 {
+                self.tts_queue.extend(stereo.into_iter().take(room));
+            }
+            warn!("Wyoming: TTS queue reached 120 s cap, dropping excess");
+        }
+        self.pump_tts(res);
     }
 
-    /// Move queued TTS samples into `MixerSlot` without overflowing, and update
-    /// the live Cortana speaking LED envelope from the chunk currently entering playback.
-    fn pump_tts(&mut self) {
+    fn pump_tts(&mut self, res: &VoiceResources) {
+        let classic = normalize_led_style(&self.cfg.led_style) == "classic";
         if self.tts_queue.is_empty() {
-            if self.led_style != "stock" {
-                // Keep a soft idle glow while the last buffered tail drains out
-                let tail_level = if self.slot.available() > 0 { 22 } else { 0 };
-                self.send_led(LedCmd::UpdateSpeakingLevel(tail_level));
+            if classic {
+                let tail_level = if res.slot.available() > 0 { 22 } else { 0 };
+                self.send_led(res, LedCmd::UpdateSpeakingLevel(tail_level));
             }
             return;
         }
 
-        // Keep ~150 ms (~14400 stereo samples) buffered in MixerSlot so playback is
-        // glitch-free while the Cortana speaking LED tracks the speech envelope closely.
         const TARGET_SLOT_SAMPLES: usize = 14_400;
-        let cur_avail = self.slot.available();
+        let cur_avail = res.slot.available();
         if cur_avail >= TARGET_SLOT_SAMPLES {
             return;
         }
 
         let want = (TARGET_SLOT_SAMPLES - cur_avail).min(self.tts_queue.len());
-        let mut batch = Vec::with_capacity(want);
-        for _ in 0..want {
-            if let Some(s) = self.tts_queue.pop_front() {
-                batch.push(s);
-            }
-        }
-
+        let batch: Vec<i32> = self.tts_queue.drain(..want).collect();
         if !batch.is_empty() {
-            if self.led_style != "stock" {
+            if classic {
                 let level = pcm_i32_speech_level(&batch);
-                self.send_led(LedCmd::UpdateSpeakingLevel(level));
+                self.send_led(res, LedCmd::UpdateSpeakingLevel(level));
             }
-            let written = self.slot.push(&batch);
+            let written = res.slot.push(&batch);
             if written < batch.len() {
-                // Put unwritten tail back at the front so nothing is dropped
                 for &s in batch[written..].iter().rev() {
                     self.tts_queue.push_front(s);
                 }
@@ -1386,25 +1274,32 @@ impl Session {
         }
     }
 
-    /// Called only after the final TTS sample has finished draining out of `MixerSlot`.
-    async fn finish_tts(&mut self, writer: &mut OwnedWriteHalf) {
+    async fn finish_tts(&mut self, writer: &mut OwnedWriteHalf, res: &VoiceResources) {
         info!("Wyoming: TTS/announce playback complete");
         self.tts_active = false;
         self.tts_eof = false;
         self.tts_queue.clear();
-        self.slot.set_active(false);
-        self.slot.set_duck_requested(false);
+        res.slot.clear();
+        res.slot.set_active(false);
         self.muted = false;
-        self.phase = "idle".to_string();
 
-        self.send_voice_cmd(VoiceCmd::TtsDone);
+        self.send_voice_cmd(res, VoiceCmd::TtsDone);
         write_event(writer, &WyomingEvent::new("played", json!({})))
             .await
             .ok();
-        self.send_led(LedCmd::VoiceDone);
-        self.broadcast_status(true);
 
-        // If this was a one-shot PTT pipeline, immediately re-arm hands-free wake word
+        if self.timer_chime_active {
+            self.phase = "timer".to_string();
+            res.slot.set_active(true);
+            res.slot.set_duck_requested(true);
+            self.send_voice_led(res, "L_112_c_timer", true, LedAnimation::CortanaError);
+        } else {
+            res.slot.set_duck_requested(false);
+            self.phase = "idle".to_string();
+            self.send_led(res, LedCmd::VoiceDone);
+        }
+        self.broadcast_status(res, true);
+
         if self.ptt_active {
             self.ptt_active = false;
             let _ = self.start_wake_pipeline(writer).await;
@@ -1413,133 +1308,99 @@ impl Session {
 
     // ── Cleanup ──
 
-    fn cleanup(&mut self) {
+    fn cleanup(&mut self, res: &VoiceResources, key_path: &Path) {
         self.streaming = false;
         self.tts_active = false;
         self.tts_eof = false;
         self.tts_queue.clear();
-        self.slot.set_active(false);
-        self.slot.set_duck_requested(false);
+        self.timer_chime_active = false;
+        self.timer_deadline = None;
+        self.phase_deadline = None;
+        res.slot.clear();
+        res.slot.set_active(false);
+        res.slot.set_duck_requested(false);
         self.muted = false;
         self.ptt_active = false;
         self.phase = "idle".to_string();
-        self.send_voice_cmd(VoiceCmd::PipelineComplete);
-        self.send_led(LedCmd::VoiceDone);
-        self.broadcast_status(false);
+        self.refresh_key_status(key_path);
+        self.send_voice_cmd(res, VoiceCmd::PipelineComplete);
+        self.send_led(res, LedCmd::VoiceDone);
+        self.broadcast_status(res, false);
     }
 }
 
-/// Synthesize one 1.5-second stereo 48 kHz S32_LE timer chime cycle:
-/// three warm ascending notes (C5 → E5 → G5, 120 ms each with smooth attack,
-/// exponential decay, and a soft second harmonic) followed by 1.14 s of silence.
-#[cfg(target_os = "linux")]
-fn generate_timer_chime_cycle() -> Vec<i32> {
-    const RATE: usize = MIXER_RATE as usize;
-    const CYCLE_FRAMES: usize = RATE * 3 / 2; // 1.5 s = 72,000 stereo frames
-    const NOTE_FRAMES: usize = RATE * 12 / 100; // 120 ms = 5,760 frames per note
-    const ATTACK_FRAMES: usize = RATE * 6 / 1000; // 6 ms linear fade-in
-    const NOTES_HZ: [f64; 3] = [523.25, 659.25, 783.99]; // C5, E5, G5
-                                                         // Comfortable ~35% full-scale S32_LE amplitude (matches S16 << 16 mixer scale)
-    const AMP: f64 = 0.35 * 32767.0 * 65536.0;
-
-    let mut out = vec![0i32; CYCLE_FRAMES * 2];
-    for (idx, &freq) in NOTES_HZ.iter().enumerate() {
-        let start = idx * NOTE_FRAMES;
-        for i in 0..NOTE_FRAMES {
-            let t = i as f64 / RATE as f64;
-            let attack = if i < ATTACK_FRAMES {
-                i as f64 / ATTACK_FRAMES as f64
-            } else {
-                1.0
-            };
-            let decay = (-t * 14.0).exp();
-            let wave = (2.0 * std::f64::consts::PI * freq * t).sin()
-                + 0.20 * (2.0 * std::f64::consts::PI * freq * 2.0 * t).sin();
-            let sample = (wave * (1.0 / 1.2) * attack * decay * AMP) as i32;
-            let pos = (start + i) * 2;
-            out[pos] = sample;
-            out[pos + 1] = sample;
-        }
-    }
-    out
-}
-
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::audio::mixer::MixerSlot;
+    use crate::subsystem::SubsystemHealth;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::broadcast;
 
-    #[test]
-    fn local_vad_silences_quiet_audio_and_flushes_preroll_on_speech() {
-        let mut vad = LocalVad::new();
-        // Feed 3 quiet chunks (20 ms each = 320 samples) -> should buffer in pre-roll, emit nothing.
-        let quiet = vec![40i16; 320];
-        assert!(vad.process(&quiet).is_empty());
-        assert!(vad.process(&quiet).is_empty());
-        assert!(vad.process(&quiet).is_empty());
+    #[tokio::test]
+    async fn run_wyoming_loop_requires_allowed_ip_and_caps_queue() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
 
-        // Loud speech chunk -> should flush the 3 pre-roll chunks + current chunk (4 total).
-        let loud = vec![6000i16; 320];
-        let emitted = vad.process(&loud);
-        assert_eq!(emitted.len(), 4);
+        let key_path = std::env::temp_dir().join("encore_test_wyoming_nonexistent_key");
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = broadcast::channel(4);
+        let (_suspend_tx, mut suspend_rx) = tokio::sync::watch::channel(false);
+        let mut res = VoiceResources {
+            slot: MixerSlot::new(),
+            mic_rx: None,
+            cmd_rx: Some(cmd_rx),
+            voice_cmd_tx: None,
+            led_tx: None,
+            vol_tx: None,
+            ws_tx: None,
+            interruptible: Arc::new(AtomicBool::new(false)),
+            current_volume: Arc::new(AtomicU8::new(50)),
+        };
+        let cfg = VoiceRuntimeConfig {
+            enabled: true,
+            protocol: "wyoming".into(),
+            device_name: "Test".into(),
+            wyoming_port: port,
+            esphome_port: 6053,
+            allowed_ip: None,
+            led_style: "stock".into(),
+            local_vad: true,
+        };
+        let ctx = SubsystemContext {
+            name: "wyoming",
+            shutdown: shutdown_rx,
+            health: Arc::new(SubsystemHealth::new()),
+        };
 
-        // Next quiet chunk during hangover still streams.
-        assert_eq!(vad.process(&quiet).len(), 1);
-    }
+        let task = tokio::spawn(async move {
+            run_wyoming_loop(cfg, &mut res, &key_path, &ctx, &mut suspend_rx, false).await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 
-    #[test]
-    fn pcm_speech_level_tracks_amplitude() {
-        let silence = vec![0i32; 512];
-        assert_eq!(pcm_i32_speech_level(&silence), 0);
-
-        let soft: Vec<i32> = vec![(1200i32) << 16; 512];
-        let loud: Vec<i32> = vec![(16000i32) << 16; 512];
-        let soft_lvl = pcm_i32_speech_level(&soft);
-        let loud_lvl = pcm_i32_speech_level(&loud);
-        assert!(soft_lvl > 10 && soft_lvl < loud_lvl);
-        assert!((90..=100).contains(&loud_lvl));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn decode_tts_handles_mono_and_stereo() {
-        // 4 mono samples at 24 kHz -> ~8 stereo samples at 48 kHz = 16 i32 values.
-        let mut mono_bytes = Vec::new();
-        for s in [1000i16, 2000, 3000, 4000] {
-            mono_bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        let out_mono = decode_tts_to_mixer_stereo(&mono_bytes, 24000, 1);
-        assert!(!out_mono.is_empty());
-        assert_eq!(out_mono.len() % 2, 0);
-        // L and R channels match for mono input
-        assert_eq!(out_mono[0], out_mono[1]);
-
-        // Stereo input preserves distinct L/R channels
-        let mut stereo_bytes = Vec::new();
-        for (l, r) in [(1000i16, -1000i16), (2000, -2000)] {
-            stereo_bytes.extend_from_slice(&l.to_le_bytes());
-            stereo_bytes.extend_from_slice(&r.to_le_bytes());
-        }
-        let out_stereo = decode_tts_to_mixer_stereo(&stereo_bytes, 48000, 2);
-        assert_eq!(out_stereo.len(), 4);
-        assert_eq!(out_stereo[0], 1000 << 16);
-        assert_eq!(out_stereo[1], (-1000) << 16);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn generate_timer_chime_cycle_produces_expected_stereo_length_and_signal() {
-        let cycle = generate_timer_chime_cycle();
-        // 1.5 s at 48 kHz stereo = 144,000 i32 samples
-        assert_eq!(cycle.len(), 48000 * 3);
-        // Active note region (first 360 ms) has non-zero L/R-matched signal
-        let peak = cycle[..48000 * 36 / 100 * 2]
-            .iter()
-            .map(|s| s.unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        assert!(peak > 100_000_000, "chime should be clearly audible");
-        assert_eq!(cycle[200], cycle[201]);
-        // Trailing silence region is zeroed
-        assert!(cycle[48000 * 2..].iter().all(|&s| s == 0));
+        cmd_tx
+            .send(VoiceSubsystemCmd::UpdateConfig(VoiceRuntimeConfig {
+                enabled: true,
+                protocol: "wyoming".into(),
+                device_name: "Test".into(),
+                wyoming_port: port,
+                esphome_port: 6053,
+                allowed_ip: Some(Ipv4Addr::LOCALHOST),
+                led_style: "stock".into(),
+                local_vad: true,
+            }))
+            .await
+            .unwrap();
+        let exit = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(exit, VoiceLoopExit::Reload(_)));
+        let _ = shutdown_tx.send(());
     }
 }

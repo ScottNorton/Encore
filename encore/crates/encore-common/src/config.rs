@@ -36,6 +36,8 @@ pub struct EncoreConfigFile {
     pub sense: SenseConfig,
     #[serde(default)]
     pub sendspin: SendspinConfig,
+    #[serde(default)]
+    pub voice: VoiceConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,33 +354,124 @@ pub struct HomeAssistantConfig {
 }
 
 fn default_voice_led_style() -> String {
-    "cortana".to_string()
+    "stock".to_string()
+}
+
+fn default_voice_protocol() -> String {
+    "esphome".to_string()
+}
+
+fn default_esphome_port() -> u16 {
+    6053
+}
+
+/// Parse an optional allowed Home Assistant IPv4 address.
+/// Rejects blank strings, unspecified (`0.0.0.0`), multicast, and broadcast.
+pub fn parse_allowed_ipv4(value: Option<&str>) -> Option<std::net::Ipv4Addr> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ip: std::net::Ipv4Addr = trimmed.parse().ok()?;
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return None;
+    }
+    Some(ip)
+}
+
+/// Shared voice satellite configuration (`[voice]` in `config.toml`).
+/// Only one protocol (`"esphome"` or `"wyoming"`) listens and advertises at a time.
+/// Off by default until explicitly enabled in Settings › Integrations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceConfig {
+    /// Enable the voice satellite subsystem (off by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Active voice protocol: `"esphome"` (default) or `"wyoming"`.
+    #[serde(default = "default_voice_protocol")]
+    pub protocol: String,
+    /// TCP port for the ESPHome Native API server (default: 6053).
+    #[serde(default = "default_esphome_port")]
+    pub esphome_port: u16,
+    /// Allowed Home Assistant IPv4 address. Mandatory for Wyoming; optional extra
+    /// IP gate on top of mandatory Noise encryption for ESPHome.
+    #[serde(default)]
+    pub allowed_ip: Option<String>,
+    /// Voice LED animation style: `"stock"` (default) or `"classic"` (legacy `"cortana"` accepted).
+    #[serde(default = "default_voice_led_style")]
+    pub led_style: String,
+    /// Local energy-based VAD gate (streams audio only on speech onset with ~500 ms pre-roll).
+    /// On by default; disabling streams microphone audio continuously to Home Assistant.
+    #[serde(default = "default_true")]
+    pub local_vad: bool,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protocol: default_voice_protocol(),
+            esphome_port: default_esphome_port(),
+            allowed_ip: None,
+            led_style: default_voice_led_style(),
+            local_vad: true,
+        }
+    }
+}
+
+impl VoiceConfig {
+    /// Return the validated allowed Home Assistant IPv4 address, if configured.
+    pub fn allowed_client(&self) -> Option<std::net::Ipv4Addr> {
+        parse_allowed_ipv4(self.allowed_ip.as_deref())
+    }
+
+    /// Normalize the protocol string to `"esphome"` or `"wyoming"`.
+    pub fn normalized_protocol(&self) -> &'static str {
+        if self.protocol.eq_ignore_ascii_case("wyoming") {
+            "wyoming"
+        } else {
+            "esphome"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WyomingConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     pub server_host: Option<String>,
     pub server_port: Option<u16>,
-    /// Voice LED animation style: `"cortana"` (programmatic voice-reactive halo)
-    /// or `"stock"` (`/usr/share/lights/*.bin` with programmatic fallback).
+    /// Allowed Home Assistant IPv4 address (required before Wyoming opens port 10700).
+    #[serde(default)]
+    pub allowed_ip: Option<String>,
+    /// Voice LED animation style: `"stock"` (default) or `"classic"` (legacy `"cortana"` accepted).
     #[serde(default = "default_voice_led_style")]
     pub led_style: String,
     /// Optional local VAD gate (only streams mic audio to HA when voice activity
-    /// is detected, with ~500 ms pre-roll). Off by default for zero-miss wake word.
-    #[serde(default)]
+    /// is detected, with ~500 ms pre-roll). On by default; when off, mic audio streams continuously.
+    #[serde(default = "default_true")]
     pub local_vad: bool,
+}
+
+impl WyomingConfig {
+    /// Return the validated allowed Home Assistant IPv4 address, if enabled and set.
+    pub fn allowed_client(&self) -> Option<std::net::Ipv4Addr> {
+        if !self.enabled {
+            return None;
+        }
+        parse_allowed_ipv4(self.allowed_ip.as_deref())
+    }
 }
 
 impl Default for WyomingConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             server_host: None,
             server_port: None,
+            allowed_ip: None,
             led_style: default_voice_led_style(),
-            local_vad: false,
+            local_vad: true,
         }
     }
 }
@@ -577,17 +670,33 @@ impl Default for EncoreConfigFile {
             },
             sense: SenseConfig::default(),
             sendspin: SendspinConfig::default(),
+            voice: VoiceConfig::default(),
         }
     }
 }
 
 impl EncoreConfigFile {
-    /// Load config from TOML file, or return defaults if file doesn't exist
+    /// Load config from TOML file, or return defaults if file doesn't exist.
+    ///
+    /// Legacy configs that contain `[wyoming]` with `enabled = true` and no
+    /// `[voice]` table are migrated into `cfg.voice` in memory so upgrading
+    /// speakers keep working while fresh installs default to voice disabled.
     #[cfg(feature = "toml")]
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         if path.exists() {
             let content = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&content)?)
+            let mut cfg: Self = toml::from_str(&content)?;
+            if let Ok(raw) = toml::from_str::<toml::Value>(&content) {
+                if raw.get("voice").is_none() && raw.get("wyoming").is_some() && cfg.wyoming.enabled
+                {
+                    cfg.voice.enabled = true;
+                    cfg.voice.protocol = "wyoming".to_string();
+                    cfg.voice.allowed_ip = cfg.wyoming.allowed_ip.clone();
+                    cfg.voice.led_style = cfg.wyoming.led_style.clone();
+                    cfg.voice.local_vad = cfg.wyoming.local_vad;
+                }
+            }
+            Ok(cfg)
         } else {
             Ok(Self::default())
         }
@@ -724,9 +833,16 @@ mod tests {
         assert!(cfg.bluetooth.enabled);
         assert!(cfg.bluetooth.discoverable);
         assert!(!cfg.homeassistant.enabled);
-        assert!(cfg.wyoming.enabled);
-        assert_eq!(cfg.wyoming.led_style, "cortana");
-        assert!(!cfg.wyoming.local_vad);
+        assert!(!cfg.wyoming.enabled);
+        assert_eq!(cfg.wyoming.led_style, "stock");
+        assert!(cfg.wyoming.local_vad);
+        assert!(cfg.wyoming.allowed_ip.is_none());
+        assert!(!cfg.voice.enabled);
+        assert_eq!(cfg.voice.protocol, "esphome");
+        assert_eq!(cfg.voice.esphome_port, 6053);
+        assert!(cfg.voice.allowed_ip.is_none());
+        assert_eq!(cfg.voice.led_style, "stock");
+        assert!(cfg.voice.local_vad);
         assert!(cfg.network.ap_keep_alive);
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
@@ -826,6 +942,7 @@ mqtt_port = 1883
                 enabled: true,
                 server_host: Some("ha.local".into()),
                 server_port: Some(10300),
+                allowed_ip: Some("192.168.1.10".into()),
                 led_style: "stock".into(),
                 local_vad: true,
             },
@@ -847,6 +964,14 @@ mqtt_port = 1883
                 port: 8929,
                 unpaired_access: false,
                 output_delay_ms: 45,
+            },
+            voice: VoiceConfig {
+                enabled: true,
+                protocol: "esphome".into(),
+                esphome_port: 6054,
+                allowed_ip: Some("192.168.1.20".into()),
+                led_style: "classic".into(),
+                local_vad: false,
             },
         };
 
@@ -870,6 +995,8 @@ mqtt_port = 1883
         );
         assert!(parsed.wyoming.enabled);
         assert_eq!(parsed.wyoming.server_port, Some(10300));
+        assert_eq!(parsed.wyoming.allowed_ip.as_deref(), Some("192.168.1.10"));
+        assert_eq!(parsed.voice, original.voice);
         assert_eq!(parsed.network.wifi_ssid.as_deref(), Some("MyWifi"));
         assert!(!parsed.network.ap_keep_alive);
         assert_eq!(parsed.debug.default_mode, "trace");
@@ -1091,5 +1218,74 @@ key = "value"
             assert_eq!(cfg.device.name, "Test");
         }
         // If it fails, that's also valid info — means we have strict parsing
+    }
+
+    #[test]
+    fn voice_allowed_client_validates_ipv4() {
+        let mut cfg = VoiceConfig::default();
+        assert_eq!(cfg.allowed_client(), None);
+        for bad in [
+            "",
+            "   ",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "not-an-ip",
+        ] {
+            cfg.allowed_ip = Some(bad.into());
+            assert_eq!(
+                cfg.allowed_client(),
+                None,
+                "expected {bad:?} to be rejected"
+            );
+        }
+        cfg.allowed_ip = Some(" 192.168.1.10 ".into());
+        assert_eq!(
+            cfg.allowed_client(),
+            Some(std::net::Ipv4Addr::new(192, 168, 1, 10))
+        );
+    }
+
+    #[test]
+    fn voice_normalized_protocol_defaults_to_esphome() {
+        let mut cfg = VoiceConfig::default();
+        assert_eq!(cfg.normalized_protocol(), "esphome");
+        cfg.protocol = "Wyoming".into();
+        assert_eq!(cfg.normalized_protocol(), "wyoming");
+        cfg.protocol = "unknown".into();
+        assert_eq!(cfg.normalized_protocol(), "esphome");
+    }
+
+    #[test]
+    fn load_migrates_legacy_enabled_wyoming_only_without_voice_section() {
+        let dir = std::env::temp_dir().join("encore_test_voice_migration");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // Legacy enabled [wyoming] without [voice] migrates into cfg.voice.
+        std::fs::write(
+            &path,
+            "[wyoming]\nenabled = true\nallowed_ip = \"192.168.1.50\"\nled_style = \"cortana\"\nlocal_vad = false\n",
+        )
+        .unwrap();
+        let migrated = EncoreConfigFile::load(&path).unwrap();
+        assert!(migrated.voice.enabled);
+        assert_eq!(migrated.voice.protocol, "wyoming");
+        assert_eq!(migrated.voice.allowed_ip.as_deref(), Some("192.168.1.50"));
+        assert_eq!(migrated.voice.led_style, "cortana");
+        assert!(!migrated.voice.local_vad);
+
+        // Explicit [voice] wins over legacy [wyoming].
+        std::fs::write(
+            &path,
+            "[wyoming]\nenabled = true\n[voice]\nenabled = false\nprotocol = \"esphome\"\n",
+        )
+        .unwrap();
+        let explicit = EncoreConfigFile::load(&path).unwrap();
+        assert!(!explicit.voice.enabled);
+        assert_eq!(explicit.voice.protocol, "esphome");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -380,7 +380,10 @@ fn save_config() {
             s.config.as_ref().and_then(|c| c.mqtt_password.clone())
         }),
         wyoming_enabled: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.wyoming_enabled).unwrap_or(true)
+            s.config
+                .as_ref()
+                .map(|c| c.wyoming_enabled)
+                .unwrap_or(false)
         }),
         wyoming_host: crate::state::with(|s| {
             s.config.as_ref().and_then(|c| c.wyoming_host.clone())
@@ -390,13 +393,40 @@ fn save_config() {
             s.config
                 .as_ref()
                 .map(|c| c.wyoming_led_style.clone())
-                .unwrap_or_else(|| "cortana".into())
+                .unwrap_or_else(|| "stock".into())
         }),
         wyoming_local_vad: crate::state::with(|s| {
             s.config
                 .as_ref()
                 .map(|c| c.wyoming_local_vad)
+                .unwrap_or(true)
+        }),
+        voice_enabled: crate::state::with(|s| {
+            s.config.as_ref().map(|c| c.voice_enabled).unwrap_or(false)
+        }),
+        voice_protocol: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.voice_protocol.clone())
+                .unwrap_or_else(|| "esphome".into())
+        }),
+        esphome_port: crate::state::with(|s| {
+            s.config.as_ref().map(|c| c.esphome_port).unwrap_or(6053)
+        }),
+        voice_allowed_ip: crate::state::with(|s| {
+            s.config.as_ref().and_then(|c| c.voice_allowed_ip.clone())
+        }),
+        esphome_has_key: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.esphome_has_key)
                 .unwrap_or(false)
+        }),
+        esphome_key_fingerprint: crate::state::with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| c.esphome_key_fingerprint.clone())
+                .unwrap_or_default()
         }),
         wifi_ssid: {
             let v = get_input_value("cfg-wifi-ssid");

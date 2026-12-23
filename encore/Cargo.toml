@@ -58,6 +58,7 @@ hmac = "0.12"
 sha2 = "0.10"
 curve25519-dalek = { version = "4.1", default-features = false }
 getrandom = "0.2"
+webpki-roots = "0.26"
 
 [profile.dev]
 panic = "unwind"

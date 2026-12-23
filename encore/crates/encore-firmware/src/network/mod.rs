@@ -51,9 +51,72 @@ pub enum NetworkCmd {
         name: String,
         port: u16,
     },
-    /// Enable/disable `_wyoming._tcp` mDNS advertisement live when Wyoming
-    /// is toggled in config.
-    SetWyomingAdvertised { advertise: bool, port: u16 },
+    /// Replace any active voice satellite mDNS record (`_wyoming._tcp` or
+    /// `_esphomelib._tcp`) so only the active protocol is advertised.
+    SetVoiceService(VoiceMdnsSpec),
+}
+
+/// Desired voice satellite mDNS advertisement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceMdnsSpec {
+    Disabled,
+    Wyoming { name: String, port: u16 },
+    Esphome { friendly_name: String, port: u16 },
+}
+
+/// Build the mDNS service record for the active voice protocol, if enabled.
+pub(crate) fn build_voice_mdns_service(
+    spec: &VoiceMdnsSpec,
+    hostname: &str,
+) -> Option<mdns::MdnsService> {
+    match spec {
+        VoiceMdnsSpec::Disabled => None,
+        VoiceMdnsSpec::Wyoming { name, port } => {
+            let effective_port = if *port == 0 {
+                crate::wyoming::DEFAULT_PORT
+            } else {
+                *port
+            };
+            Some(mdns::MdnsService {
+                service_type: "_wyoming._tcp".into(),
+                instance_name: name.clone(),
+                port: effective_port,
+                txt: vec![],
+            })
+        }
+        VoiceMdnsSpec::Esphome {
+            friendly_name,
+            port,
+        } => {
+            let effective_port = if *port == 0 {
+                crate::esphome::DEFAULT_PORT
+            } else {
+                *port
+            };
+            let mac = crate::voice::audio::format_mac_lower_no_sep(
+                &crate::voice::audio::read_wlan_mac_bytes(),
+            );
+            Some(mdns::MdnsService {
+                service_type: "_esphomelib._tcp".into(),
+                instance_name: dhcp_name(hostname),
+                port: effective_port,
+                txt: vec![
+                    format!("friendly_name={friendly_name}"),
+                    format!("version={}", encore_common::VERSION),
+                    format!("mac={mac}"),
+                    "platform=Linux".into(),
+                    "board=hk-invoke".into(),
+                    "network=wifi".into(),
+                    format!(
+                        "api_encryption={}",
+                        crate::esphome::noise::NOISE_PROTOCOL_NAME
+                    ),
+                    "project_name=encore.invoke".into(),
+                    format!("project_version={}", encore_common::VERSION),
+                ],
+            })
+        }
+    }
 }
 
 /// Internal state machine states.
@@ -951,16 +1014,31 @@ impl Subsystem for NetworkSubsystem {
                         }
                         Some(NetworkCmd::SetDeviceName(name)) => {
                             let new_hostname = sanitize_hostname(&name);
-                            let mut sendspin_renamed = false;
+                            let mut service_renamed = false;
+                            let esphome_instance = dhcp_name(&new_hostname);
                             for svc in &mut self.mdns_services {
                                 if svc.service_type == "_sendspin._tcp" && svc.instance_name != name {
                                     svc.instance_name = name.clone();
                                     svc.txt.retain(|t| !t.starts_with("name="));
                                     svc.txt.push(format!("name={name}"));
-                                    sendspin_renamed = true;
+                                    service_renamed = true;
+                                } else if svc.service_type == "_wyoming._tcp"
+                                    && svc.instance_name != name
+                                {
+                                    svc.instance_name = name.clone();
+                                    service_renamed = true;
+                                } else if svc.service_type == "_esphomelib._tcp" {
+                                    let expected_txt = format!("friendly_name={name}");
+                                    let has_txt = svc.txt.contains(&expected_txt);
+                                    if svc.instance_name != esphome_instance || !has_txt {
+                                        svc.instance_name = esphome_instance.clone();
+                                        svc.txt.retain(|t| !t.starts_with("friendly_name="));
+                                        svc.txt.push(expected_txt);
+                                        service_renamed = true;
+                                    }
                                 }
                             }
-                            if new_hostname != self.hostname || sendspin_renamed {
+                            if new_hostname != self.hostname || service_renamed {
                                 let hostname_changed = new_hostname != self.hostname;
                                 if hostname_changed {
                                     info!("Network: hostname changed {} -> {}", self.hostname, new_hostname);
@@ -1059,30 +1137,47 @@ impl Subsystem for NetworkSubsystem {
                                 }
                             }
                         }
-                        Some(NetworkCmd::SetWyomingAdvertised { advertise, port }) => {
-                            let svc_type = "_wyoming._tcp";
-                            let instance_name = self
+                        Some(NetworkCmd::SetVoiceService(spec)) => {
+                            let current: Vec<(String, String, u16, Vec<String>)> = self
                                 .mdns_services
                                 .iter()
-                                .find(|s| s.service_type == "_encore._tcp")
-                                .map(|s| s.instance_name.clone())
-                                .unwrap_or_else(|| "Encore".to_string());
-                            let current = self
-                                .mdns_services
+                                .filter(|s| {
+                                    matches!(
+                                        s.service_type.as_str(),
+                                        "_wyoming._tcp" | "_esphomelib._tcp"
+                                    )
+                                })
+                                .map(|s| {
+                                    (
+                                        s.service_type.clone(),
+                                        s.instance_name.clone(),
+                                        s.port,
+                                        s.txt.clone(),
+                                    )
+                                })
+                                .collect();
+                            let desired_svc = build_voice_mdns_service(&spec, &self.hostname);
+                            let desired: Vec<(String, String, u16, Vec<String>)> = desired_svc
                                 .iter()
-                                .find(|s| s.service_type == svc_type)
-                                .map(|s| s.port);
-                            let desired = if advertise { Some(port) } else { None };
+                                .map(|s| {
+                                    (
+                                        s.service_type.clone(),
+                                        s.instance_name.clone(),
+                                        s.port,
+                                        s.txt.clone(),
+                                    )
+                                })
+                                .collect();
                             if current != desired {
-                                info!("Network: wyoming mDNS {:?} -> {:?}", current, desired);
-                                self.mdns_services.retain(|s| s.service_type != svc_type);
-                                if let Some(p) = desired {
-                                    self.mdns_services.push(mdns::MdnsService {
-                                        service_type: svc_type.into(),
-                                        instance_name,
-                                        port: p,
-                                        txt: vec![],
-                                    });
+                                info!("Network: voice mDNS {:?} -> {:?}", current, desired);
+                                self.mdns_services.retain(|s| {
+                                    !matches!(
+                                        s.service_type.as_str(),
+                                        "_wyoming._tcp" | "_esphomelib._tcp"
+                                    )
+                                });
+                                if let Some(svc) = desired_svc {
+                                    self.mdns_services.push(svc);
                                 }
                                 self.unregister_mdns();
                                 if matches!(
@@ -1632,7 +1727,7 @@ fn read_interface_ip(iface: &str) -> Option<String> {
 
 /// Extract the short name from a `.local` hostname for DHCP registration.
 /// `"encore.local"` → `"encore"`, `"living-room.local"` → `"living-room"`.
-fn dhcp_name(hostname: &str) -> String {
+pub(crate) fn dhcp_name(hostname: &str) -> String {
     hostname
         .strip_suffix(".local")
         .unwrap_or(hostname)

@@ -829,15 +829,23 @@ pub enum ServerMsg {
     serde::Deserialize,
 )]
 pub struct VoiceStatus {
+    #[serde(default = "default_voice_protocol")]
+    pub protocol: String,
     pub enabled: bool,
     pub connected: bool,
-    /// Current pipeline phase: `"idle"`, `"listening"`, `"thinking"`, `"speaking"`, `"error"`, `"timer"`.
+    /// Current pipeline phase: `"idle"`, `"listening"`, `"thinking"`, `"speaking"`, `"error"`, `"timer"`, `"disabled"`.
     pub state: String,
     pub port: u16,
     pub wake_word: String,
     pub last_transcript: String,
     pub led_style: String,
     pub local_vad: bool,
+    #[serde(default)]
+    pub esphome_has_key: bool,
+    #[serde(default)]
+    pub esphome_key_fingerprint: String,
+    #[serde(default)]
+    pub status_detail: String,
 }
 
 /// Dashboard -> Firmware messages
@@ -927,7 +935,15 @@ pub enum ClientMsg {
 }
 
 fn default_voice_led_style() -> String {
-    "cortana".to_string()
+    "stock".to_string()
+}
+
+fn default_voice_protocol() -> String {
+    "esphome".to_string()
+}
+
+fn default_esphome_port() -> u16 {
+    6053
 }
 
 fn default_sendspin_port() -> u16 {
@@ -978,6 +994,20 @@ pub struct EncoreConfig {
     pub wyoming_led_style: String,
     #[serde(default)]
     pub wyoming_local_vad: bool,
+    #[serde(default)]
+    pub voice_enabled: bool,
+    #[serde(default = "default_voice_protocol")]
+    pub voice_protocol: String,
+    #[serde(default = "default_esphome_port")]
+    pub esphome_port: u16,
+    #[serde(default)]
+    pub voice_allowed_ip: Option<String>,
+    /// Runtime-only status: whether `/lsync/encore/esphome_key` holds a valid 32-byte PSK.
+    #[serde(default)]
+    pub esphome_has_key: bool,
+    /// Runtime-only status: non-secret 8-char hex fingerprint of the configured Noise PSK.
+    #[serde(default)]
+    pub esphome_key_fingerprint: String,
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
     pub ap_keep_alive: bool,
@@ -1038,8 +1068,14 @@ impl EncoreConfig {
             wyoming_enabled: cfg.wyoming.enabled,
             wyoming_host: cfg.wyoming.server_host.clone(),
             wyoming_port: cfg.wyoming.server_port,
-            wyoming_led_style: cfg.wyoming.led_style.clone(),
-            wyoming_local_vad: cfg.wyoming.local_vad,
+            wyoming_led_style: cfg.voice.led_style.clone(),
+            wyoming_local_vad: cfg.voice.local_vad,
+            voice_enabled: cfg.voice.enabled,
+            voice_protocol: cfg.voice.protocol.clone(),
+            esphome_port: cfg.voice.esphome_port,
+            voice_allowed_ip: cfg.voice.allowed_ip.clone(),
+            esphome_has_key: false,
+            esphome_key_fingerprint: String::new(),
             wifi_ssid: cfg.network.wifi_ssid.clone(),
             wifi_password: cfg.network.wifi_password.clone(),
             ap_keep_alive: cfg.network.ap_keep_alive,
@@ -1137,12 +1173,26 @@ impl EncoreConfig {
                     .clone()
                     .or_else(|| existing.homeassistant.mqtt_password.clone()),
             },
-            wyoming: WyomingConfig {
-                enabled: self.wyoming_enabled,
-                server_host: self.wyoming_host.clone(),
-                server_port: self.wyoming_port,
-                led_style: self.wyoming_led_style.clone(),
-                local_vad: self.wyoming_local_vad,
+            wyoming: {
+                let voice_protocol = if self.voice_protocol.eq_ignore_ascii_case("wyoming") {
+                    "wyoming".to_string()
+                } else {
+                    "esphome".to_string()
+                };
+                let voice_allowed_ip = self
+                    .voice_allowed_ip
+                    .clone()
+                    .or_else(|| existing.voice.allowed_ip.clone())
+                    .map(|ip| ip.trim().to_string())
+                    .filter(|ip| !ip.is_empty());
+                WyomingConfig {
+                    enabled: self.voice_enabled && voice_protocol == "wyoming",
+                    server_host: self.wyoming_host.clone(),
+                    server_port: self.wyoming_port,
+                    allowed_ip: voice_allowed_ip,
+                    led_style: self.wyoming_led_style.clone(),
+                    local_vad: self.wyoming_local_vad,
+                }
             },
             network: NetworkConfig {
                 // Preserve existing WiFi credentials if the config panel sends None.
@@ -1205,6 +1255,31 @@ impl EncoreConfig {
                 },
                 unpaired_access: self.sendspin_unpaired_access,
                 output_delay_ms: self.sendspin_output_delay_ms.min(5000),
+            },
+            voice: {
+                let voice_protocol = if self.voice_protocol.eq_ignore_ascii_case("wyoming") {
+                    "wyoming".to_string()
+                } else {
+                    "esphome".to_string()
+                };
+                let voice_allowed_ip = self
+                    .voice_allowed_ip
+                    .clone()
+                    .or_else(|| existing.voice.allowed_ip.clone())
+                    .map(|ip| ip.trim().to_string())
+                    .filter(|ip| !ip.is_empty());
+                VoiceConfig {
+                    enabled: self.voice_enabled,
+                    protocol: voice_protocol,
+                    esphome_port: if self.esphome_port == 0 {
+                        default_esphome_port()
+                    } else {
+                        self.esphome_port
+                    },
+                    allowed_ip: voice_allowed_ip,
+                    led_style: self.wyoming_led_style.clone(),
+                    local_vad: self.wyoming_local_vad,
+                }
             },
         }
     }
@@ -1906,6 +1981,7 @@ mod tests {
                 enabled: true,
                 server_host: Some("ha.local".into()),
                 server_port: Some(10300),
+                allowed_ip: None,
                 led_style: "cortana".into(),
                 local_vad: false,
             },
@@ -1926,6 +2002,7 @@ mod tests {
             },
             sense: crate::config::SenseConfig::default(),
             sendspin: crate::config::SendspinConfig::default(),
+            voice: crate::config::VoiceConfig::default(),
         };
 
         let proto = EncoreConfig::from_file(&file_cfg);
@@ -2584,8 +2661,14 @@ mod tests {
             wyoming_enabled: true,
             wyoming_host: Some("wyo.host".into()),
             wyoming_port: Some(10301),
-            wyoming_led_style: "stock".into(),
-            wyoming_local_vad: true,
+            wyoming_led_style: "classic".into(),
+            wyoming_local_vad: false,
+            voice_enabled: true,
+            voice_protocol: "wyoming".into(),
+            esphome_port: 6054,
+            voice_allowed_ip: Some("192.168.1.10".into()),
+            esphome_has_key: false,
+            esphome_key_fingerprint: String::new(),
             wifi_ssid: Some("wifi-ssid".into()),
             wifi_password: Some("wifi-pass".into()),
             ap_keep_alive: false,
@@ -2612,6 +2695,24 @@ mod tests {
             format!("{proto2:?}"),
             "an editable field was dropped in from_file or to_file_merge"
         );
+    }
+
+    #[test]
+    fn older_clients_keep_the_allowed_voice_address_and_blank_clears_it() {
+        let mut existing = crate::config::EncoreConfigFile::default();
+        existing.voice.allowed_ip = Some("192.168.1.10".into());
+
+        // A client built before the field existed doesn't send it at all.
+        let mut json = serde_json::to_value(EncoreConfig::from_file(&existing)).unwrap();
+        json.as_object_mut().unwrap().remove("voice_allowed_ip");
+        let mut proto: EncoreConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            proto.to_file_merge(&existing).voice.allowed_ip.as_deref(),
+            Some("192.168.1.10")
+        );
+
+        proto.voice_allowed_ip = Some(String::new());
+        assert_eq!(proto.to_file_merge(&existing).voice.allowed_ip, None);
     }
 
     #[test]

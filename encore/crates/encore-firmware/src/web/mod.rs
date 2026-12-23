@@ -65,6 +65,10 @@ pub struct AppState {
     pub wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state for reconnecting clients (set by network subsystem).
     pub network_state_cache: crate::network::NetworkStateCache,
+    /// Voice satellite command channel (for live Noise PSK updates).
+    pub voice_cmd_tx: Option<mpsc::Sender<crate::voice::VoiceSubsystemCmd>>,
+    /// Network command channel (for syncing `_esphomelib._tcp` mDNS on key change).
+    pub network_cmd_tx: Option<mpsc::Sender<crate::network::NetworkCmd>>,
 }
 
 /// Web server subsystem.
@@ -90,6 +94,10 @@ pub struct WebSubsystem {
     wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state (shared with network subsystem).
     network_state_cache: crate::network::NetworkStateCache,
+    /// Voice satellite command channel (shared with voice subsystem).
+    voice_cmd_tx: Option<mpsc::Sender<crate::voice::VoiceSubsystemCmd>>,
+    /// Network command channel (shared with network subsystem).
+    network_cmd_tx: Option<mpsc::Sender<crate::network::NetworkCmd>>,
 }
 
 impl WebSubsystem {
@@ -107,6 +115,8 @@ impl WebSubsystem {
             boot_source: "unknown".to_string(),
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
+            voice_cmd_tx: None,
+            network_cmd_tx: None,
         }
     }
 
@@ -137,7 +147,7 @@ impl WebSubsystem {
         self.safe_mode = safe_mode;
     }
 
-    /// Set boot source ("next", "lsync", "rootfs", "dev", "unknown").
+    /// Set boot source ("next", "lsync", "rootfs", "dev", or "unknown").
     pub fn set_boot_source(&mut self, source: String) {
         self.boot_source = source;
     }
@@ -155,6 +165,16 @@ impl WebSubsystem {
     /// Set the shared network state cache (from network subsystem).
     pub fn set_network_state_cache(&mut self, cache: crate::network::NetworkStateCache) {
         self.network_state_cache = cache;
+    }
+
+    /// Set the voice subsystem command channel for key rotation endpoints.
+    pub fn set_voice_cmd_tx(&mut self, tx: mpsc::Sender<crate::voice::VoiceSubsystemCmd>) {
+        self.voice_cmd_tx = Some(tx);
+    }
+
+    /// Set the network command channel for syncing voice mDNS advertisements.
+    pub fn set_network_cmd_tx(&mut self, tx: mpsc::Sender<crate::network::NetworkCmd>) {
+        self.network_cmd_tx = Some(tx);
     }
 }
 
@@ -181,6 +201,8 @@ impl Subsystem for WebSubsystem {
             boot_source: self.boot_source.clone(),
             wifi_result_cache: self.wifi_result_cache.clone(),
             network_state_cache: self.network_state_cache.clone(),
+            voice_cmd_tx: self.voice_cmd_tx.clone(),
+            network_cmd_tx: self.network_cmd_tx.clone(),
         });
 
         // Spawn 1Hz system status broadcaster
@@ -271,6 +293,11 @@ impl Subsystem for WebSubsystem {
                 post(api::firmware_flash_handler).layer(axum::extract::DefaultBodyLimit::disable()),
             )
             .route("/api/wifi/scan", get(api::wifi_scan_handler))
+            .route(
+                "/api/esphome/key/generate",
+                post(api::esphome_key_generate_handler),
+            )
+            .route("/api/esphome/key", post(api::esphome_key_set_handler))
             .route("/api/reboot", post(api::reboot_handler))
             .route("/api/factory-reset", post(api::factory_reset_handler))
             .route("/ca.crt", get(tls::ca_cert_handler))
@@ -630,6 +657,11 @@ async fn run_http_portal(
             post(api::firmware_flash_handler).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/api/wifi/scan", get(api::wifi_scan_handler))
+        .route(
+            "/api/esphome/key/generate",
+            post(api::esphome_key_generate_handler),
+        )
+        .route("/api/esphome/key", post(api::esphome_key_set_handler))
         .route("/api/reboot", post(api::reboot_handler))
         .route("/api/factory-reset", post(api::factory_reset_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))

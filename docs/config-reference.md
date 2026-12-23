@@ -72,10 +72,20 @@ enabled = false
 # mqtt_user = "user"
 # mqtt_password = "password"
 
+[voice]
+enabled = false
+protocol = "esphome"
+esphome_port = 6053
+# allowed_ip = "192.168.1.50"
+led_style = "stock"
+local_vad = true
+
 [wyoming]
 enabled = false
-# server_host = "ha.local"
-# server_port = 10300
+server_port = 10700
+# allowed_ip = "192.168.1.50"
+led_style = "stock"
+local_vad = true
 
 [network]
 # wifi_ssid = "MyNetwork"
@@ -292,17 +302,43 @@ Home Assistant changes currently require a reboot.
 
 ---
 
+### `[voice]`
+
+Unified Home Assistant voice satellite configuration (ESPHome Native API or
+Wyoming, mutually exclusive). See [voice-assistant.md](voice-assistant.md) for
+setup and security details.
+
+| Field          | Type           | Default     | Description |
+|----------------|----------------|-------------|-------------|
+| `enabled`      | bool           | `false`     | Master enable toggle. Both TCP `6053` and `10700` stay closed when `false`. |
+| `protocol`     | string         | `"esphome"` | Active protocol: `"esphome"` (recommended) or `"wyoming"`. |
+| `esphome_port` | u16            | `6053`      | TCP listen port for ESPHome Native API. |
+| `allowed_ip`   | string or null | *unset*     | Optional IPv4 allowlist for ESPHome; **required** before Wyoming opens port `10700`. |
+| `led_style`    | string         | `"stock"`   | `"stock"` (`.bin` animations with fallback) or `"classic"` (voice-reactive ring; legacy `"cortana"` accepted). |
+| `local_vad`    | bool           | `true`      | Gate quiet audio locally with 500 ms pre-roll & 1.5 s hangover. Setting `false` streams mic audio continuously over the LAN while armed. |
+
+The ESPHome `Noise_NNpsk0_25519_ChaChaPoly_SHA256` pre-shared key is stored as
+32 raw bytes with `0600` permissions at `/lsync/encore/esphome_key` — never in
+`config.toml` — and is deleted on factory reset. Voice changes apply live from
+**Settings › Integrations** without requiring a reboot.
+
+---
+
 ### `[wyoming]`
 
-Wyoming voice satellite protocol for Home Assistant voice pipelines.
+Legacy Wyoming voice satellite protocol settings (active when
+`[voice] protocol = "wyoming"` and `enabled = true`).
 
-| Field         | Type           | Default | Description |
-|---------------|----------------|---------|-------------|
-| `enabled`     | bool           | `false` | Enable the Wyoming voice satellite. |
-| `server_host` | string or null | *unset* | Wyoming server hostname (your Home Assistant instance). |
-| `server_port` | u16 or null    | *unset* | Wyoming server port (typically `10300`). |
+| Field         | Type           | Default   | Description |
+|---------------|----------------|-----------|-------------|
+| `enabled`     | bool           | `false`   | Legacy enable flag (migrated to `[voice]` automatically if no `[voice]` section exists). |
+| `server_host` | string or null | *unset*   | Reserved legacy field. |
+| `server_port` | u16 or null    | `10700`   | TCP listen port when Wyoming is active. |
+| `allowed_ip`  | string or null | *unset*   | Legacy alias for Home Assistant IPv4 allowlist (required to bind port `10700`). |
+| `led_style`   | string         | `"stock"` | `"stock"` or `"classic"` (legacy `"cortana"` accepted). |
+| `local_vad`   | bool           | `true`    | Gate quiet audio locally before streaming to Home Assistant. |
 
-Wyoming changes currently require a reboot.
+Changes apply live from **Settings › Integrations** without requiring a reboot.
 
 ---
 

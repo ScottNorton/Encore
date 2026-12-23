@@ -680,6 +680,9 @@ pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
 
     let _ = std::fs::remove_file("/lsync/encore/config.toml");
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
+    crate::esphome::noise::delete_psk(std::path::Path::new(
+        crate::esphome::noise::DEFAULT_KEY_PATH,
+    ));
     let _ = Command::new("sync").output();
 
     tokio::spawn(async {
@@ -688,6 +691,83 @@ pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
     });
 
     axum::Json(serde_json::json!({ "status": "resetting", "delay_secs": 3 }))
+}
+
+fn notify_esphome_key_change(state: &super::AppState) {
+    let key_path = std::path::Path::new(crate::esphome::noise::DEFAULT_KEY_PATH);
+    let (has_key, fp) = crate::esphome::noise::psk_status(key_path);
+    if let Some(ref tx) = state.voice_cmd_tx {
+        let _ = tx.try_send(crate::voice::VoiceSubsystemCmd::EsphomeKeyUpdated);
+    }
+    let cfg = EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH)).unwrap_or_default();
+    if let Some(ref ntx) = state.network_cmd_tx {
+        let spec = crate::voice_mdns_spec_for_config(&cfg);
+        let _ = ntx.try_send(crate::network::NetworkCmd::SetVoiceService(spec));
+    }
+    let mut proto = encore_common::protocol::EncoreConfig::from_file(&cfg);
+    proto.redact_secrets();
+    proto.esphome_has_key = has_key;
+    proto.esphome_key_fingerprint = fp;
+    let msg = encore_common::protocol::ServerMsg::ConfigLoaded(Box::new(proto));
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = state.ws_tx.send(json);
+    }
+}
+
+fn no_store_json(status: StatusCode, value: Value) -> axum::response::Response {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+/// POST /api/esphome/key/generate — generate a fresh 32-byte Noise PSK (0600)
+/// and return it once over the HTTPS/local dashboard API with `no-store`.
+pub async fn esphome_key_generate_handler(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<super::AppState>>,
+) -> axum::response::Response {
+    let key_path = std::path::Path::new(crate::esphome::noise::DEFAULT_KEY_PATH);
+    match crate::esphome::noise::generate_and_save_psk(key_path) {
+        Ok((psk, b64)) => {
+            let fp = crate::esphome::noise::psk_fingerprint(&psk);
+            info!("ESPHome: generated new Noise encryption key (fp={})", fp);
+            notify_esphome_key_change(&state);
+            no_store_json(StatusCode::OK, json!({ "key": b64, "fingerprint": fp }))
+        }
+        Err(e) => {
+            warn!("ESPHome: failed to generate Noise key: {}", e);
+            no_store_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "failed to generate encryption key" }),
+            )
+        }
+    }
+}
+
+/// POST /api/esphome/key — validate and store a user-supplied base64 32-byte
+/// Noise PSK (0600) without echoing or logging the key material.
+pub async fn esphome_key_set_handler(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<super::AppState>>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let Some(key_b64) = body.get("key").and_then(|v| v.as_str()) else {
+        return no_store_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "missing base64 encryption key" }),
+        );
+    };
+    let key_path = std::path::Path::new(crate::esphome::noise::DEFAULT_KEY_PATH);
+    match crate::esphome::noise::save_psk_base64(key_path, key_b64) {
+        Ok(psk) => {
+            let fp = crate::esphome::noise::psk_fingerprint(&psk);
+            info!("ESPHome: updated Noise encryption key (fp={})", fp);
+            notify_esphome_key_change(&state);
+            no_store_json(StatusCode::OK, json!({ "ok": true, "fingerprint": fp }))
+        }
+        Err(_) => no_store_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "key must be valid base64 decoding to 32 non-zero bytes" }),
+        ),
+    }
 }
 
 // ── OTA update ──

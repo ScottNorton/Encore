@@ -1,44 +1,47 @@
-# Wyoming Voice Assistant & Cortana LED Ring
+# Voice Satellite (ESPHome & Wyoming)
 
-Encore turns the Harman Kardon Invoke into a hands-free **Wyoming Protocol** voice satellite for Home Assistant Assist, complete with Cortana-inspired voice-reactive LED ring animations, automatic music ducking, and mDNS auto-discovery.
+Encore turns the Harman Kardon Invoke into a Home Assistant Assist voice satellite with automatic music ducking, timers, announcements, and optional voice-reactive LED ring animations. Two mutually exclusive protocols are supported (both **off by default**):
 
----
+- **ESPHome Native API (`_esphomelib._tcp`, recommended):** Full Home Assistant Assist Satellite support including `ask_question`, `start_conversation`, `continue_conversation`, announcements, timers, and early streaming TTS — protected by mandatory `Noise_NNpsk0_25519_ChaChaPoly_SHA256` encryption.
+- **Wyoming Protocol (`_wyoming._tcp`, legacy/opt-in):** Simple TCP satellite protocol requiring an explicit **Allowed Home Assistant IP** before the listen port opens.
 
-## How It Works
-
-Encore runs a Wyoming TCP server (default port `10700`) and advertises `_wyoming._tcp` over mDNS so Home Assistant discovers the speaker automatically.
-
-When Home Assistant connects and sends `run-satellite`, Encore immediately arms a hands-free pipeline (`run-pipeline` with `start_stage: "wake"`, `end_stage: "tts"`, `restart_on_end: true`) and streams 16 kHz / 16-bit mono microphone audio from the Invoke's capture pipeline to Home Assistant:
-
-1. **Idle / Armed** — Microphone audio streams to Home Assistant's wake word engine (e.g., `openWakeWord`). Optionally gated by Encore's pure-Rust **Local VAD Gate** to reduce LAN traffic when the room is silent.
-2. **Wake Word Detected (`Listening`)** — Music ducks automatically and the 13-LED ring plays **Cortana Listening** (a cyan/sky-blue breathing halo with a rotating highlight).
-3. **Speech-to-Text & Intent (`Thinking`)** — Once you finish speaking, the ring transitions to **Cortana Thinking** (dual opposing cyan/cobalt orbital arcs).
-4. **TTS / Announcement (`Speaking`)** — Outgoing audio is decoded (mono or stereo), resampled to 48 kHz, and paced through an unbounded queue into the mixer. The ring plays **Cortana Speaking** (a voice-reactive cyan-to-white bloom driven live by the TTS audio envelope).
-5. **Complete (`Idle`)** — Once the final 512-sample mixer period drains, Encore sends `played` to Home Assistant, restores ducked music, unmutes the mic, and clears the ring (or restores the red mic-mute indicator if muted).
+Only one protocol listens or advertises over mDNS at a time.
 
 ---
 
-## Setup Guide (Home Assistant + openWakeWord)
+## ESPHome Voice Satellite (Recommended)
 
-### 1. Install openWakeWord
-- **Home Assistant OS / Supervised:**
-  1. Go to **Settings → Add-ons → Add-on Store**, install **openWakeWord**, enable **Start on boot**, and start it.
-  2. Home Assistant will auto-discover **openWakeWord** under **Settings → Devices & Services** — click **Configure → Submit**.
-- **Home Assistant Container (Docker):**
-  Run `rhasspy/wyoming-openwakeword` on port `10400`, then add it via **Settings → Devices & Services → + Add Integration → Wyoming Protocol**.
+### How It Works
+Encore runs an ESPHome Native API server (default TCP port `6053`) with mandatory Noise encryption and advertises `_esphomelib._tcp` over mDNS. It exposes:
 
-### 2. Configure Your Assist Pipeline
-1. Go to **Settings → Voice Assistants** and open your **Default** pipeline.
-2. Ensure **Speech-to-text** (e.g., Whisper or Home Assistant Cloud) and **Text-to-speech** (e.g., Piper or Home Assistant Cloud) are selected.
-3. Under **Wake word**, select **openWakeWord** and pick a wake word model (e.g., `ok nabu`, `hey jarvis`, `alexa`, or a custom `.tflite` model).
+- **Assist Satellite features (`0x3D`):** `VOICE_ASSISTANT | API_AUDIO | TIMERS | ANNOUNCE | START_CONVERSATION` (`SPEAKER` is intentionally off so Home Assistant serves native 48 kHz mono S16_LE PCM WAV and supports early LLM-to-TTS streaming).
+- **Scoped `media_player` entity:** Named after the speaker alone, exposing `VOLUME_SET | VOLUME_MUTE | PLAY_MEDIA | STOP | MEDIA_ANNOUNCE` while intentionally omitting `PLAY`/`PAUSE`/`NEXT`/`PREVIOUS` so area-wide music commands do not collide with Sendspin or Music Assistant.
+- **Preannounce fallback:** If you disable the HA `media_player` entity and Home Assistant sends a non-WAV `preannounce.mp3`, Encore plays a built-in two-note chime locally.
+- **HA-side wake word + Push-to-Talk:** Home Assistant runs wake-word detection (e.g., `openWakeWord`) over API audio, keeping on-device wake words pluggable in the future. Long-press the top button or click **Push to Talk** in the dashboard to trigger listening directly.
 
-### 3. Connect Your Invoke
-1. Go to **Settings → Devices & Services**.
-2. Your Invoke should appear automatically under **Wyoming Protocol** (via `_wyoming._tcp`). Click **Configure → Submit**.
-   - To add manually: click **+ Add Integration → Wyoming Protocol** and enter your speaker's IP address and port `10700` (or your configured listen port).
-3. Open the Invoke device in Home Assistant and verify its **Assistant** entity is set to your configured pipeline.
-4. In the Encore WebUI (**Settings → Integrations**), the Wyoming status bar should read:
-   `Connected (Ready for wake word) · Port 10700`.
+### Setup Guide
+1. Open the Encore WebUI (**Settings → Integrations → Voice Satellite**).
+2. Select **ESPHome**.
+3. Under **Noise Encryption Key**, click **Generate New Key** (or paste your own base64 32-byte key). The generated key is displayed **once** in a selectable field and stored owner-only (`0600`) at `/lsync/encore/esphome_key` — never in `config.toml`, logs, or WebSocket broadcasts.
+4. Copy the key, toggle **Enabled** on, optionally set **Allowed Home Assistant IP** for extra defense-in-depth, and click **Save**.
+5. In Home Assistant (**Settings → Devices & Services**), your Invoke appears automatically under **ESPHome** (or add it manually with the speaker IP and port `6053`).
+6. When prompted for the encryption key, paste the base64 key from step 3.
+7. Open the discovered device and choose your preferred Assist pipeline (with `openWakeWord`, Whisper / HA Cloud, Piper / HA Cloud).
+
+### Security & Networking Notes
+- **Port stays closed when off or unkeyed:** Encore never binds TCP `6053` unless voice is enabled with ESPHome selected and a valid non-zero 32-byte key exists.
+- **SSRF-safe TTS & announcement fetching:** Incoming HTTP/HTTPS WAV URLs are pinned directly to the authenticated Home Assistant peer IP (no DNS lookups, no redirects, loopback/link-local/mismatched IPs blocked, 16 MiB cap).
+- **Port 8123 / DuckDNS HTTPS:** When Home Assistant serves TTS over `https://your-host.duckdns.org:8123/...`, Encore connects directly to the authenticated HA LAN peer IP while validating TLS against `webpki-roots` using the URL hostname as SNI. If your certificate is self-signed or your router intercepts port `8123` differently, use Home Assistant's **Internal URL** over HTTP on your LAN.
+- **Factory reset** deletes `/lsync/encore/esphome_key`.
+
+---
+
+## Wyoming Voice Satellite (Legacy / Opt-in)
+
+1. Open **Settings → Integrations → Voice Satellite** and select **Wyoming**.
+2. Set **Allowed Home Assistant IP** to your Home Assistant server's IPv4 address (required — port `10700` stays closed until this is set).
+3. Toggle **Enabled** on and click **Save**.
+4. In Home Assistant (**Settings → Devices & Services**), add the discovered **Wyoming Protocol** device (via `_wyoming._tcp`) or enter the speaker IP and port `10700`.
 
 ---
 
@@ -46,45 +49,46 @@ When Home Assistant connects and sends `run-satellite`, Encore immediately arms 
 
 | Action | Behavior |
 |---|---|
-| **Say your wake word** | Ducks music, starts listening, processes intent, and speaks the response. |
-| **Push to Talk** (Invoke top button or WebUI **Settings → Integrations → Push to Talk**) | Immediately starts an ASR-only listening session (`start_stage: "asr"`) without needing the wake word, then automatically re-arms hands-free wake-word detection afterward. |
-| **Tap any button while speaking** | Immediately cuts off a long TTS response, sends `played` to Home Assistant, restores music, clears the ring, and re-arms the wake word. |
-| **Push to Talk while speaking** | Cuts off the current TTS response and immediately starts listening for a new command. |
-| **Tap any button during a timer alert** | Dismisses the timer alert animation and returns to idle. |
-| **`assist_satellite.announce`** | Plays Home Assistant announcements in full (using the unbounded TTS queue so long announcements are never truncated) with music ducking and the speaking ring. |
+| **Say your wake word** | Ducks music, starts listening, runs your Assist pipeline, and speaks the response. |
+| **Push to Talk** (top long-press or WebUI button) | Immediately starts an ASR-only turn without waiting for the wake word, then re-arms hands-free wake word afterward. |
+| **Follow-up / `ask_question` / `start_conversation` / `continue_conversation`** *(ESPHome)* | Automatically re-opens the microphone with `USE_VAD` after TTS/announcement playback completes so you can reply naturally. |
+| **Tap any button while speaking** | Immediately stops TTS/announcement playback, reports completion to Home Assistant, restores ducked music, and re-arms wake word. |
+| **Tap any button during a timer alert** | Dismisses the looping timer chime and returns to idle. |
 
 ---
 
-## Cortana LED Animations
+## LED Ring Styles
 
-Encore includes four built-in 13-LED procedural animations modeled after the Invoke's original Cortana ring, with matching live canvas previews in the WebUI (**Lights** page):
+Encore supports two LED styles selectable in **Settings → Integrations**:
 
-- **`CortanaListening`** — Soft cyan/sky-blue breathing halo with a smooth rotating highlight.
-- **`CortanaThinking`** — Dual opposing cyan and cobalt arcs orbiting smoothly at 30 fps.
-- **`CortanaSpeaking { level }`** — Voice-reactive cyan-to-white bloom scaled in real time by the RMS amplitude of the outgoing TTS audio.
-- **`CortanaError`** — Amber-red double pulse that auto-clears back to idle after ~1.8 s.
-
-You can switch between **Cortana LED Animations** and **Stock `.bin` animations** (with automatic fallback to Cortana if a `.bin` file is missing) in **Settings → Integrations**.
+- **`"stock"` (default):** Uses the Invoke's stock `.bin` animations with automatic fallback to procedural ring animations if a file is missing.
+- **`"classic"`** (also accepts legacy `"cortana"`): Voice-reactive cyan/sky-blue ring animations (`Listening`, `Thinking`, envelope-scaled `Speaking`, and `Error`) with matching live previews on the **Lights** page.
 
 ---
 
 ## Configuration
 
-All Wyoming settings can be changed live in the WebUI under **Settings → Integrations** (no reboot required) or edited in `/lsync/encore/config.toml`:
+Settings can be changed live under **Settings → Integrations** (no reboot required) or edited in `/lsync/encore/config.toml`:
 
 ```toml
+[voice]
+enabled = false         # Off by default; never binds 6053/10700 when false
+protocol = "esphome"    # "esphome" (recommended) or "wyoming"
+esphome_port = 6053     # TCP listen port for ESPHome Native API
+# allowed_ip = "192.168.1.50"  # Optional for ESPHome; required for Wyoming
+led_style = "stock"     # "stock" or "classic" (legacy "cortana" accepted)
+local_vad = true        # Gate quiet audio locally with 500 ms pre-roll & 1.5 s hangover
+
 [wyoming]
-enabled = true          # Enables Wyoming TCP server and _wyoming._tcp mDNS advertisement
-server_port = 10700     # TCP listen port (default: 10700)
-led_style = "cortana"   # "cortana" (voice-reactive ring) or "stock" (.bin with fallback)
-local_vad = false       # Pure-Rust RMS energy VAD gate with 500 ms pre-roll & 1.5 s hangover
+server_port = 10700     # TCP listen port when protocol = "wyoming"
 ```
 
 ---
 
 ## Nuances & Known Limitations
 
-- **No voice barge-in during TTS:** Home Assistant's Wyoming satellite integration pauses wake-word detection while TTS is playing and waits for `played` before restarting the `wake` stage. To interrupt a long response immediately, tap any button on the Invoke (or click **Push to Talk** in the WebUI). True voice barge-in would require an on-device wake-word engine plus acoustic echo cancellation.
-- **Local VAD Gate (`local_vad = true`):** Reduces continuous LAN audio traffic when the room is quiet by only streaming audio when RMS speech energy exceeds the threshold (including a 500 ms pre-roll ring buffer so the start of the wake word isn't clipped, and a 1.5 s hangover). Leave it `false` (default) for maximum wake-word sensitivity in noisy rooms.
-- **Stock SHARC DSP wake word:** The Invoke's stock DSP wake-word trigger is locked to `"Hey Cortana"` and is intentionally not used so you can choose any wake word in Home Assistant.
-- **Audio mixer drain:** Encore's mixer consumes audio in 512-sample periods (256 stereo frames). On `audio-stop`, Encore pads the final tail to a 512-sample boundary so the last milliseconds of speech play cleanly before sending `played`.
+- **Local VAD Gate (`local_vad`):** Defaults to `true`, silencing LAN mic streaming while the room is quiet (with a 500 ms pre-roll ring buffer and 1.5 s hangover). Setting `local_vad = false` **streams microphone audio continuously over your LAN** whenever Home Assistant is connected and armed for wake-word detection.
+- **No voice barge-in during TTS:** Home Assistant pauses wake-word detection while TTS plays; tap any button on the Invoke (or click **Push to Talk**) to interrupt immediately.
+- **Hardware mic mute:** Pressing the physical mic-mute button silences capture samples directly in the ALSA capture thread before any consumer (ESPHome, Wyoming, wake word, or mic test) sees them.
+- **TTS queue cap & watchdogs:** Incoming audio queues are capped at 120 seconds (48 kHz stereo `i32`). Separate watchdogs reset stuck pipelines after 20 s (`Listening`) or 60 s (`Thinking`).
+- **Sendspin / Music Assistant coexistence:** Encore's ESPHome `media_player` omits `PLAY`/`PAUSE`/`NEXT`/`PREVIOUS`, keeping music transport routed to Sendspin / Music Assistant.

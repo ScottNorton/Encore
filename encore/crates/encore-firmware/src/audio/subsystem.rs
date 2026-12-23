@@ -267,7 +267,7 @@ pub struct AudioSubsystem {
     capture_mgr: Option<CaptureManager>,
     eq_state: encore_common::protocol::EqState,
     drc_state: encore_common::protocol::DrcState,
-    mic_muted: bool,
+    mic_muted: Arc<AtomicBool>,
     dsp_volume: u8,
     dsp_version: String,
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
@@ -317,7 +317,7 @@ impl AudioSubsystem {
             capture_mgr: Some(CaptureManager::new()),
             eq_state: encore_common::protocol::EqState::default(),
             drc_state: encore_common::protocol::DrcState::default(),
-            mic_muted: false,
+            mic_muted: Arc::new(AtomicBool::new(false)),
             dsp_volume: 50,
             dsp_version: String::new(),
             ws_tx: None,
@@ -340,6 +340,11 @@ impl AudioSubsystem {
             // calibrated config default (0x37) so it's never louder than intended.
             max_volume_reg: 0x37,
         }
+    }
+
+    /// Shared flag read by the capture thread to silence mic audio while muted.
+    pub fn mic_muted_flag(&self) -> Arc<AtomicBool> {
+        self.mic_muted.clone()
     }
 
     /// Shared flag the thermal-protection task sets to force the amp muted on overheat.
@@ -554,7 +559,7 @@ impl AudioSubsystem {
             encore_common::protocol::DspInfo {
                 version: self.dsp_version.clone(),
                 hybridflow: 1, // DAC stays on Program 1 (reconstruction only); EQ is software. Legacy field name.
-                mic_muted: self.mic_muted,
+                mic_muted: self.mic_muted.load(Ordering::Acquire),
                 dsp_volume: self.dsp_volume,
             },
         ));
@@ -732,7 +737,7 @@ impl Subsystem for AudioSubsystem {
         // Spawn capture thread if consumers were registered
         let capture_state = if let Some(mgr) = self.capture_mgr.take() {
             if mgr.has_consumers() {
-                match mgr.start(1, 0) {
+                match mgr.start(1, 0, self.mic_muted.clone()) {
                     Ok((running, handle)) => {
                         info!("Audio: capture thread started");
                         Some((running, handle))
@@ -924,7 +929,7 @@ impl Subsystem for AudioSubsystem {
                             ctx.health.inc_msg();
                         }
                         Some(AudioCmd::SetMicMute(muted)) => {
-                            self.mic_muted = muted;
+                            self.mic_muted.store(muted, Ordering::Release);
                             if let Err(e) = dsp.set_mic_mute(muted) {
                                 warn!("Audio: DSP mic mute failed: {}", e);
                             }

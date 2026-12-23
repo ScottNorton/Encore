@@ -14,6 +14,7 @@ mod crashlog;
 #[cfg(target_os = "linux")]
 mod debug;
 mod debugger;
+mod esphome;
 mod group;
 #[cfg(target_os = "linux")]
 mod homeassistant;
@@ -31,6 +32,7 @@ mod sense;
 #[cfg(target_os = "linux")]
 mod spotify;
 mod subsystem;
+mod voice;
 #[cfg(target_os = "linux")]
 mod vpn;
 mod wakeword;
@@ -215,11 +217,15 @@ async fn main() -> anyhow::Result<()> {
         // ws_tx was created above (before tracing init) so the log layer
         // can broadcast from the very first event.
         let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (network_cmd_tx, network_cmd_rx) = mpsc::channel::<network::NetworkCmd>(32);
+        let (voice_sub_cmd_tx, voice_sub_cmd_rx) = mpsc::channel::<voice::VoiceSubsystemCmd>(16);
         let mut web = web::WebSubsystem::new(None);
         web.set_ws_tx(ws_tx.clone());
         web.set_ap_active(ap_active.clone());
         web.set_safe_mode(safe_mode);
         web.set_boot_source(boot_source.clone());
+        web.set_voice_cmd_tx(voice_sub_cmd_tx.clone());
+        web.set_network_cmd_tx(network_cmd_tx.clone());
         let debug_state = Arc::new(debug::DebugState::new());
         web.set_debug_state(debug_state);
         let client_rx = web.take_client_rx();
@@ -289,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
         let playback_flag = audio.playback_active_flag();
         let mic_test_active = audio.mic_test_flag();
         let thermal_flag = audio.thermal_flag();
+        let audio_mic_muted = audio.mic_muted_flag();
 
         mgr.start(Box::new(audio));
 
@@ -390,7 +397,6 @@ async fn main() -> anyhow::Result<()> {
         };
 
         // ── Network ──
-        let (network_cmd_tx, network_cmd_rx) = mpsc::channel::<network::NetworkCmd>(32);
         let mdns_services = {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
@@ -441,18 +447,10 @@ async fn main() -> anyhow::Result<()> {
                     ],
                 });
             }
-            if cfg.wyoming.enabled {
-                let wyoming_port = cfg
-                    .wyoming
-                    .server_port
-                    .filter(|&p| p > 0)
-                    .unwrap_or(wyoming::DEFAULT_PORT);
-                services.push(network::mdns::MdnsService {
-                    service_type: "_wyoming._tcp".into(),
-                    instance_name: cfg.device.name.clone(),
-                    port: wyoming_port,
-                    txt: vec![],
-                });
+            let voice_spec = voice_mdns_spec_for_config(&cfg);
+            let hostname = network::sanitize_hostname(&cfg.device.name);
+            if let Some(voice_svc) = network::build_voice_mdns_service(&voice_spec, &hostname) {
+                services.push(voice_svc);
             }
             services
         };
@@ -759,11 +757,10 @@ async fn main() -> anyhow::Result<()> {
             });
         }
 
-        // ── Wyoming voice satellite ──
-        let wyoming_led_tx = led_tx.clone();
-        let (wyoming_cmd_tx, wyoming_cmd_rx) = mpsc::channel::<wyoming::WyomingCmd>(16);
+        // ── Voice satellite (ESPHome Native API or Wyoming, mutually exclusive) ──
+        let voice_led_tx = led_tx.clone();
 
-        // Voice session channels (VoiceCmd feedback from Wyoming → voice session)
+        // Voice session channels (VoiceCmd feedback from voice satellite → voice session)
         let (voice_cmd_tx, voice_cmd_rx) = mpsc::channel::<wakeword::VoiceCmd>(8);
         let (voice_event_tx, _voice_event_rx) = mpsc::channel::<wakeword::VoiceEvent>(8);
 
@@ -772,22 +769,34 @@ async fn main() -> anyhow::Result<()> {
                 "/lsync/encore/config.toml",
             ))
             .unwrap_or_default();
-            let mut wyoming_sub = wyoming::WyomingSubsystem::new(
+            let runtime_cfg = voice_runtime_config_from_file(&cfg);
+            let mut voice_sub = voice::VoiceSubsystem::new(
+                runtime_cfg,
                 wyoming_slot,
-                wyoming_mic,
+                Some(wyoming_mic),
+                Some(voice_sub_cmd_rx),
                 Some(voice_cmd_tx),
-                cfg.wyoming.server_port,
-                Some(cfg.device.name),
-                wyoming_led_tx,
-                Some(wyoming_cmd_rx),
+                voice_led_tx,
                 Some(ws_tx.clone()),
-                cfg.wyoming.enabled,
-                cfg.wyoming.led_style,
-                cfg.wyoming.local_vad,
+                cfg.audio.master_volume,
             );
-            let flag = wyoming_sub.interruptible_flag();
-            wyoming_sub.set_suspend_rx(wyoming_suspend_rx);
-            mgr.start(Box::new(wyoming_sub));
+            let (voice_vol_tx, mut voice_vol_rx) = mpsc::channel::<u8>(8);
+            let led_tx_voice_vol = led_tx.clone();
+            let audio_tx_voice_vol = audio_cmd_tx.clone();
+            tokio::spawn(async move {
+                while let Some(level) = voice_vol_rx.recv().await {
+                    if let Some(ref ltx) = led_tx_voice_vol {
+                        let _ = ltx.try_send(led::LedCmd::SetVolume(level));
+                    } else {
+                        let _ = audio_tx_voice_vol
+                            .try_send(audio::subsystem::AudioCmd::SetVolume(level));
+                    }
+                }
+            });
+            voice_sub.set_vol_tx(voice_vol_tx);
+            let flag = voice_sub.interruptible_flag();
+            voice_sub.set_suspend_rx(wyoming_suspend_rx);
+            mgr.start(Box::new(voice_sub));
             flag
         };
 
@@ -929,9 +938,9 @@ async fn main() -> anyhow::Result<()> {
             let audio_tx_btn = audio_cmd_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
-            let wyoming_tx_btn = wyoming_cmd_tx.clone();
+            let wyoming_tx_btn = voice_sub_cmd_tx.clone();
             let wyoming_interruptible_btn = wyoming_interruptible.clone();
-            let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mic_muted = audio_mic_muted.clone();
             tokio::spawn(async move {
                 use encore_common::protocol::{BtAction, ServerMsg, SpotifyAction};
                 let mut last_play_pause: Option<std::time::Instant> = None;
@@ -968,8 +977,8 @@ async fn main() -> anyhow::Result<()> {
                             };
                             let interrupted_voice =
                                 wyoming_interruptible_btn.load(std::sync::atomic::Ordering::Acquire);
-                            // Any button press dismisses a ringing Wyoming timer alert or interrupts TTS
-                            let _ = wyoming_tx_btn.try_send(wyoming::WyomingCmd::CancelAlert);
+                            // Any button press dismisses a ringing voice timer alert or interrupts TTS
+                            let _ = wyoming_tx_btn.try_send(voice::VoiceSubsystemCmd::CancelAlert);
                             match action {
                                 led::ButtonAction::PlayPause => {
                                     let now = std::time::Instant::now();
@@ -1017,12 +1026,12 @@ async fn main() -> anyhow::Result<()> {
                                 }
                                 led::ButtonAction::VoiceTrigger => {
                                     info!("Button: voice trigger (push-to-talk)");
-                                    let _ = wyoming_tx_btn.try_send(wyoming::WyomingCmd::Trigger);
+                                    let _ = wyoming_tx_btn.try_send(voice::VoiceSubsystemCmd::Trigger);
                                 }
                                 led::ButtonAction::MicToggle => {
-                                    let current = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
+                                    let current = mic_muted.load(std::sync::atomic::Ordering::Acquire);
                                     let toggled = !current;
-                                    mic_muted.store(toggled, std::sync::atomic::Ordering::Relaxed);
+                                    mic_muted.store(toggled, std::sync::atomic::Ordering::Release);
                                     info!("Button: mic mute = {}", toggled);
                                     let _ = audio_tx_btn
                                         .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
@@ -1047,7 +1056,7 @@ async fn main() -> anyhow::Result<()> {
             let led_tx_clone = led_tx.clone();
             let ws_tx_route = ws_tx.clone();
             let group_tx = group_cmd_tx.clone();
-            let wyoming_tx = wyoming_cmd_tx.clone();
+            let wyoming_tx = voice_sub_cmd_tx.clone();
             let debug_modes = mgr.debug_modes();
             tokio::spawn(async move {
                 use encore_common::protocol::{ClientMsg, EncoreConfig, ServerMsg};
@@ -1063,6 +1072,11 @@ async fn main() -> anyhow::Result<()> {
                     // preserves the stored value on the next save, so this
                     // can't clobber anything.
                     proto.redact_secrets();
+                    let (has_key, fp) = esphome::noise::psk_status(std::path::Path::new(
+                        esphome::noise::DEFAULT_KEY_PATH,
+                    ));
+                    proto.esphome_has_key = has_key;
+                    proto.esphome_key_fingerprint = fp;
                     let msg = ServerMsg::ConfigLoaded(Box::new(proto));
                     if let Ok(json) = serde_json::to_string(&msg) {
                         let _ = tx.send(json);
@@ -1118,13 +1132,6 @@ async fn main() -> anyhow::Result<()> {
                             let vol_step = config.volume_ring_step;
                             let device_name = config.device_name.clone();
                             let spotify_enabled = config.spotify_enabled;
-                            let wyoming_enabled = config.wyoming_enabled;
-                            let wyoming_led_style = config.wyoming_led_style.clone();
-                            let wyoming_local_vad = config.wyoming_local_vad;
-                            let wyoming_port = config
-                                .wyoming_port
-                                .filter(|&p| p > 0)
-                                .unwrap_or(wyoming::DEFAULT_PORT);
                             let existing =
                                 encore_common::config::EncoreConfigFile::load(config_path)
                                     .unwrap_or_default();
@@ -1166,18 +1173,15 @@ async fn main() -> anyhow::Result<()> {
                                         },
                                     );
                                 }
-                                // Live-update Wyoming satellite settings + mDNS advertisement
-                                let _ = wyoming_tx.try_send(wyoming::WyomingCmd::UpdateConfig {
-                                    enabled: wyoming_enabled,
-                                    led_style: wyoming_led_style,
-                                    local_vad: wyoming_local_vad,
-                                });
-                                let _ = network_cmd_tx.try_send(
-                                    network::NetworkCmd::SetWyomingAdvertised {
-                                        advertise: wyoming_enabled,
-                                        port: wyoming_port,
-                                    },
-                                );
+                                // Live-update voice satellite settings + mDNS advertisement
+                                let _ =
+                                    wyoming_tx.try_send(voice::VoiceSubsystemCmd::UpdateConfig(
+                                        voice_runtime_config_from_file(&cfg),
+                                    ));
+                                let _ =
+                                    network_cmd_tx.try_send(network::NetworkCmd::SetVoiceService(
+                                        voice_mdns_spec_for_config(&cfg),
+                                    ));
                                 // Notify Spotify subsystem if enabled state changed
                                 if spotify_enabled != old_spotify_enabled {
                                     let _ = spotify_cmd_tx.try_send(
@@ -1463,10 +1467,10 @@ async fn main() -> anyhow::Result<()> {
                             let _ = audio_tx.try_send(audio::subsystem::AudioCmd::StopMicTest);
                         }
                         ClientMsg::VoiceTrigger => {
-                            let _ = wyoming_tx.try_send(wyoming::WyomingCmd::Trigger);
+                            let _ = wyoming_tx.try_send(voice::VoiceSubsystemCmd::Trigger);
                         }
                         ClientMsg::RequestVoiceStatus => {
-                            let _ = wyoming_tx.try_send(wyoming::WyomingCmd::RequestStatus);
+                            let _ = wyoming_tx.try_send(voice::VoiceSubsystemCmd::RequestStatus);
                         }
                     }
                 }
@@ -1477,7 +1481,7 @@ async fn main() -> anyhow::Result<()> {
 
         // Keep channel senders alive + wait for shutdown
         // (audio_cmd_tx must stay alive or audio subsystem's cmd_rx closes)
-        let _keep = (audio_cmd_tx, led_tx, group_cmd_tx, wyoming_cmd_tx);
+        let _keep = (audio_cmd_tx, led_tx, group_cmd_tx, voice_sub_cmd_tx);
         shutdown_rx.recv().await.ok();
         mgr.shutdown().await;
 
@@ -1493,6 +1497,70 @@ async fn main() -> anyhow::Result<()> {
         mgr.shutdown().await;
         info!("Encore stopped");
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn voice_runtime_config_from_file(
+    cfg: &encore_common::config::EncoreConfigFile,
+) -> voice::VoiceRuntimeConfig {
+    let wyoming_port = cfg
+        .wyoming
+        .server_port
+        .filter(|&p| p > 0)
+        .unwrap_or(wyoming::DEFAULT_PORT);
+    let esphome_port = if cfg.voice.esphome_port == 0 {
+        esphome::DEFAULT_PORT
+    } else {
+        cfg.voice.esphome_port
+    };
+    voice::VoiceRuntimeConfig {
+        enabled: cfg.voice.enabled,
+        protocol: cfg.voice.normalized_protocol().to_string(),
+        device_name: cfg.device.name.clone(),
+        wyoming_port,
+        esphome_port,
+        allowed_ip: cfg.voice.allowed_client(),
+        led_style: voice::audio::normalize_led_style(&cfg.voice.led_style),
+        local_vad: cfg.voice.local_vad,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn voice_mdns_spec_for_config(
+    cfg: &encore_common::config::EncoreConfigFile,
+) -> network::VoiceMdnsSpec {
+    if !cfg.voice.enabled {
+        return network::VoiceMdnsSpec::Disabled;
+    }
+    if cfg.voice.normalized_protocol() == "wyoming" {
+        if cfg.voice.allowed_client().is_some() {
+            let port = cfg
+                .wyoming
+                .server_port
+                .filter(|&p| p > 0)
+                .unwrap_or(wyoming::DEFAULT_PORT);
+            network::VoiceMdnsSpec::Wyoming {
+                name: cfg.device.name.clone(),
+                port,
+            }
+        } else {
+            network::VoiceMdnsSpec::Disabled
+        }
+    } else if esphome::noise::load_psk(std::path::Path::new(esphome::noise::DEFAULT_KEY_PATH))
+        .is_some()
+    {
+        let port = if cfg.voice.esphome_port == 0 {
+            esphome::DEFAULT_PORT
+        } else {
+            cfg.voice.esphome_port
+        };
+        network::VoiceMdnsSpec::Esphome {
+            friendly_name: cfg.device.name.clone(),
+            port,
+        }
+    } else {
+        network::VoiceMdnsSpec::Disabled
     }
 }
 

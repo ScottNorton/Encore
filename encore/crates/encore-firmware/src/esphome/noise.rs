@@ -387,7 +387,7 @@ impl<R: AsyncRead + Unpin> NoiseReader<R> {
             bail!("bad Noise frame indicator: {:#04x}", header[0]);
         }
         let frame_len = u16::from_be_bytes([header[1], header[2]]) as usize;
-        if frame_len > MAX_MESSAGE_SIZE || frame_len < AEAD_TAG_LEN + 4 {
+        if !(AEAD_TAG_LEN + 4..=MAX_MESSAGE_SIZE).contains(&frame_len) {
             bail!("invalid Noise data frame length: {frame_len}");
         }
         let mut frame = vec![0u8; frame_len];

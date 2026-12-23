@@ -385,7 +385,7 @@ mod tests {
         }
         let out_mono = decode_tts_to_mixer_stereo(&mono_bytes, 24_000, 1);
         assert!(!out_mono.is_empty());
-        assert_eq!(out_mono.len() % 2, 0);
+        assert!(out_mono.len().is_multiple_of(2));
         assert_eq!(out_mono[0], out_mono[1]);
 
         let out_48k = decode_tts_to_mixer_stereo(&mono_bytes, 48_000, 1);

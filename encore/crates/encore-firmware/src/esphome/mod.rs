@@ -989,8 +989,13 @@ impl EsphomeSession {
         match ev.event_type {
             VoiceAssistantTimerEvent::Started | VoiceAssistantTimerEvent::Updated => {
                 debug!(
-                    "ESPHome: timer {:?} '{}' ({}s left)",
-                    ev.event_type, ev.name, ev.seconds_left
+                    "ESPHome: timer {:?} id='{}' '{}' ({}/{}s left, active={})",
+                    ev.event_type,
+                    ev.timer_id,
+                    ev.name,
+                    ev.seconds_left,
+                    ev.total_seconds,
+                    ev.is_active
                 );
             }
             VoiceAssistantTimerEvent::Finished => {
@@ -1131,7 +1136,7 @@ impl EsphomeSession {
                 Some(cmd.media_url),
                 false,
                 false,
-                cmd.announcement,
+                cmd.has_announcement && cmd.announcement,
                 writer,
                 res,
             )
@@ -1662,11 +1667,7 @@ impl EsphomeSession {
                 enabled: self.cfg.enabled,
                 connected,
                 state: self.phase.clone(),
-                port: if self.cfg.esphome_port == 0 {
-                    DEFAULT_PORT
-                } else {
-                    self.cfg.esphome_port
-                },
+                port: effective_port(&self.cfg),
                 wake_word: self.wake_word.clone(),
                 last_transcript: self.last_transcript.clone(),
                 led_style: normalize_led_style(&self.cfg.led_style),

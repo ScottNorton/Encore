@@ -431,6 +431,7 @@ struct EsphomeSession {
     mic_accum: Vec<i16>,
     vad: LocalVad,
     ptt_active: bool,
+    ignore_stale_run_end: bool,
     continue_conversation: bool,
     conversation_id: String,
     early_tts_url: Option<String>,
@@ -481,6 +482,7 @@ impl EsphomeSession {
             mic_accum: Vec::with_capacity(MIC_FRAME_SAMPLES * 2),
             vad: LocalVad::new(),
             ptt_active: false,
+            ignore_stale_run_end: false,
             continue_conversation: false,
             conversation_id: String::new(),
             early_tts_url: None,
@@ -806,6 +808,7 @@ impl EsphomeSession {
 
         match ev.event_type {
             VoiceAssistantEvent::RunStart => {
+                self.ignore_stale_run_end = false;
                 self.early_tts_url = ev
                     .get("url")
                     .filter(|u| !u.is_empty())
@@ -921,8 +924,9 @@ impl EsphomeSession {
                 }
             }
             VoiceAssistantEvent::RunEnd => {
-                if self.ptt_active && !self.streaming_mic {
-                    debug!("ESPHome: ignoring stale RunEnd while starting PTT");
+                if self.ignore_stale_run_end {
+                    self.ignore_stale_run_end = false;
+                    debug!("ESPHome: ignoring stale RunEnd from replaced wake-word run");
                     return Ok(());
                 }
                 self.stop_mic_stream(writer).await;
@@ -1238,6 +1242,7 @@ impl EsphomeSession {
     ) -> Result<()> {
         self.rearm_at = None;
         self.ptt_active = true;
+        self.ignore_stale_run_end = self.va_subscribed && self.wake_word_available;
         self.conversation_id.clear();
         self.error_clear_at = None;
         self.phase = "listening".to_string();

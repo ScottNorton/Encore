@@ -87,7 +87,7 @@ For advanced use or custom automations:
 | `encore/number/volume/set` | ← HA | Volume control (integer 0-100) |
 | `encore/number/volume/state` | → HA | Reserved, not sent yet |
 | `encore/select/effect/set` | ← HA | LED effect selection |
-| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous), for whatever plays or played last. In a group, only the speaker that leads carries them out, so set up MQTT on every speaker |
+| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous), for whatever plays or played last. In a group, it doesn't matter which speaker is connected |
 | `encore/sensor/cpu/state` | → HA | CPU usage percentage |
 | `encore/sensor/memory/state` | → HA | Memory usage percentage |
 | `encore/sensor/wifi/state` | → HA | Reserved, not sent yet |

@@ -15,7 +15,7 @@ pub mod tsf;
 pub mod wire;
 
 use crate::audio::mixer::MixerSlot;
-use crate::plugin::desk::Desk;
+use crate::plugin::desk::{Asker, Desk};
 use crate::plugin::settings::SettingsFile;
 use crate::plugin::Volume;
 use crate::subsystem::{Subsystem, SubsystemContext};
@@ -34,6 +34,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use wire::{ChannelAssignment, GossipEntry, GroupPacket};
+
+/// The source of a `PlayPause` that Home Assistant has asked for. Anything else is a person.
+const HOME_ASSISTANT: &str = "home-assistant";
 
 /// Commands sent to the GroupSubsystem from other subsystems.
 #[derive(Debug)]
@@ -54,7 +57,7 @@ pub enum GroupCmd {
     ShareVolume(u8),
     /// Pass on what someone wants while the leader decides what plays, in the
     /// words of `Desk::asked_by_follower`.
-    AskLeader(&'static str),
+    AskLeader(&'static str, Asker),
     /// Toggle party mode (accept streams from any group).
     SetPartyMode(bool),
 }
@@ -356,6 +359,7 @@ impl GroupSubsystem {
                 ChannelAssignment::Right => "right".into(),
             },
             party_mode: self.party_mode,
+            volume: *self.volume.level.borrow(),
             coordinator_id,
             zone_name,
         };
@@ -1142,12 +1146,15 @@ impl Subsystem for GroupSubsystem {
                                         self.volume.set_here(master_volume);
                                     }
                                 }
-                                GroupPacket::PlayPause { source: _, action } => {
+                                GroupPacket::PlayPause { source, action } => {
                                     // Only the leader handles play/pause from followers
                                     if role == GroupRole::Leader {
-                                        info!("Group: play/pause from follower {peer_id}: {action:?}");
+                                        let from = match source.as_str() {
+                                            HOME_ASSISTANT => Asker::HomeAssistant,
+                                            _ => Asker::Person,
+                                        };
                                         if let Some(desk) = &self.desk {
-                                            desk.asked_by_follower(&action);
+                                            desk.asked_by_follower(&peer_id, &action, from);
                                         }
                                     }
                                 }
@@ -1316,17 +1323,21 @@ impl Subsystem for GroupSubsystem {
                         GroupCmd::RequestStatus => {
                             self.broadcast_status(role, &peers);
                         }
-                        GroupCmd::AskLeader(word) => {
+                        GroupCmd::AskLeader(word, from) => {
                             if role == GroupRole::Follower {
                                 if let Some(ref lid) = leader_id {
+                                    let source = match from {
+                                        Asker::Person => "group",
+                                        Asker::HomeAssistant => HOME_ASSISTANT,
+                                    };
                                     peer_mgr.send_to(lid, &GroupPacket::PlayPause {
-                                        source: "group".into(),
+                                        source: source.into(),
                                         action: word.into(),
                                     });
                                 }
                             } else if let Some(desk) = &self.desk {
                                 // The leader has just gone, so it is up to this speaker.
-                                desk.asked_by_follower(word);
+                                desk.asked_by_follower(&self.peer_id, word, from);
                             }
                         }
                         GroupCmd::SetPartyMode(enabled) => {

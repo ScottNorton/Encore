@@ -268,7 +268,7 @@ async fn main() -> anyhow::Result<()> {
             group_cmd_tx.clone(),
             following_rx.clone(),
             volume.clone(),
-            || wyoming::was_used_within(Duration::from_secs(10)),
+            wyoming::was_used_within,
         );
 
         // ── Prepare web dashboard channels ──
@@ -742,7 +742,7 @@ async fn main() -> anyhow::Result<()> {
                     match action {
                         led::ButtonAction::PlayPause => {
                             info!("Button: play/pause");
-                            desk_btn.press(Asker::Person);
+                            desk_btn.press();
                         }
                         led::ButtonAction::VoiceTrigger => {
                             info!("Button: voice trigger (push-to-talk)");

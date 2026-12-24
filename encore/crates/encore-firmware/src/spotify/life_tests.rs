@@ -143,7 +143,7 @@ impl House {
                 here: Arc::new(move |v| wanted.lock().unwrap().push(v)),
                 elsewhere: Arc::new(|_| {}),
             },
-            || false,
+            |_| false,
         );
         let (setup, setup_rx) = mpsc::channel(4);
         let (network_tx, network) = mpsc::channel(64);
@@ -220,7 +220,7 @@ impl House {
     }
 
     fn press(&self) {
-        self.desk.press(Asker::Person);
+        self.desk.press();
     }
 
     fn order(&self, order: Order) {

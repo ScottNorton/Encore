@@ -13,7 +13,6 @@ pub static STREAM: Card = Card {
     has_logo: true,
     has_page: false,
     manners: Manners::NeverMixed,
-
     never_spoken: true,
     power: Power {
         get: |c| c.spotify.enabled,
@@ -40,7 +39,6 @@ static PHONE: Card = Card {
     has_logo: false,
     has_page: true,
     manners: Manners::Phone,
-
     never_spoken: false,
     power: Power {
         get: |c| c.bluetooth.enabled,
@@ -64,10 +62,10 @@ static SPOKEN: AtomicBool = AtomicBool::new(false);
 
 impl Room {
     pub fn new(name: &str) -> Room {
-        Room::with(name, || false)
+        Room::with(name, |_| false)
     }
 
-    fn with(name: &str, spoken: fn() -> bool) -> Room {
+    fn with(name: &str, spoken: fn(Duration) -> bool) -> Room {
         let file = Scratch::new(name);
         let (dashboards, dashboard) = broadcast::channel(64);
         let (group_tx, group) = mpsc::channel(64);
@@ -260,7 +258,7 @@ fn the_button_stops_what_plays_and_goes_on_with_what_played_last() {
     let mut stream = room.desk.join(&STREAM, MixerSlot::new());
     let mut phone = room.desk.join(&PHONE, MixerSlot::new());
     let look = |ms| room.desk.look(false, Duration::from_millis(ms));
-    let press = || room.desk.press(Asker::Person);
+    let press = || room.desk.press();
 
     // Nobody has played yet, so it is whoever can.
     phone.show.playing(paused("Song"));
@@ -331,7 +329,7 @@ fn whoever_starts_gets_the_speaker_and_the_others_make_way() {
 
 #[test]
 fn what_was_spoken_does_not_reach_everyone() {
-    let room = Room::with("spoken", || SPOKEN.load(SeqCst));
+    let room = Room::with("spoken", |_| SPOKEN.load(SeqCst));
     let mut stream = room.desk.join(&STREAM, MixerSlot::new());
     let mut phone = room.desk.join(&PHONE, MixerSlot::new());
     for spoken in [false, true] {
@@ -354,16 +352,16 @@ fn a_follower_leaves_the_music_to_its_leader() {
     stream.show.playing(plays("Tune"));
     room.group.try_recv().unwrap();
     room.following.send(true).unwrap();
-    room.desk.press(Asker::Person);
+    room.desk.press();
     room.desk.order(None, Order::Next, Asker::Person);
     room.desk.order(Some("stream"), Order::Pause, Asker::Person);
     let words = std::iter::from_fn(|| match room.group.try_recv() {
-        Ok(GroupCmd::AskLeader(word)) => Some(word),
+        Ok(GroupCmd::AskLeader(word, Asker::Person)) => Some(word),
         _ => None,
     });
     assert_eq!(words.collect::<Vec<_>>(), ["playpause", "next", "pause"]);
     // It isn't a leader itself, so nobody else is asked on their behalf.
-    room.desk.asked_by_follower("playpause");
+    room.desk.asked_by_follower("b", "playpause", Asker::Person);
     assert!(room.group.try_recv().is_err());
     assert_eq!(orders(&mut stream), []);
 
@@ -377,27 +375,83 @@ fn a_follower_leaves_the_music_to_its_leader() {
         ("playpause", Order::Pause),
     ] {
         room.desk.look(false, Duration::ZERO);
-        room.desk.asked_by_follower(word);
+        room.desk.asked_by_follower("b", word, Asker::Person);
         assert_eq!(orders(&mut stream), [order], "{word}");
     }
-    room.desk.asked_by_follower("dance");
+    room.desk.asked_by_follower("b", "dance", Asker::Person);
     assert_eq!(orders(&mut stream), []);
 }
 
 #[test]
-fn home_assistant_tells_the_leader_itself() {
-    // Or a command that was spoken to the leader would come back to it as an order of a follower.
-    let mut room = Room::new("ha-group");
-    let mut stream = room.desk.join(&STREAM, MixerSlot::new());
-    room.following.send(true).unwrap();
-    room.desk.order(None, Order::Next, Asker::HomeAssistant);
-    room.desk
-        .order(Some("stream"), Order::Next, Asker::HomeAssistant);
-    room.desk.press(Asker::HomeAssistant);
-    assert!(room.group.try_recv().is_err());
-    assert_eq!(orders(&mut stream), []);
-    room.desk.press(Asker::Person);
-    assert!(room.group.try_recv().is_ok());
+fn home_assistant_may_be_connected_to_any_speaker_of_a_group() {
+    // Whether its "next" gets to a service of the leader by way of a follower.
+    let arrives = |card: &'static Card, spoken| {
+        let room = Room::new(&format!("ha-{}-{spoken}", card.id));
+        let mut plug = room.desk.join(card, MixerSlot::new());
+        if spoken {
+            room.desk.asked_by_follower("b", "spoken", Asker::Person);
+        }
+        room.desk
+            .asked_by_follower("b", "next", Asker::HomeAssistant);
+        orders(&mut plug) == [Order::Next]
+    };
+    assert!(arrives(&STREAM, false) && arrives(&PHONE, false));
+    assert!(!arrives(&STREAM, true), "that is a rule of the service");
+    assert!(arrives(&PHONE, true));
+}
+
+#[test]
+fn home_assistant_may_be_connected_to_all_speakers_of_a_group() {
+    let room = Room::new("ha-all");
+    let mut phone = room.desk.join(&PHONE, MixerSlot::new());
+    let mut results = |heard: &[(&str, Order)], from| {
+        for (by_way_of, order) in heard {
+            match *by_way_of {
+                "" => room.desk.order(None, *order, from),
+                who => {
+                    let word = leader_word(*order).unwrap();
+                    room.desk.asked_by_follower(who, word, from);
+                }
+            }
+        }
+        orders(&mut phone)
+    };
+    let (ha, next) = (Asker::HomeAssistant, Order::Next);
+    let once = [("", next), ("b", next), ("c", next)];
+    assert_eq!(results(&once, ha), [next], "once, whoever hears it");
+    let twice = [("b", next), ("", next), ("c", next)];
+    assert_eq!(results(&twice, ha), [next], "and once more");
+    let (play, pause) = (Order::Play, Order::Pause);
+    let late = [("", play), ("", pause), ("b", play), ("b", pause)];
+    assert_eq!(results(&late, ha), [play, pause]);
+    assert_eq!(results(&once, Asker::Person), [next; 3], "three people");
+}
+
+#[test]
+fn the_leader_hears_that_someone_has_spoken() {
+    let asked = |room: &mut Room| {
+        std::iter::from_fn(|| match room.group.try_recv() {
+            Ok(GroupCmd::AskLeader(word, from)) => Some((word, from)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    let (note, order) = (("spoken", Asker::Person), ("next", Asker::HomeAssistant));
+
+    let mut quiet = Room::new("ha-quiet");
+    quiet.following.send(true).unwrap();
+    quiet.desk.look(false, Duration::ZERO);
+    quiet.desk.order(None, Order::Next, Asker::HomeAssistant);
+    assert_eq!(asked(&mut quiet), [order]);
+
+    let mut spoken = Room::with("ha-speech", |_| true);
+    spoken.desk.look(false, Duration::ZERO);
+    assert_eq!(asked(&mut spoken), [], "it leads itself");
+    spoken.following.send(true).unwrap();
+    spoken.desk.look(false, Duration::ZERO);
+    assert_eq!(asked(&mut spoken), [note], "Home Assistant may be there");
+    spoken.desk.order(None, Order::Next, Asker::HomeAssistant);
+    assert_eq!(asked(&mut spoken), [note, order], "in this order");
 }
 
 #[test]
@@ -461,7 +515,7 @@ fn nothing_carries_on_that_should_not() {
     assert_eq!(done(&room, &mut stream), [Order::Pause]);
 
     let (room, mut stream) = interrupted("stopped");
-    room.desk.press(Asker::Person);
+    room.desk.press();
     assert_eq!(done(&room, &mut stream), [Order::Pause, Order::Pause]);
 }
 
@@ -531,7 +585,7 @@ fn a_service_that_is_switched_off_is_not_in_front() {
 #[test]
 fn nothing_breaks_without_any_service() {
     let room = Room::new("empty");
-    room.desk.press(Asker::Person);
+    room.desk.press();
     room.desk.order(None, Order::Play, Asker::HomeAssistant);
     room.desk.order(Some("nobody"), Order::Play, Asker::Person);
     room.desk.look(true, Duration::ZERO);

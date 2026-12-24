@@ -14,6 +14,7 @@ use anyhow::Result;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::ServerMsg;
 use encore_common::service::{Change, Order, Playing, Service};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -24,6 +25,10 @@ use tracing::{info, warn};
 const TICK: Duration = Duration::from_millis(100);
 /// The dashboards move the time on by themselves. Only a bigger difference is a jump.
 const DRIFT_MS: u32 = 1500;
+/// What Home Assistant asks for within this time after someone has spoken may be what they said.
+const MAYBE_SPOKEN: Duration = Duration::from_secs(10);
+/// How far apart the same command of Home Assistant may arrive by different ways.
+const ECHO: Duration = Duration::from_secs(2);
 
 /// Why a setting wasn't changed, in words for people.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,12 +49,10 @@ impl std::fmt::Display for Refused {
 /// Who wants something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asker {
-    /// Someone at the speaker or at a dashboard.
+    /// Someone at a speaker or at a dashboard.
     Person,
     /// Home Assistant, which also passes on what someone said to the assistant.
     HomeAssistant,
-    /// A speaker that follows this one.
-    Follower,
 }
 
 pub struct Desk {
@@ -59,8 +62,8 @@ pub struct Desk {
     /// `true` while another speaker of the group decides what plays.
     following: watch::Receiver<bool>,
     volume: Volume,
-    /// Whether someone has talked to the assistant just now.
-    spoken: fn() -> bool,
+    /// Whether someone has talked to the assistant on this speaker within this time.
+    spoken: fn(Duration) -> bool,
     opened: Instant,
     now: Mutex<Now>,
 }
@@ -72,6 +75,10 @@ struct Now {
     /// What the dashboards were told last.
     services: Vec<Service>,
     in_front: usize,
+    /// When someone has last talked to the assistant on a speaker that follows this one.
+    spoken_elsewhere: Option<Instant>,
+    /// When Home Assistant last asked for something, and by way of which follower, if any.
+    heard: HashMap<&'static str, (Option<String>, Instant)>,
 }
 
 struct Seat {
@@ -153,7 +160,7 @@ impl Desk {
         group: mpsc::Sender<GroupCmd>,
         following: watch::Receiver<bool>,
         volume: Volume,
-        spoken: fn() -> bool,
+        spoken: fn(Duration) -> bool,
     ) -> Arc<Desk> {
         let desk = Arc::new(Desk {
             file: file.clone(),
@@ -323,6 +330,27 @@ impl Desk {
 
     /// Passes an order on, to one service or to the one in front.
     pub fn order(&self, service: Option<&str>, order: Order, from: Asker) {
+        if !self.is_echo(order, from, None) {
+            self.carry_out(service, order, from);
+        }
+    }
+
+    /// Home Assistant tells every speaker that is connected to it, and those that follow pass it on.
+    /// Returns whether this is something that has already come by another way.
+    fn is_echo(&self, order: Order, from: Asker, by_way_of: Option<&str>) -> bool {
+        let Some(word) = leader_word(order).filter(|_| from == Asker::HomeAssistant) else {
+            return false;
+        };
+        let (way, heard) = (by_way_of.map(String::from), &mut self.now().heard);
+        let last = heard.get(word);
+        if last.is_some_and(|(before, at)| *before != way && at.elapsed() < ECHO) {
+            return true;
+        }
+        heard.insert(word, (way, Instant::now()));
+        false
+    }
+
+    fn carry_out(&self, service: Option<&str>, order: Order, from: Asker) {
         if self.ask_leader(leader_word(order), from) {
             return;
         }
@@ -347,7 +375,8 @@ impl Desk {
 
     /// The button on the speaker: stops everything that plays, or else goes on with what played
     /// last.
-    pub fn press(&self, from: Asker) {
+    pub fn press(&self) {
+        let from = Asker::Person;
         if self.ask_leader(Some(PRESS), from) {
             return;
         }
@@ -366,9 +395,12 @@ impl Desk {
         let card = now.seats[to].card;
         // Buttons and automations in Home Assistant are fine. Nothing says which it was, so what
         // comes right after someone has spoken counts as spoken.
-        if card.never_spoken && from == Asker::HomeAssistant && (self.spoken)() {
-            info!("{}: ignored a command that was spoken", card.name);
-            return;
+        if card.never_spoken && from == Asker::HomeAssistant {
+            let elsewhere = now.spoken_elsewhere.map(|at| at.elapsed());
+            if elsewhere.is_some_and(|t| t < MAYBE_SPOKEN) || (self.spoken)(MAYBE_SPOKEN) {
+                info!("{}: ignored a command that was spoken", card.name);
+                return;
+            }
         }
         match order {
             Order::Pause => now.turns.dismiss(to),
@@ -383,33 +415,50 @@ impl Desk {
         let Some(word) = word.filter(|_| *self.following.borrow()) else {
             return false;
         };
-        match from {
-            Asker::Person => {
-                let _ = self.group.try_send(GroupCmd::AskLeader(word));
-            }
-            // It has already been passed on once.
-            Asker::Follower => {}
-            // It tells all speakers, so the leader knows. If that heard the same from here as well,
-            // it couldn't tell whether someone has spoken, and would do it twice.
-            Asker::HomeAssistant => {}
+        if from == Asker::HomeAssistant {
+            self.tell_leader_of_speech(MAYBE_SPOKEN);
         }
+        let _ = self.group.try_send(GroupCmd::AskLeader(word, from));
         true
     }
 
-    /// What a speaker that follows this one asks for, in the words of [`leader_word`].
-    pub fn asked_by_follower(&self, word: &str) {
+    /// Only this speaker knows what is said to it, but Home Assistant may be connected to another.
+    fn tell_leader_of_speech(&self, within: Duration) {
+        if (self.spoken)(within) {
+            let word = GroupCmd::AskLeader(SPOKEN, Asker::Person);
+            let _ = self.group.try_send(word);
+        }
+    }
+
+    /// What `who`, a speaker that follows this one, asks for in the words of [`leader_word`].
+    pub fn asked_by_follower(&self, who: &str, word: &str, from: Asker) {
+        if *self.following.borrow() {
+            return; // nothing is decided here, and it has already been passed on once
+        }
         let orders = [Order::Play, Order::Pause, Order::Next, Order::Previous];
-        let meant = orders.into_iter().find(|o| leader_word(*o) == Some(word));
-        match meant {
-            Some(order) => self.order(None, order, Asker::Follower),
-            None if word == PRESS => self.press(Asker::Follower),
-            None => warn!("Another speaker asks for something that this one doesn't know"),
+        let order = orders.into_iter().find(|o| leader_word(*o) == Some(word));
+        match (word, order) {
+            (SPOKEN, _) => self.now().spoken_elsewhere = Some(Instant::now()),
+            (PRESS, _) => {
+                info!("Someone pressed the button of another speaker in the group");
+                self.press();
+            }
+            (_, Some(order)) => {
+                if !self.is_echo(order, from, Some(who)) {
+                    info!("{order:?}, by way of another speaker in the group");
+                    self.carry_out(None, order, from);
+                }
+            }
+            _ => warn!("Another speaker asks for something that this one doesn't know"),
         }
     }
 
     /// Looks at whose turn it is and does what follows from that.
     fn look(&self, voice: bool, at: Duration) {
         let following = *self.following.borrow();
+        if following {
+            self.tell_leader_of_speech(2 * TICK);
+        }
         let mut now = self.now();
         // Nothing here is heard while another speaker leads.
         let playing = |s: &Seat| s.playing.is_playing && !following;
@@ -419,7 +468,6 @@ impl Desk {
                 Step::Pause(i) => now.seats[i].give(Order::Pause),
                 Step::Resume(_) if following => {} // by now it is up to another speaker
                 Step::Resume(i) => now.seats[i].give(Order::Play),
-
                 Step::Silence(i, on) => now.seats[i].sound.set_paused(on),
             }
         }
@@ -429,9 +477,11 @@ impl Desk {
 
 /// The button, in the words that speakers use among each other.
 const PRESS: &str = "playpause";
+/// Someone has talked to the assistant.
+const SPOKEN: &str = "spoken";
 
-/// What a speaker says to its leader. Older versions of Encore know these words too, except for
-/// [`PRESS`].
+/// What a speaker says to its leader. Older versions of Encore know these words too, but neither
+/// [`PRESS`] nor [`SPOKEN`].
 fn leader_word(order: Order) -> Option<&'static str> {
     match order {
         Order::Play => Some("play"),

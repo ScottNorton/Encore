@@ -29,6 +29,8 @@ pub enum BtAction {
     Forget {
         addr: String,
     },
+    /// What the Bluetooth button does: wait for a new phone, or stop waiting.
+    TogglePairing,
     /// Change the Bluetooth name this speaker advertises ("visible as").
     SetName {
         name: String,

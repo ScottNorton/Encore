@@ -32,6 +32,16 @@ const CMD_HEARTBEAT: [u8; 6] = [0x24, 0xF8, 0xE3, 0x01, 0x50, 0xF4];
 const CMD_DEVICE_COLOR: [u8; 6] = [0x25, 0x00, 0x00, 0x00, 0x00, 0x00];
 const CMD_STATUS_QUERY: [u8; 6] = [0x26, 0x00, 0x00, 0x00, 0x00, 0x00];
 
+/// What one of the single lights does. The MCU also knows 2, which is dim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Light {
+    Off = 0,
+    On = 1,
+    SlowBlink = 3,
+    FastBlink = 4,
+}
+
 /// Volume sequence toggle values
 const VOL_SEQ_A: [u8; 2] = [0xAB, 0xB6];
 const VOL_SEQ_B: [u8; 2] = [0xAC, 0xBE];
@@ -139,6 +149,13 @@ impl Mcu {
             buf.extend_from_slice(frame);
         }
         self.bus.write(&buf)
+    }
+
+    /// Set the lights beside the ring: amber and white of the one in front, and the one at the
+    /// Bluetooth button.
+    pub fn set_lights(&mut self, [amber, white, bluetooth]: [Light; 3]) -> Result<()> {
+        let cmd = [0x09, amber as u8, white as u8, bluetooth as u8, 0x00, 0x00];
+        self.bus.write(&cmd)
     }
 
     /// Read a 6-byte event from the MCU. Returns None if no event pending (all zeros).

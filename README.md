@@ -138,9 +138,19 @@ native ALSA capture path. Speech-to-text and text-to-speech run on your Home Ass
 
 ### LED Ring
 
-Control of 13 RGB LEDs (12 ring + 1 center) at 30 fps through the MCU, plus the Bluetooth
-indicator LED via a separate MCU command. Built-in animations, a custom frame-sequence editor
-in the dashboard, and Home Assistant access for notification effects.
+Control of 13 RGB LEDs (12 ring + 1 center) at 30 fps through the MCU. Built-in animations, a
+custom frame-sequence editor in the dashboard, and Home Assistant access for notification effects.
+
+The two other lights work as they did in the original firmware:
+
+| Light | Shows | Means |
+|-------|-------|-------|
+| Front | White | Connected and ready |
+| Front | Amber | Starting, or no connection to your WiFi |
+| Front | Amber, blinking fast | The speaker's own WiFi is waiting for you to set it up |
+| Front | White, blinking fast | An update is being installed. Don't unplug the speaker |
+| Bluetooth button | On | A phone is connected |
+| Bluetooth button | Blinks slowly | Waiting for a new phone, for two minutes. Press the button to start, and again to stop |
 
 ### Network
 
@@ -232,7 +242,7 @@ uboot/                    USB-boot files go here (user-supplied, see flashing gu
 | **DSP** | Analog Devices ADSP-21489 SHARC @ 450 MHz, firmware uploaded over SPI at every boot |
 | **Wireless** | Marvell 88W8887: dual-band WiFi (STA+AP) and Bluetooth 4.1 + BLE |
 | **Controls** | Volume ring (infinite rotation), touch surface (tap/hold), mic mute, Bluetooth and reset buttons |
-| **LEDs** | 15 RGB total: 13 frame-controlled, Bluetooth indicator via MCU command, 1 not yet mapped |
+| **LEDs** | 13 RGB (12 ring + 1 center), front light in amber and white, light at the Bluetooth button |
 | **MCU** | TI MSP430FR5739 (FRAM), I2C slave for LEDs, buttons, and touch input |
 | **Kernel** | Linux 3.8.13, RSA-signature-verified on NAND. Replaceable at runtime via the [kexec module](docs/kexec-method.md) (research in progress) |
 

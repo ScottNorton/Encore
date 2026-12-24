@@ -19,6 +19,8 @@ mod group;
 mod homeassistant;
 #[cfg(target_os = "linux")]
 mod led;
+#[cfg(target_os = "linux")]
+mod lights;
 mod manager;
 #[cfg(target_os = "linux")]
 mod mcu;
@@ -585,6 +587,9 @@ async fn main() -> anyhow::Result<()> {
                     ws_tx.clone(),
                 );
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
+                if let Some(ref tx) = led_tx {
+                    bt_sub.set_led_tx(tx.clone());
+                }
                 mgr.start(Box::new(bt_sub));
             } else {
                 info!("Bluetooth: disabled in config, skipping");
@@ -745,6 +750,7 @@ async fn main() -> anyhow::Result<()> {
             let desk_btn = desk.clone();
             let mic_mute_btn = mic_mute.clone();
             let led_tx_btn = led_tx.clone();
+            let bt_cmd_tx_btn = bt_cmd_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             tokio::spawn(async move {
                 while let Some(action) = button_rx.recv().await {
@@ -772,7 +778,11 @@ async fn main() -> anyhow::Result<()> {
                             let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
                         }
                         led::ButtonAction::BluetoothToggle => {
-                            info!("Button: BT pairing not available on this hardware");
+                            info!("Button: Bluetooth");
+                            let pairing = encore_common::protocol::BtAction::TogglePairing;
+                            if bt_cmd_tx_btn.try_send(pairing).is_err() {
+                                info!("Button: Bluetooth is switched off or busy");
+                            }
                         }
                     }
                 }

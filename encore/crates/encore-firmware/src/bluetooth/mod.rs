@@ -20,6 +20,7 @@ mod sdp;
 #[cfg(target_os = "linux")]
 mod transport;
 
+use crate::lights::Bluetooth as Light;
 use crate::plugin::settings::SettingsFile;
 use crate::plugin::{Plug, Quiet};
 use crate::subsystem::{Subsystem, SubsystemContext};
@@ -50,6 +51,8 @@ const WIFI_MAC_PATH: &str = "/sys/class/net/wlan0/address";
 const BT_LAST_PATH: &str = "/lsync/encore/bt_last";
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the speaker waits for a new phone after a press on the Bluetooth button.
+const PAIRING_TIME: Duration = Duration::from_secs(120);
 
 /// Persist the address of the source we just connected to (atomic write).
 #[cfg(target_os = "linux")]
@@ -152,6 +155,9 @@ pub struct BluetoothSubsystem {
     mesh_rx: mpsc::Receiver<crate::group::BtMeshSignal>,
     cmd_rx: mpsc::Receiver<encore_common::protocol::BtAction>,
     ws_tx: tokio::sync::broadcast::Sender<String>,
+    led_tx: Option<mpsc::Sender<crate::led::LedCmd>>,
+    /// Set while the speaker waits for a new phone because somebody pressed the button.
+    pairing_until: Option<tokio::time::Instant>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
     /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
@@ -227,6 +233,8 @@ impl BluetoothSubsystem {
             mesh_rx,
             cmd_rx,
             ws_tx,
+            led_tx: None,
+            pairing_until: None,
             latency_target_ms: transport::resolve_latency_target_ms(0),
             #[cfg(target_os = "linux")]
             avrcp_handles: None,
@@ -238,6 +246,11 @@ impl BluetoothSubsystem {
     /// Set the A2DP latency-servo target from config (0 = default).
     pub fn set_latency_target_ms(&mut self, configured: u16) {
         self.latency_target_ms = transport::resolve_latency_target_ms(configured);
+    }
+
+    /// Set the channel to the light at the Bluetooth button.
+    pub fn set_led_tx(&mut self, tx: mpsc::Sender<crate::led::LedCmd>) {
+        self.led_tx = Some(tx);
     }
 
     fn broadcast_bt_event(&self, event: encore_common::protocol::BtEvent) {
@@ -301,6 +314,16 @@ impl BluetoothSubsystem {
         } else {
             None
         };
+        if let Some(ref tx) = self.led_tx {
+            let light = if connected.is_some() {
+                Light::Connected
+            } else if self.pairing_until.is_some() {
+                Light::Pairing
+            } else {
+                Light::Off
+            };
+            let _ = tx.try_send(crate::led::LedCmd::Bluetooth(light));
+        }
         // Buffered audio depth = how far this speaker is behind the live
         // stream; the latency servo holds it at its target while streaming.
         let latency_ms = if self.streaming {
@@ -639,6 +662,10 @@ impl Subsystem for BluetoothSubsystem {
                             encore_common::protocol::BtAction::RequestStatus => {
                                 self.report();
                             }
+                            encore_common::protocol::BtAction::TogglePairing => {
+                                self.toggle_pairing(&mgmt).await;
+                                self.report();
+                            }
                             encore_common::protocol::BtAction::Connect { addr } => {
                                 // Sink-initiated A2DP: connect PSM 25 ourselves
                                 // and drive the stream up. A bare paged ACL is
@@ -747,6 +774,13 @@ impl Subsystem for BluetoothSubsystem {
                             .unwrap_or_default()
                             .as_secs();
                         ctx.health.beat(now);
+                        if self
+                            .pairing_until
+                            .is_some_and(|end| end <= tokio::time::Instant::now())
+                        {
+                            info!("Bluetooth: no new phone came, no longer waiting");
+                            self.pairing_until = None;
+                        }
                         // Rebroadcast BT status so dashboards that connected
                         // mid-stream pick up the live codec/playing state.
                         self.report();
@@ -856,6 +890,29 @@ impl BluetoothSubsystem {
         self.show_playing();
     }
 
+    /// The Bluetooth button: wait for a new phone, or stop waiting.
+    async fn toggle_pairing(&mut self, mgmt: &mgmt::MgmtSocket) {
+        if self.pairing_until.take().is_some() {
+            info!("Bluetooth: no longer waiting for a new phone");
+            return;
+        }
+        if !self.mesh_discoverable_allowed {
+            info!("Bluetooth: phones pair with the speaker that leads the group");
+            return;
+        }
+        info!("Bluetooth: waiting for a new phone");
+        self.pairing_until = Some(tokio::time::Instant::now() + PAIRING_TIME);
+        self.auto_reconnect_retries = 0;
+        // Only one phone can be connected, so the current one makes room.
+        if let BtState::Connected { address, .. } = &self.state {
+            mgmt.handle_action(encore_common::protocol::BtAction::Disconnect {
+                addr: address.clone(),
+            })
+            .await;
+        }
+        self.apply_discoverable(mgmt).await;
+    }
+
     /// Process a management event.
     async fn handle_mgmt_event(&mut self, mgmt: &mut mgmt::MgmtSocket, event: mgmt::MgmtEvent) {
         match event {
@@ -869,6 +926,7 @@ impl BluetoothSubsystem {
                     .unwrap_or_else(|| "Unknown".to_string());
                 info!("Bluetooth: CONNECTED: {} ({})", name_str, addr_str);
 
+                self.pairing_until = None;
                 self.state = BtState::Connected {
                     name: name_str.clone(),
                     address: addr_str.clone(),

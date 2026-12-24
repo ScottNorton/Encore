@@ -10,6 +10,7 @@ pub mod mdns;
 pub mod ntp;
 pub mod wpa;
 
+use crate::lights::Front;
 use crate::plugin::settings::SettingsFile;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
@@ -192,6 +193,12 @@ impl NetworkSubsystem {
 
     /// Broadcast network state change to dashboard via WebSocket.
     fn broadcast_state(&self, state: &NetworkState) {
+        self.send_led(crate::led::LedCmd::Front(match state {
+            NetworkState::Connected { .. } | NetworkState::ConnectedWithAp { .. } => Front::Ready,
+            NetworkState::ApMode { .. } => Front::WifiSetup,
+            NetworkState::Connecting { .. } | NetworkState::Disconnected => Front::NotReady,
+        }));
+
         // Update cache for reconnecting WebSocket clients
         if let Ok(mut guard) = self.network_state_cache.lock() {
             *guard = Some(state.clone());

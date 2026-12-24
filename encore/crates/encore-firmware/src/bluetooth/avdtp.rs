@@ -574,7 +574,15 @@ fn find_media_codec(caps: &[u8]) -> Option<(u8, Vec<u8>)> {
 
 fn configured_sample_rate(codec: A2dpCodec, caps: &[u8]) -> Option<u32> {
     if codec == A2dpCodec::Sbc {
-        return Some(44_100);
+        // Only for the log, because each frame of SBC says its rate again. So whatever this is, it
+        // is no reason to refuse the phone.
+        let freq = find_media_codec(caps).and_then(|(_, specific)| specific.first().copied());
+        return Some(match freq.unwrap_or_default() & 0xf0 {
+            0x80 => 16_000,
+            0x40 => 32_000,
+            0x10 => 48_000,
+            _ => 44_100,
+        });
     }
     let (codec_type, specific) = find_media_codec(caps)?;
     let expected: &[u8] = match codec {
@@ -592,9 +600,14 @@ fn configured_sample_rate(codec: A2dpCodec, caps: &[u8]) -> Option<u32> {
     }
 }
 
+/// The bit for 44.1 or 48 kHz, which is the same for SBC and aptX.
+fn preferred_rate(offered: u8) -> Option<u8> {
+    [0x20, 0x10].into_iter().find(|rate| offered & rate != 0)
+}
+
 /// Build the SET_CONFIGURATION service capabilities for a remote SEP whose
-/// MEDIA_CODEC element was `(codec_type, specific)`. Chooses 44.1 kHz stereo —
-/// our preferred initiator rate — and returns
+/// MEDIA_CODEC element was `(codec_type, specific)`. Chooses stereo at 44.1 kHz,
+/// which is what most music has, or at 48 kHz if there is no other, and returns
 /// `(our_int_seid, codec, caps)` or None if the SEP can't serve that.
 fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpCodec, Vec<u8>)> {
     let (int_seid, codec, cfg): (u8, A2dpCodec, Vec<u8>) = match codec_type {
@@ -602,12 +615,12 @@ fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpCodec, V
             let vendor = u32::from_le_bytes([specific[0], specific[1], specific[2], specific[3]]);
             let cid = u16::from_le_bytes([specific[4], specific[5]]);
             let caps_byte = specific[6];
-            // Require 44.1 kHz (0x20) + stereo (0x02).
-            if caps_byte & 0x20 == 0 || caps_byte & 0x02 == 0 {
-                return None;
+            if caps_byte & 0x02 == 0 {
+                return None; // no stereo
             }
+            let freq = preferred_rate(caps_byte)?;
             let mut cfg = specific[..6].to_vec();
-            cfg.push(0x22); // 44.1 kHz stereo
+            cfg.push(freq | 0x02);
             match (vendor, cid) {
                 (0x0000_00D7, 0x0024) if specific.len() == APTX_HD_CAPS.len() => {
                     cfg.extend_from_slice(&APTX_HD_CAPS[7..]);
@@ -620,10 +633,8 @@ fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpCodec, V
         CODEC_SBC if specific.len() >= 4 => {
             let (freq_ch, blocks, min_bp, max_bp) =
                 (specific[0], specific[1], specific[2], specific[3]);
-            // 44.1 kHz + a 2-channel mode; 16 blocks / 8 subbands / loudness.
-            if freq_ch & 0x20 == 0 {
-                return None;
-            }
+            // A 2-channel mode; 16 blocks / 8 subbands / loudness.
+            let freq = preferred_rate(freq_ch)?;
             let ch = if freq_ch & 0x01 != 0 {
                 0x01 // joint stereo
             } else if freq_ch & 0x02 != 0 {
@@ -639,7 +650,7 @@ fn build_set_config(codec_type: u8, specific: &[u8]) -> Option<(u8, A2dpCodec, V
             if lo > hi {
                 return None;
             }
-            (3, A2dpCodec::Sbc, vec![0x20 | ch, 0x15, lo, hi])
+            (3, A2dpCodec::Sbc, vec![freq | ch, 0x15, lo, hi])
         }
         _ => return None,
     };
@@ -916,12 +927,30 @@ mod tests {
                 53
             ]
         );
-        // A 48k-only source can't serve our fixed 44.1 decode path.
-        assert!(build_set_config(CODEC_SBC, &[0x10 | 0x01, 0xFF, 2, 53]).is_none());
+        // 48 kHz if there is nothing else, but nothing slower.
+        let (_, _, caps) = build_set_config(CODEC_SBC, &[0x10 | 0x01, 0xFF, 2, 53]).unwrap();
+        assert_eq!(caps[6], 0x11);
+        assert!(build_set_config(CODEC_SBC, &[0xC0 | 0x01, 0xFF, 2, 53]).is_none());
     }
 
     #[test]
-    fn set_config_vendor_aptx_requires_44100() {
+    fn the_agreed_rate_of_sbc_is_known() {
+        let rates = [
+            (0x80, 16_000),
+            (0x40, 32_000),
+            (0x20, 44_100),
+            (0x10, 48_000),
+        ];
+        for (bit, rate) in rates {
+            let caps = [CAP_MEDIA_CODEC, 6, 0, CODEC_SBC, bit | 1, 0x15, 2, 53];
+            assert_eq!(configured_sample_rate(A2dpCodec::Sbc, &caps), Some(rate));
+        }
+        // Nonsense is no reason to refuse it.
+        assert_eq!(configured_sample_rate(A2dpCodec::Sbc, &[]), Some(44_100));
+    }
+
+    #[test]
+    fn set_config_vendor_aptx_prefers_44100() {
         // aptX caps: vendor 0x4F, codec 0x0001, 44.1+48 stereo (0x32).
         let spec = [0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32];
         let (int_seid, codec, caps) = build_set_config(CODEC_VENDOR, &spec).unwrap();
@@ -930,9 +959,9 @@ mod tests {
         // Chosen config byte = 0x22 (44.1 stereo), vendor/codec ids preserved.
         assert_eq!(&caps[6..12], &[0x4F, 0x00, 0x00, 0x00, 0x01, 0x00]);
         assert_eq!(caps[12], 0x22);
-        // 48k-only aptX (0x12) is refused.
+        // 48 kHz if there is nothing else.
         let spec48 = [0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12];
-        assert!(build_set_config(CODEC_VENDOR, &spec48).is_none());
+        assert_eq!(build_set_config(CODEC_VENDOR, &spec48).unwrap().2[12], 0x12);
         // Unknown vendor refused.
         let unk = [0x99, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32];
         assert!(build_set_config(CODEC_VENDOR, &unk).is_none());

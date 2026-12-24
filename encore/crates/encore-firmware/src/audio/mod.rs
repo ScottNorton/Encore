@@ -15,6 +15,7 @@ pub const PERIODS: u32 = 16;
 pub mod alsa_ctl;
 #[cfg(target_os = "linux")]
 pub mod capture;
+pub mod feed;
 pub mod mixer;
 #[cfg(target_os = "linux")]
 pub mod pcm;

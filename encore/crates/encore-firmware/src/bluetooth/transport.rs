@@ -5,8 +5,8 @@
 //! strips headers, decodes audio (SBC, aptX, or aptX HD), and pushes PCM
 //! into a MixerSlot.
 
+use crate::audio::feed::{Fed, Feed};
 use crate::audio::mixer::MixerSlot;
-use crate::audio::resample::{AdaptiveResampler, LatencyServo, ServoVerdict};
 use crate::bluetooth::aptx::{AptxDecoder, APTX_MAX_SAMPLES};
 use crate::bluetooth::phone;
 use crate::bluetooth::sbc::{SbcDecoder, SBC_MAX_SAMPLES};
@@ -16,6 +16,7 @@ use std::io::Read;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Sets the reader's `running` flag false on drop, so the AVDTP state machine
@@ -32,11 +33,6 @@ impl Drop for RunningGuard {
         self.0.store(false, Ordering::Release);
     }
 }
-
-/// Bluetooth A2DP source sample rate (44100 Hz for virtually all phones/computers).
-const BT_SOURCE_RATE: u32 = 44100;
-/// Mixer/PCM output sample rate.
-const MIXER_RATE: u32 = 48000;
 
 /// Default latency-servo target when the config leaves it unset (ms).
 const DEFAULT_LATENCY_TARGET_MS: u16 = 100;
@@ -57,46 +53,21 @@ pub fn resolve_latency_target_ms(configured: u16) -> u32 {
     ) as u32
 }
 
-/// Resample a decoded chunk and push it into the mixer slot, steered by the
-/// latency servo: the servo watches the slot fill (the device's own measure of
-/// how far behind the live stream it is), trims the resample ratio to hold the
-/// fill at the target — clock drift between the source and our DAC never
-/// accumulates — and, when the stream has fallen catastrophically behind,
-/// drops whole chunks until we've caught back up.
-fn resample_servo_push(
-    resampler: &mut AdaptiveResampler,
-    servo: &mut LatencyServo,
-    slot: &MixerSlot,
-    pcm: &[i32],
-    scratch: &mut Vec<i32>,
-    codec_name: &str,
-) {
-    match servo.update(slot.available()) {
-        ServoVerdict::Skip => {
-            // Chunk deliberately dropped: catch-up at real-time rate.
-            if servo.skipped_chunks == 1 || servo.skipped_chunks.is_multiple_of(500) {
-                warn!(
-                    "BT A2DP {}: behind live stream (buffer {} ms), skipping to catch up (total skipped {})",
-                    codec_name,
-                    servo.latency_ms(),
-                    servo.skipped_chunks
-                );
-            }
+/// Passes a decoded piece on to the mixer, and says in the log what the stream is like.
+fn play(feed: &mut Feed, slot: &MixerSlot, rate: u32, pcm: &[i32], codec: A2dpCodec) {
+    phone::SOUND.note(pcm);
+    match feed.feed(slot, rate, pcm, Instant::now()) {
+        Fed::Held(Some(gaps)) if gaps == 1 || gaps > 0 && gaps.is_multiple_of(20) => {
+            info!("BT A2DP {codec}: nothing came for too long, so there was a gap ({gaps} so far)");
         }
-        ServoVerdict::Correct(ppm) => {
-            resampler.set_correction_ppm(ppm);
-            scratch.clear();
-            resampler.process(pcm, scratch);
-            phone::SOUND.note(scratch);
-            let written = slot.push(scratch);
-            if written < scratch.len() {
-                debug!(
-                    "BT A2DP {}: ring full, dropped {} samples",
-                    codec_name,
-                    scratch.len() - written
-                );
-            }
+        Fed::Skipped if feed.skipped() == 1 || feed.skipped().is_multiple_of(500) => {
+            warn!(
+                "BT A2DP {codec}: behind live stream (buffer {} ms), skipping to catch up (total skipped {})",
+                feed.latency_ms(),
+                feed.skipped()
+            );
         }
+        _ => {}
     }
 }
 
@@ -250,9 +221,8 @@ fn reader_loop_sbc(
     let mut buf = vec![0u8; read_mtu as usize];
     let mut decoder = SbcDecoder::new();
     let mut pcm_buf = vec![0i16; SBC_MAX_SAMPLES * 2]; // stereo interleaved
-    let mut resampler = AdaptiveResampler::new(BT_SOURCE_RATE, MIXER_RATE);
-    let mut servo = LatencyServo::new(latency_target_ms);
-    let mut resampled = Vec::with_capacity(SBC_MAX_SAMPLES * 4);
+    let mut feed = Feed::new(latency_target_ms);
+    let mut rate = 0;
     let mut total_packets: u64 = 0;
 
     slot.set_active(true);
@@ -289,21 +259,21 @@ fn reader_loop_sbc(
             }
 
             match decoder.decode(&packet[pos..], &mut pcm_buf) {
-                Ok((consumed, samples)) => {
+                // The rate in the frame is the one that counts: the decoder needs it, too, so the
+                // sound couldn't even be decoded with a wrong one. What was agreed on may already
+                // be about the frames to come.
+                Ok((consumed, samples, frame_rate)) => {
                     pos += consumed;
+                    if frame_rate != rate {
+                        rate = frame_rate;
+                        info!("BT A2DP SBC: {rate} Hz");
+                    }
                     // Upscale i16 → i32 (shift left 16 bits for 32-bit pipeline)
                     let s32: Vec<i32> = pcm_buf[..samples]
                         .iter()
                         .map(|&s| (s as i32) << 16)
                         .collect();
-                    resample_servo_push(
-                        &mut resampler,
-                        &mut servo,
-                        &slot,
-                        &s32,
-                        &mut resampled,
-                        "SBC",
-                    );
+                    play(&mut feed, &slot, rate, &s32, A2dpCodec::Sbc);
                 }
                 Err(e) => {
                     debug!("BT A2DP SBC: decode error: {}", e);
@@ -315,11 +285,12 @@ fn reader_loop_sbc(
         // Log stream health periodically (every 5000 packets ≈ every ~100 seconds)
         if total_packets.is_multiple_of(5000) {
             info!(
-                "BT A2DP SBC: packets={} latency={}ms (target {}) skipped={} slot_avail={}",
+                "BT A2DP SBC: packets={} latency={}ms (target {}) skipped={} gaps={} slot_avail={}",
                 total_packets,
-                servo.latency_ms(),
+                feed.latency_ms(),
                 latency_target_ms,
-                servo.skipped_chunks,
+                feed.skipped(),
+                feed.gaps(),
                 slot.available()
             );
         }
@@ -351,16 +322,18 @@ fn reader_loop_aptx(
         }
     };
 
-    let codec_name = if hd { "aptX HD" } else { "aptX" };
+    let codec = if hd {
+        A2dpCodec::AptxHd
+    } else {
+        A2dpCodec::Aptx
+    };
+    let codec_name = codec.to_string();
     let mut pcm_buf = vec![0i32; APTX_MAX_SAMPLES];
     let mut total_packets: u64 = 0;
     let mut total_samples: u64 = 0;
     let mut zero_sample_packets: u64 = 0;
     let mut has_rtp: Option<bool> = None;
-    let mut source_rate = sample_rate.load(Ordering::Relaxed);
-    let mut resampler = AdaptiveResampler::new(source_rate, MIXER_RATE);
-    let mut servo = LatencyServo::new(latency_target_ms);
-    let mut resampled = Vec::with_capacity(APTX_MAX_SAMPLES * 2);
+    let mut feed = Feed::new(latency_target_ms);
     let mut last_pkt_at: Option<std::time::Instant> = None;
 
     slot.set_active(true);
@@ -417,13 +390,8 @@ fn reader_loop_aptx(
             );
         }
 
+        // aptX itself doesn't say its rate, so this is the one that was agreed on last.
         let rate = sample_rate.load(Ordering::Relaxed);
-        if rate != source_rate {
-            source_rate = rate;
-            resampler = AdaptiveResampler::new(rate, MIXER_RATE);
-            servo = LatencyServo::new(latency_target_ms);
-        }
-
         let Some(payload) = aptx_payload(packet, payload_offset) else {
             debug!("BT A2DP {}: skipped a {}-byte packet", codec_name, n);
             continue;
@@ -440,14 +408,7 @@ fn reader_loop_aptx(
                         );
                     }
                     total_samples += samples as u64;
-                    resample_servo_push(
-                        &mut resampler,
-                        &mut servo,
-                        &slot,
-                        &pcm_buf[..samples],
-                        &mut resampled,
-                        codec_name,
-                    );
+                    play(&mut feed, &slot, rate, &pcm_buf[..samples], codec);
                 } else {
                     zero_sample_packets += 1;
                     if zero_sample_packets <= 3 {
@@ -460,14 +421,15 @@ fn reader_loop_aptx(
                 // Log decode stats periodically (every 5000 packets ≈ every ~100 seconds)
                 if total_packets.is_multiple_of(5000) {
                     info!(
-                        "BT A2DP {}: packets={} samples={} zero_decode={} latency={}ms (target {}) skipped={} slot_avail={}",
+                        "BT A2DP {}: packets={} samples={} zero_decode={} latency={}ms (target {}) skipped={} gaps={} slot_avail={}",
                         codec_name,
                         total_packets,
                         total_samples,
                         zero_sample_packets,
-                        servo.latency_ms(),
+                        feed.latency_ms(),
                         latency_target_ms,
-                        servo.skipped_chunks,
+                        feed.skipped(),
+                        feed.gaps(),
                         slot.available()
                     );
                 }

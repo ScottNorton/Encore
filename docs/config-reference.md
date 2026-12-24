@@ -255,7 +255,7 @@ Bluetooth A2DP sink (aptX HD, aptX, SBC). Uses raw kernel sockets.
 |---------------------|------|---------|-------------|
 | `enabled`           | bool | `true`  | Enable Bluetooth A2DP sink. Takes effect after a restart. |
 | `mesh_enabled`      | bool | `false` | Speakers in a [group](groups.md) appear as a single Bluetooth device. Takes effect immediately. |
-| `latency_target_ms` | u16  | `0`     | How far the sound may be behind the phone, in milliseconds. `0` = built-in default. Takes effect after a restart. |
+| `latency_target_ms` | u16  | `0`     | How far the sound is behind the phone, in milliseconds, from 40 to 400. `0` = 100. This much is always kept waiting to ride out small delays of the radio. If you hear gaps, try more. If videos are out of sync, try less. Takes effect after a restart. |
 
 The speaker can be found while no device is connected. An older setting, `discoverable`, never
 had an effect and is ignored.

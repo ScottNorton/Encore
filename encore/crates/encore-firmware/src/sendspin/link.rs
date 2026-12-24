@@ -3,12 +3,13 @@
 //! Servers connect to the speaker, not the other way round. Anyone on the network can, so there are
 //! limits for everything, and [`Link::send`] never waits for a server that has stopped reading.
 
-use super::noise::{complete_responder_handshake, Identity, NoiseSession, NOISE_MAX_MESSAGE};
+use super::noise::{complete_responder_handshake, Identity, NoiseSession};
 use super::protocol::{
     parse_incoming_json, ClientGoodbye, ClientInit, GoodbyeReason, IncomingMessage, NoiseHandshake,
     OutgoingMessage, PairAbort, PskCategory, BIN_TYPE_AUDIO, BIN_TYPE_JSON, CIPHER_SUITE_CHACHA,
     PROTOCOL_VERSION,
 };
+use crate::noise::NOISE_MAX_MESSAGE;
 use crate::tickets::Ticket;
 use anyhow::{bail, ensure, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

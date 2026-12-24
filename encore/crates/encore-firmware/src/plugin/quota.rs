@@ -27,6 +27,10 @@ impl Quota {
         Quota { whose, lines, used }
     }
 
+    pub fn whose(&self) -> &'static str {
+        self.whose
+    }
+
     /// Whether there is room for one more line.
     pub fn take(&self) -> bool {
         self.take_at(Instant::now())

@@ -7,9 +7,10 @@
 //! that a connection may take up is limited: time, places, and how much it says at once.
 
 use super::wire::{self, ChannelAssignment, GroupPacket, PacketType, HEADER_SIZE};
+use crate::entrance::{is_welcome, Entrance, Guest, Refusals};
 use crate::plugin::quota::Quota;
 #[cfg(target_os = "linux")]
-use crate::spotify::room::{is_here, is_welcome};
+use crate::spotify::room::is_here;
 use crate::tickets::{Ticket, Tickets};
 use anyhow::{bail, ensure, Context, Result};
 use encore_common::service::tidy;
@@ -17,7 +18,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -28,10 +29,6 @@ use tracing::{info, trace, warn};
 #[cfg(not(target_os = "linux"))]
 fn is_here(_: IpAddr) -> bool {
     false
-}
-#[cfg(not(target_os = "linux"))]
-fn is_welcome(_: SocketAddr) -> bool {
-    true
 }
 
 /// TCP listen port for group mesh control connections.
@@ -115,39 +112,6 @@ struct Introduction {
     channel: ChannelAssignment,
 }
 
-/// Where connections have failed. Whoever has no luck tries again and again, so the reason is only
-/// logged once for each address, until it works from there.
-#[derive(Clone, Default)]
-struct Failures(Arc<Mutex<Vec<IpAddr>>>);
-
-impl Failures {
-    /// After this many addresses, someone is making them up.
-    const MOST: usize = 256;
-
-    fn list(&self) -> std::sync::MutexGuard<'_, Vec<IpAddr>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn is_news(&self, address: IpAddr) -> bool {
-        let mut list = self.list();
-        let is_news = list.len() < Failures::MOST && !list.contains(&address);
-        if is_news {
-            list.push(address);
-        }
-        is_news
-    }
-
-    fn tell(&self, address: IpAddr, why: impl std::fmt::Display) {
-        if self.is_news(address) {
-            info!("Group: no connection with {address}, and this is only said once: {why}");
-        }
-    }
-
-    fn forget(&self, address: IpAddr) {
-        self.list().retain(|a| *a != address);
-    }
-}
-
 /// Manages all TCP connections to group peers.
 pub struct PeerManager {
     us: Arc<Introduction>,
@@ -156,7 +120,7 @@ pub struct PeerManager {
     calls: Tickets,
     /// The same for those that a member has named.
     hints: Tickets,
-    failures: Failures,
+    failures: Refusals,
     event_tx: mpsc::Sender<PeerEvent>,
     event_rx: Option<mpsc::Receiver<PeerEvent>>,
     seq: u32,
@@ -170,7 +134,7 @@ impl PeerManager {
             writers: HashMap::new(),
             calls: Tickets::new(1, MOST_PEERS),
             hints: Tickets::new(1, MOST_HINTS),
-            failures: Failures::default(),
+            failures: Refusals::new("Group"),
             event_tx,
             event_rx: Some(event_rx),
             seq: 0,
@@ -182,7 +146,7 @@ impl PeerManager {
         self.event_rx.take().expect("event_rx already taken")
     }
 
-    /// Lets other speakers in. Soloist runs on this speaker, too, and has no business here.
+    /// Lets other speakers in.
     pub fn listen(
         &self,
         mut ports: Ports,
@@ -412,54 +376,34 @@ async fn serve(
     is_welcome: fn(SocketAddr) -> bool,
     us: Arc<Introduction>,
     event_tx: mpsc::Sender<PeerEvent>,
-    failures: Failures,
+    failures: Refusals,
 ) {
-    let mut tickets = Tickets::new(MOST_FROM_ONE_ADDRESS, MOST_PEERS + SPARE);
+    let tickets = Tickets::new(MOST_FROM_ONE_ADDRESS, MOST_PEERS + SPARE);
+    let mut entrance = Entrance::new(listener, is_welcome, tickets, failures.clone());
     loop {
-        let (stream, from) = match listener.accept().await {
-            Ok(new) => new,
-            Err(e) => {
-                // Too many open files, for example. That doesn't change at once.
-                if LOG.take() {
-                    warn!("Group: TCP accept error: {}", e);
-                }
-                sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        let address = from.ip();
-        if !is_welcome(from) {
-            failures.tell(address, "a program on this speaker has no business here");
-            continue;
-        }
-        let Some(ticket) = tickets.take(address) else {
-            failures.tell(address, "too many connections at once");
-            continue;
-        };
+        let Guest {
+            mut stream,
+            address,
+            ticket,
+        } = entrance.next().await;
         let (us, event_tx, failures) = (us.clone(), event_tx.clone(), failures.clone());
         tokio::spawn(async move {
-            match meet(stream, &us).await {
+            let introduction = introduce(&mut stream, &us);
+            match failures.meet(address, INTRODUCTION, introduction).await {
                 // When both connect at the same time, only one connection may stay. That is the one
                 // from the lower ID.
-                Ok((_, them)) if us.id < them.id => {
+                Some(them) if us.id < them.id => {
                     let peer_id = them.id;
                     let _ = event_tx
                         .send(PeerEvent::CallBack { peer_id, address })
                         .await;
                 }
-                Ok((stream, them)) => converse(stream, address, them, event_tx).await,
-                Err(why) => failures.tell(address, format!("{why:#}")),
+                Some(them) => converse(stream, address, them, event_tx).await,
+                None => {}
             }
             drop::<Ticket>(ticket);
         });
     }
-}
-
-/// Someone has connected.
-async fn meet(mut stream: TcpStream, us: &Introduction) -> Result<(TcpStream, Introduction)> {
-    let met = timeout(INTRODUCTION, introduce(&mut stream, us)).await;
-    let them = met.context("it didn't say who it is in time")??;
-    Ok((stream, them))
 }
 
 /// Both sides say who they are.
@@ -586,27 +530,16 @@ mod tests {
     struct Port {
         address: SocketAddr,
         events: mpsc::Receiver<PeerEvent>,
-        failures: Failures,
     }
 
-    async fn port(is_welcome: fn(SocketAddr) -> bool) -> Port {
+    async fn port() -> Port {
         let listener = TcpListener::bind(FREE_PORT).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (tx, events) = mpsc::channel(16);
-        let failures = Failures::default();
-        let serving = serve(
-            listener,
-            is_welcome,
-            Arc::new(speaker("m")),
-            tx,
-            failures.clone(),
-        );
+        let failures = Refusals::new("Group");
+        let serving = serve(listener, |_| true, Arc::new(speaker("m")), tx, failures);
         tokio::spawn(serving);
-        Port {
-            address,
-            events,
-            failures,
-        }
+        Port { address, events }
     }
 
     fn speaker(id: &str) -> Introduction {
@@ -628,16 +561,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn who_isnt_welcome_hears_nothing() {
-        let port = port(|_| false).await;
-        let stream = TcpStream::connect(port.address).await.unwrap();
-        assert_eq!(rest(stream).await, 0);
-        assert_eq!(port.failures.list().len(), 1);
-    }
-
-    #[tokio::test]
     async fn who_says_nothing_has_to_go() {
-        let mut port = port(|_| true).await;
+        let mut port = port().await;
         let stream = TcpStream::connect(port.address).await.unwrap();
         assert!(rest(stream).await > 0, "our own introduction");
         assert!(port.events.try_recv().is_err());
@@ -645,7 +570,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_address_cant_take_all_places() {
-        let port = port(|_| true).await;
+        let port = port().await;
         let mut waiting = Vec::new();
         for _ in 0..MOST_FROM_ONE_ADDRESS {
             let mut stream = TcpStream::connect(port.address).await.unwrap();
@@ -658,7 +583,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_real_speakers_get_in() {
-        let mut port = port(|_| true).await;
+        let mut port = port().await;
         let long = "a".repeat(LONGEST_ID + 1);
         for (id, why) in [
             ("", "no ID"),
@@ -704,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn calls_come_from_ports_that_only_root_can_use() {
-        let mut port = port(|_| true).await;
+        let mut port = port().await;
         // More than one at the same time, too.
         for _ in 0..3 {
             let mut stream = connect(port.address).await.unwrap();
@@ -732,20 +657,6 @@ mod tests {
             us.connect_to_address(address.into());
         }
         sleep(Duration::from_millis(200)).await;
-        assert!(us.failures.list().is_empty(), "nothing was tried");
-    }
-
-    #[test]
-    fn a_failure_is_only_news_once() {
-        let failures = Failures::default();
-        let from = |n: u16| IpAddr::from([192, 0, (n >> 8) as u8, n as u8]);
-        assert!(failures.is_news(from(1)) && !failures.is_news(from(1)));
-        assert!(failures.is_news(from(2)));
-        failures.forget(from(1));
-        assert!(failures.is_news(from(1)), "it had worked in between");
-        for n in 0..2_000 {
-            failures.is_news(from(n));
-        }
-        assert_eq!(failures.list().len(), Failures::MOST);
+        assert!(us.failures.count() == 0, "nothing was tried");
     }
 }

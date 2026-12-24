@@ -127,13 +127,15 @@ struct ClosesDoor(SharedDoor);
 
 impl Drop for ClosesDoor {
     fn drop(&mut self) {
-        self.0.lock().close();
+        self.0.ask(|d| d.close());
     }
 }
 
 impl SharedDoor {
-    pub fn lock(&self) -> std::sync::MutexGuard<'_, Door> {
-        crate::plugin::lock(&self.0)
+    /// Nobody else gets at the door until `what` is done, and that can't be forgotten: a guard would
+    /// last until the end of the statement it is used in, and could wait for itself there.
+    pub fn ask<T>(&self, what: impl FnOnce(&mut Door) -> T) -> T {
+        what(&mut crate::plugin::lock(&self.0))
     }
 
     /// Whether this device may use the speaker. A phone that is just being paired may be quicker
@@ -141,7 +143,7 @@ impl SharedDoor {
     #[cfg(target_os = "linux")]
     pub fn lets_in(&self, who: &Address) -> bool {
         for _ in 0..40 {
-            let verdict = self.lock().judge(who, Instant::now());
+            let verdict = self.ask(|d| d.judge(who, Instant::now()));
             match verdict {
                 Verdict::Welcome => return true,
                 Verdict::MayPair => std::thread::sleep(Duration::from_millis(50)),
@@ -366,7 +368,7 @@ impl BluetoothSubsystem {
     }
 
     fn waits_for_s(&self) -> u16 {
-        let left = self.door.lock().waits_for(Instant::now());
+        let left = self.door.ask(|d| d.waits_for(Instant::now()));
         left.map_or(0, |left| left.as_secs_f32().ceil() as u16)
     }
 
@@ -382,7 +384,7 @@ impl BluetoothSubsystem {
                 _ => None,
             },
             reconnecting: self.reconnecting(),
-            is_open: self.door.lock().is_open(Instant::now()),
+            is_open: self.door.ask(|d| d.is_open(Instant::now())),
             is_playing: plays,
             codec: self.cur_codec,
             has_remote: remote.is_some(),
@@ -422,7 +424,7 @@ impl BluetoothSubsystem {
         if let Some(ref tx) = self.led_tx {
             let light = if connected.is_some() {
                 Light::Connected
-            } else if self.door.lock().waits_for(Instant::now()).is_some() {
+            } else if self.door.ask(|d| d.waits_for(Instant::now())).is_some() {
                 Light::Pairing
             } else {
                 Light::Off
@@ -445,7 +447,7 @@ impl BluetoothSubsystem {
             // The advertised name is the group name whenever a mesh name is set.
             meshed: self.mesh_name.is_some(),
             latency_ms,
-            is_open: self.door.lock().is_open(Instant::now()),
+            is_open: self.door.ask(|d| d.is_open(Instant::now())),
             waits_for: self.waits_for_s(),
             pairs_elsewhere: !self.mesh_discoverable_allowed,
             problem: self.problem.clone(),
@@ -461,8 +463,7 @@ impl BluetoothSubsystem {
     #[cfg(target_os = "linux")]
     fn refresh_paired(&mut self, mgmt: &mgmt::MgmtSocket) {
         self.door
-            .lock()
-            .set_paired(mgmt.paired_addrs(), mgmt.is_new());
+            .ask(|d| d.set_paired(mgmt.paired_addrs(), mgmt.is_new()));
         self.paired = mgmt
             .paired_addrs()
             .iter()
@@ -527,15 +528,15 @@ impl BluetoothSubsystem {
     /// connected, nobody needs to see it.
     #[cfg(target_os = "linux")]
     async fn apply_door(&mut self, mgmt: &mgmt::MgmtSocket) {
-        let is_open = self.door.lock().is_open(Instant::now());
+        let is_open = self.door.ask(|d| d.is_open(Instant::now()));
         mgmt.set_pairable(is_open).await;
         let is_idle = matches!(self.state, BtState::Discoverable);
         mgmt.set_discoverable(is_open && is_idle).await;
         let arriving = self.arriving.iter().map(|(addr, _)| *addr);
         let too_late: Vec<_> = {
-            let door = self.door.lock();
-            let has_to_go = |a: &Address| door.judge(a, Instant::now()) == Verdict::SendAway;
-            arriving.filter(has_to_go).collect()
+            let now = Instant::now();
+            let has_to_go = |door: &Door, a: &Address| door.judge(a, now) == Verdict::SendAway;
+            (self.door).ask(|door| arriving.filter(|a| has_to_go(door, a)).collect())
         };
         for addr in too_late {
             self.send_away(mgmt, addr);
@@ -562,17 +563,14 @@ impl BluetoothSubsystem {
             .retain(|(_, since)| since.elapsed() < door::REFUSED);
         for (addr, _) in &self.leaving {
             // For whoever has a key, there is a way that also works while the kernel is busy.
-            let has_key = {
-                let door = self.door.lock();
-                door.is_refused(addr) || door.is_paired(addr)
-            };
+            let has_key = (self.door).ask(|door| door.is_refused(addr) || door.is_paired(addr));
             if has_key {
                 mgmt.refuse_key(addr).await;
             } else {
                 mgmt.disconnect(addr);
             }
         }
-        let is_over = self.door.lock().forget_refused(Instant::now());
+        let is_over = self.door.ask(|d| d.forget_refused(Instant::now()));
         if is_over {
             mgmt.restore_keys().await;
         }
@@ -706,7 +704,7 @@ impl Subsystem for BluetoothSubsystem {
             }
 
             loop {
-                let waits_for = self.door.lock().waits_for(Instant::now());
+                let waits_for = self.door.ask(|d| d.waits_for(Instant::now()));
                 tokio::select! {
                     // Management events (pairing, connect/disconnect, discovery)
                     Ok(event) = mgmt.read_event() => {
@@ -720,7 +718,7 @@ impl Subsystem for BluetoothSubsystem {
                         match event {
                             avdtp::AvdtpEvent::Connected { addr } => {
                                 // It may have been refused in the meantime.
-                                let verdict = self.door.lock().judge(&addr, Instant::now());
+                                let verdict = self.door.ask(|d| d.judge(&addr, Instant::now()));
                                 let is_known = self.is_phone(&l2cap::bdaddr_to_string(&addr));
                                 if verdict == Verdict::Welcome && !is_known {
                                     self.phone_is_here(&mgmt, addr).await;
@@ -731,7 +729,7 @@ impl Subsystem for BluetoothSubsystem {
                                 // nor does one that has left again by now.
                                 let is_free = matches!(self.state, BtState::Discoverable);
                                 let is_here = self.arriving.iter().any(|(a, _)| *a == addr);
-                                let verdict = self.door.lock().judge(&addr, Instant::now());
+                                let verdict = self.door.ask(|d| d.judge(&addr, Instant::now()));
                                 if is_free && is_here && verdict == Verdict::Welcome {
                                     self.phone_is_here(&mgmt, addr).await;
                                 }
@@ -833,7 +831,7 @@ impl Subsystem for BluetoothSubsystem {
                                 if self.streaming || self.cur_codec.is_some() {
                                     info!("Bluetooth: Connect ignored (already streaming)");
                                 } else if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr)
-                                    .filter(|a| self.door.lock().is_paired(a))
+                                    .filter(|a| self.door.ask(|d| d.is_paired(a)))
                                 {
                                     info!("Bluetooth: sink-initiated connect -> {}", addr);
                                     avdtp::spawn_initiator(
@@ -897,7 +895,7 @@ impl Subsystem for BluetoothSubsystem {
                         let discoverable_changed =
                             self.mesh_discoverable_allowed != signal.discoverable;
                         self.mesh_discoverable_allowed = signal.discoverable;
-                        self.door.lock().set_elsewhere(!signal.discoverable);
+                        self.door.ask(|d| d.set_elsewhere(!signal.discoverable));
                         self.apply_bt_name(&mgmt).await;
                         // Reflect a coordinator change immediately (a node that
                         // just became a meshed non-coordinator hides now), but only
@@ -940,9 +938,9 @@ impl Subsystem for BluetoothSubsystem {
 
                     // The time for a new phone is over.
                     () = tokio::time::sleep(waits_for.unwrap_or_default()), if waits_for.is_some() => {
-                        if self.door.lock().waits_for(Instant::now()).is_none() {
+                        if self.door.ask(|d| d.waits_for(Instant::now())).is_none() {
                             info!("Bluetooth: no new phone came, no longer waiting");
-                            self.door.lock().stop_waiting();
+                            self.door.ask(|d| d.stop_waiting());
                             self.apply_door(&mgmt).await;
                             self.report();
                         }
@@ -1069,9 +1067,9 @@ impl BluetoothSubsystem {
 
     /// The Bluetooth button: wait for a new phone, or stop waiting.
     async fn toggle_pairing(&mut self, mgmt: &mgmt::MgmtSocket) {
-        if self.door.lock().waits_for(Instant::now()).is_some() {
+        if self.door.ask(|d| d.waits_for(Instant::now())).is_some() {
             info!("Bluetooth: no longer waiting for a new phone");
-            self.door.lock().stop_waiting();
+            self.door.ask(|d| d.stop_waiting());
             self.apply_door(mgmt).await;
             return;
         }
@@ -1085,7 +1083,7 @@ impl BluetoothSubsystem {
 
     /// Turns a device away that has just made a key.
     async fn refuse(&mut self, mgmt: &mgmt::MgmtSocket, addr: Address) {
-        self.door.lock().refuse(addr, Instant::now());
+        self.door.ask(|d| d.refuse(addr, Instant::now()));
         self.expect_to_leave(addr);
         mgmt.refuse_key(&addr).await;
     }
@@ -1097,7 +1095,7 @@ impl BluetoothSubsystem {
             BtState::Connected { address, .. } => l2cap::string_to_bdaddr(address),
             _ => None,
         };
-        if !self.door.lock().wait(connected, Instant::now()) {
+        if !self.door.ask(|d| d.wait(connected, Instant::now())) {
             return false;
         }
         info!("Bluetooth: waiting for a new phone");
@@ -1137,7 +1135,7 @@ impl BluetoothSubsystem {
         self.auto_reconnect_retries = 0;
         // Whoever was waited for is here, or somebody has made up their mind. This also hides the
         // speaker.
-        self.door.lock().stop_waiting();
+        self.door.ask(|d| d.stop_waiting());
         self.apply_door(mgmt).await;
         self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceConnected {
             name: name_str,
@@ -1184,12 +1182,11 @@ impl BluetoothSubsystem {
             mgmt::MgmtEvent::DeviceConnected { addr, name, .. } => {
                 self.leaving.retain(|(a, _)| *a != addr); // so it had left
                 self.arriving.retain(|(a, _)| *a != addr);
-                let strangers = {
-                    let door = self.door.lock();
+                let strangers = self.door.ask(|door| {
                     let is_stranger = |(a, _): &&(Address, _)| !door.is_paired(a);
                     self.arriving.iter().filter(is_stranger).count()
-                };
-                let verdict = self.door.lock().judge(&addr, Instant::now());
+                });
+                let verdict = self.door.ask(|d| d.judge(&addr, Instant::now()));
                 match verdict {
                     // The key can come before this, and then only the name is news.
                     Verdict::Welcome if self.is_phone(&l2cap::bdaddr_to_string(&addr)) => {
@@ -1211,7 +1208,7 @@ impl BluetoothSubsystem {
             mgmt::MgmtEvent::DeviceDisconnected { addr, .. } => {
                 self.arriving.retain(|(a, _)| *a != addr);
                 self.leaving.retain(|(a, _)| *a != addr);
-                let was_refused = self.door.lock().is_gone(&addr);
+                let was_refused = self.door.ask(|d| d.is_gone(&addr));
                 if was_refused {
                     mgmt.restore_keys().await;
                 }
@@ -1236,7 +1233,7 @@ impl BluetoothSubsystem {
             } => {
                 let will_be_kept = store_hint != 0;
                 let takes = |d: &Door| d.takes_key(&addr, will_be_kept, Instant::now());
-                if !takes(&self.door.lock()) {
+                if !self.door.ask(|d| takes(d)) {
                     debug!("Bluetooth: {} may not pair", l2cap::bdaddr_to_string(&addr));
                     self.refuse(mgmt, addr).await;
                     return;
@@ -1257,8 +1254,8 @@ impl BluetoothSubsystem {
             mgmt::MgmtEvent::UserConfirmRequest {
                 addr, addr_type, ..
             } => {
-                let verdict = self.door.lock().judge(&addr, Instant::now());
-                let is_open = self.door.lock().is_open(Instant::now());
+                let verdict = self.door.ask(|d| d.judge(&addr, Instant::now()));
+                let is_open = self.door.ask(|d| d.is_open(Instant::now()));
                 let yes = is_open && verdict != Verdict::SendAway;
                 debug!(
                     "Bluetooth: pairing with {}: {yes}",
@@ -1575,5 +1572,70 @@ async fn wait_for_hci() -> Result<()> {
         }
 
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::desk::tests::Room;
+    use encore_common::protocol::{BtStatus, ServerMsg};
+
+    /// What the pages hear, or `None` if this speaker has got stuck.
+    fn status(name: &str, change: impl FnOnce(&mut BluetoothSubsystem)) -> Option<BtStatus> {
+        let room = Room::new(name);
+        let plug = room.desk.join(&CARD, crate::audio::mixer::MixerSlot::new());
+        let settings = SettingsFile::at(std::env::temp_dir().join(format!("encore-{name}.toml")));
+        let (_, cmd_rx) = mpsc::channel(1);
+        let (_, mesh_rx) = mpsc::channel(1);
+        let (ws_tx, mut pages) = tokio::sync::broadcast::channel(8);
+        let mut bluetooth =
+            BluetoothSubsystem::new(plug, settings, "Kitchen".into(), cmd_rx, mesh_rx, ws_tx);
+        change(&mut bluetooth);
+        let (done, is_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            bluetooth.report();
+            let _ = done.send(());
+        });
+        is_done.recv_timeout(Duration::from_secs(5)).ok()?;
+        while let Ok(json) = pages.try_recv() {
+            if let Ok(ServerMsg::BluetoothStatus(status)) = serde_json::from_str(&json) {
+                return Some(status);
+            }
+        }
+        panic!("the pages hear nothing");
+    }
+
+    #[test]
+    fn the_status_is_told_whatever_the_door_does() {
+        const PHONE: Address = [1; 6];
+        let paired = |b: &mut BluetoothSubsystem| {
+            b.state = BtState::Discoverable;
+            b.door.ask(|d| d.set_paired(vec![PHONE], false));
+        };
+        let closed = status("bt-closed", paired).expect("closed");
+        assert!(!closed.is_open && closed.waits_for == 0 && closed.name == "Kitchen");
+
+        let new = status("bt-new", |b| b.door.ask(|d| d.set_paired(vec![], true)));
+        let new = new.expect("new");
+        assert!(new.is_open && new.waits_for == 0);
+
+        let waiting = status("bt-waiting", |b| {
+            paired(b);
+            assert!(b.door.ask(|d| d.wait(None, Instant::now())));
+        });
+        let waiting = waiting.expect("waiting");
+        assert!(waiting.is_open && (118..=120).contains(&waiting.waits_for));
+
+        let connected = status("bt-connected", |b| {
+            paired(b);
+            b.state = BtState::Connected {
+                name: "Phone".into(),
+                address: "01:01:01:01:01:01".into(),
+            };
+        });
+        let connected = connected.expect("connected");
+        assert_eq!(connected.connected.unwrap().name, "Phone");
+        assert!(!connected.is_open);
     }
 }

@@ -537,9 +537,11 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::BootMode {
             safe_mode,
             boot_source,
+            chips_stuck,
         } => {
             crate::state::with_mut(|s| {
                 s.safe_mode = safe_mode;
+                s.chips_stuck = chips_stuck;
                 if !boot_source.is_empty() {
                     s.boot_source = boot_source;
                 }

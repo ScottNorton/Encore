@@ -5,6 +5,7 @@
 
 use crate::plugin::desk::Refused;
 use crate::plugin::Cover;
+use crate::restart;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -662,18 +663,8 @@ pub async fn wifi_scan_handler() -> impl axum::response::IntoResponse {
 
 /// POST /api/reboot — sync filesystems and reboot.
 pub async fn reboot_handler() -> impl axum::response::IntoResponse {
-    use std::process::Command;
-
-    // Sync filesystems
-    let _ = Command::new("sync").output();
-
-    // Schedule reboot after 3s
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let _ = std::process::Command::new("reboot").output();
-    });
-
-    axum::Json(serde_json::json!({ "status": "rebooting", "delay_secs": 3 }))
+    restart::soon();
+    Json(json!({ "status": "rebooting", "delay_secs": restart::DELAY.as_secs() }))
 }
 
 /// POST /api/factory-reset — forget WiFi, reset Encore settings to defaults, reboot.
@@ -725,16 +716,12 @@ pub async fn factory_reset_handler(
     for file in crate::bluetooth::FILES {
         let _ = remove_private(file.as_ref());
     }
+    // Somebody could pull the plug before the restart.
     let _ = Command::new("sync").output();
 
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let _ = std::process::Command::new("reboot").output();
-    });
-
-    IntoResponse::into_response(axum::Json(
-        serde_json::json!({ "status": "resetting", "delay_secs": 3 }),
-    ))
+    restart::soon();
+    let answer = json!({ "status": "resetting", "delay_secs": restart::DELAY.as_secs() });
+    IntoResponse::into_response(Json(answer))
 }
 
 // ── Services ──
@@ -971,14 +958,7 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
         size, OTA_NEXT_PATH
     );
 
-    // Reboot after a delay so the response can be sent
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        info!("OTA: rebooting now");
-        // sync filesystems before reboot
-        unsafe { libc::sync() };
-        unsafe { libc::reboot(libc::RB_AUTOBOOT) };
-    });
+    restart::soon();
 
     (
         StatusCode::OK,
@@ -1163,13 +1143,7 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
     // Clean up staging file
     let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;
 
-    // Reboot after delay so the HTTP response can be sent
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        info!("Firmware: rebooting now");
-        unsafe { libc::sync() };
-        unsafe { libc::reboot(libc::RB_AUTOBOOT) };
-    });
+    restart::soon();
 
     (
         StatusCode::OK,

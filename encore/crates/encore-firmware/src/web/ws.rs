@@ -60,6 +60,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         let msg = encore_common::protocol::ServerMsg::BootMode {
             safe_mode: state.safe_mode,
             boot_source: state.boot_source.clone(),
+            chips_stuck: crate::mcu::i2c::is_stuck(),
         };
         if let Ok(json) = serde_json::to_string(&msg) {
             let _ = socket.send(Message::Text(json.into())).await;

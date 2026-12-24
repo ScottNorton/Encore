@@ -5,7 +5,10 @@ use crate::dom;
 use crate::graphics::tuner;
 use encore_common::protocol::{ClientMsg, LedAnimation};
 
+const STUCK: &str = "stage-stuck";
+
 pub fn render(container: &web_sys::Element) {
+    render_stuck(container);
     crate::ssh::warning(container);
 
     // One centered column, whose width the stylesheet limits.
@@ -26,6 +29,27 @@ pub fn render(container: &web_sys::Element) {
     update();
 }
 
+/// What to do if there is neither sound nor light. It comes before everything else.
+fn render_stuck(container: &web_sys::Element) {
+    let notice = dom::el("div", "card", None);
+    notice.set_id(STUCK);
+    dom::set_attr(&notice, "role", "alert");
+    dom::set_style(&notice, "border-left", "4px solid var(--warning)");
+    dom::set_style(&notice, "background", "var(--warning-soft)");
+    dom::set_style(&notice, "margin-bottom", "16px");
+    let title = dom::el("div", "card-title", Some("No sound and no lights"));
+    let text =
+        "The chips for both don't answer. The speaker notices that by itself: it starts once \
+                more within five minutes, and then everything works again. If you don't want to \
+                wait, pull its plug for ten seconds. Restarting it here doesn't help.";
+    let text = dom::el("div", "", Some(text));
+    dom::set_style(&text, "line-height", "1.5");
+    for part in [title, text] {
+        dom::append(&notice, &part);
+    }
+    dom::append(container, &notice);
+}
+
 /// Shows a service although another one is in front.
 pub fn show_service(id: &str) {
     crate::state::with_mut(|s| s.services.pick(id));
@@ -39,6 +63,7 @@ pub fn leave() {
 }
 
 pub fn update() {
+    dom::show(STUCK, crate::state::with(|s| s.chips_stuck));
     dom::show(
         "stage-tuner",
         crate::state::with(|s| s.services.list().is_some()),

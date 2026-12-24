@@ -609,6 +609,9 @@ pub enum ServerMsg {
         safe_mode: bool,
         #[serde(default)]
         boot_source: String,
+        /// The chips for the sound and the lights don't answer.
+        #[serde(default)]
+        chips_stuck: bool,
     },
     AudioPowerState {
         state: String,
@@ -1298,10 +1301,12 @@ mod tests {
             ServerMsg::BootMode {
                 safe_mode: true,
                 boot_source: "rootfs".into(),
+                chips_stuck: false,
             },
             ServerMsg::BootMode {
                 safe_mode: false,
                 boot_source: "next".into(),
+                chips_stuck: true,
             },
             ServerMsg::AudioPowerState {
                 state: "active".into(),

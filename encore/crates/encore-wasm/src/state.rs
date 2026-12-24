@@ -91,6 +91,8 @@ pub struct AppState {
     pub safe_mode: bool,
     /// True after the one-time safe mode modal has been dismissed.
     pub safe_mode_modal_shown: bool,
+    /// The chips for the sound and the lights don't answer.
+    pub chips_stuck: bool,
     /// Boot source: "next", "lsync", "rootfs", "dev", or "unknown".
     pub boot_source: String,
 
@@ -155,6 +157,7 @@ impl Default for AppState {
             audio_power_state: "active".into(),
             safe_mode: false,
             safe_mode_modal_shown: false,
+            chips_stuck: false,
             boot_source: String::new(),
             speaker_host: None,
             link_error: None,

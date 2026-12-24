@@ -109,7 +109,8 @@ pub fn render(container: &web_sys::Element) {
     });
     dom::append(&ctrl_card, &save_btn);
 
-    let volume = dom::el("div", "mt-12", Some("Group volume"));
+    let volume = dom::el("div", "flex justify-between items-center gap-8 mt-12", None);
+    dom::append(&volume, &dom::el("span", "", Some("Group volume")));
     crate::pages::player::render_volume(&volume);
     dom::append(&ctrl_card, &volume);
 

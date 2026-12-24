@@ -886,6 +886,7 @@ label {
     max-width: 320px;
     margin: 12px auto 0;
 }
+.flex > .player-volume { flex: 0 1 320px; margin: 0; }
 .player-volume-icon {
     display: inline-flex;
     align-items: center;

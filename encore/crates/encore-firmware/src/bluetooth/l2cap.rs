@@ -135,6 +135,8 @@ pub fn l2cap_bind(fd: RawFd, psm: u16) -> io::Result<()> {
 /// the ACL with the stored key, so this is how the speaker initiates a session
 /// (e.g. sink-initiated AVDTP) rather than waiting to be connected to. Run it
 /// from a dedicated thread; paging an absent device can take ~5–10 s.
+///
+/// This fails unless the link [is encrypted](is_encrypted).
 pub fn l2cap_connect(bdaddr: &[u8; 6], psm: u16) -> io::Result<OwnedFd> {
     let fd = l2cap_socket()?;
     // Whoever answers has to prove that it is the paired device, and not just one with its address.
@@ -150,6 +152,10 @@ pub fn l2cap_connect(bdaddr: &[u8; 6], psm: u16) -> io::Result<OwnedFd> {
     };
     if ret < 0 {
         return Err(io::Error::last_os_error());
+    }
+    if !is_encrypted(bdaddr) {
+        let why = "it hasn't proven that it is the paired device";
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     }
     Ok(fd)
 }
@@ -183,8 +189,23 @@ pub fn l2cap_listen(fd: RawFd, backlog: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// Accept a connection. Returns (new_fd, remote_bdaddr).
+/// Accept a connection from a device that has proven that it has a key. Returns (new_fd,
+/// remote_bdaddr).
+///
+/// All others are hung up on. If the listener blocks, this goes on waiting then.
 pub fn l2cap_accept(fd: RawFd) -> io::Result<(OwnedFd, [u8; 6])> {
+    loop {
+        let (new_fd, addr) = l2cap_accept_anyone(fd)?;
+        if is_encrypted(&addr) {
+            return Ok((new_fd, addr));
+        }
+        // Anyone nearby can cause this, so it doesn't belong in the log.
+        tracing::debug!("L2CAP: {} has no key", bdaddr_to_string(&addr));
+    }
+}
+
+/// Accept a connection from whoever it is. Returns (new_fd, remote_bdaddr).
+pub fn l2cap_accept_anyone(fd: RawFd) -> io::Result<(OwnedFd, [u8; 6])> {
     let mut addr = SockaddrL2::new(0);
     let mut addrlen = std::mem::size_of::<SockaddrL2>() as libc::socklen_t;
     let new_fd = unsafe {
@@ -198,6 +219,77 @@ pub fn l2cap_accept(fd: RawFd) -> io::Result<(OwnedFd, [u8; 6])> {
         return Err(io::Error::last_os_error());
     }
     Ok((unsafe { OwnedFd::from_raw_fd(new_fd) }, addr.l2_bdaddr))
+}
+
+/// What the kernel knows about a link: `struct hci_conn_info_req`, and the `struct hci_conn_info`
+/// that it fills in.
+#[repr(C)]
+#[derive(Default)]
+struct ConnInfo {
+    asked_bdaddr: [u8; 6],
+    asked_type: u8,
+    _pad: u8,
+    handle: u16,
+    bdaddr: [u8; 6],
+    link_type: u8,
+    out: u8,
+    state: u16,
+    link_mode: u32,
+}
+
+/// Whether the link to this device is encrypted right now, which only works with its key. Any doubt
+/// counts as no.
+///
+/// Linux 3.8 doesn't make sure of that itself, whatever [`l2cap_set_link_mode`] says: a device that
+/// keeps quiet about what it can do gets a connection without. `BT_SECURITY` of the socket can't be
+/// trusted either, because it also goes up when somebody has failed to prove who they are.
+fn is_encrypted(bdaddr: &[u8; 6]) -> bool {
+    link_mode(bdaddr).is_ok_and(is_secure)
+}
+
+fn is_secure(link_mode: u32) -> bool {
+    const HCI_LM_AUTH: u32 = 0x0002;
+    const HCI_LM_ENCRYPT: u32 = 0x0004;
+    let both = HCI_LM_AUTH | HCI_LM_ENCRYPT;
+    link_mode & both == both
+}
+
+fn link_mode(bdaddr: &[u8; 6]) -> io::Result<u32> {
+    // _IOR('H', 213, int)
+    const HCIGETCONNINFO: libc::c_int = 0x800448D5u32 as libc::c_int;
+    const ACL_LINK: u8 = 0x01;
+    let fd = mgmt_socket()?;
+    let hci0 = SockaddrHci {
+        hci_family: AF_BLUETOOTH as u16,
+        hci_dev: 0,
+        hci_channel: 0, // HCI_CHANNEL_RAW
+    };
+    let ret = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &hci0 as *const SockaddrHci as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrHci>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut info = ConnInfo {
+        asked_bdaddr: *bdaddr,
+        asked_type: ACL_LINK,
+        ..Default::default()
+    };
+    let ret = unsafe {
+        libc::ioctl(
+            fd.as_raw_fd(),
+            HCIGETCONNINFO as _,
+            &mut info as *mut ConnInfo,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.link_mode)
 }
 
 /// Set L2CAP link mode (e.g. AUTH | ENCRYPT for A2DP).
@@ -307,5 +399,31 @@ mod tests {
             "unexpected SockaddrL2 size: {}",
             size
         );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn the_kernel_and_the_speaker_mean_the_same_bytes() {
+        assert_eq!(offset_of!(ConnInfo, handle), 8);
+        assert_eq!(offset_of!(ConnInfo, bdaddr), 10);
+        assert_eq!(offset_of!(ConnInfo, state), 18);
+        assert_eq!(offset_of!(ConnInfo, link_mode), 20);
+        assert_eq!(size_of::<ConnInfo>(), 24);
+    }
+
+    #[test]
+    fn only_an_encrypted_link_proves_anything() {
+        let (master, auth, encrypt) = (0x0001, 0x0002, 0x0004);
+        for unsafe_mode in [0, master, auth, encrypt, master | auth, 0x8000 | auth] {
+            assert!(!is_secure(unsafe_mode), "{unsafe_mode:#x}");
+        }
+        assert!(is_secure(auth | encrypt) && is_secure(master | auth | encrypt));
+        // There is no such link, or no Bluetooth at all.
+        assert!(!is_encrypted(&[1, 2, 3, 4, 5, 6]));
     }
 }

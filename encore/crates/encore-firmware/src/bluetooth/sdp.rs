@@ -25,7 +25,7 @@ pub fn spawn_sdp_server(listener: OwnedFd) {
         .spawn(move || {
             info!("SDP server: listening on PSM 1 ({} records)", RECORDS.len());
             loop {
-                match l2cap::l2cap_accept(listener.as_raw_fd()) {
+                match l2cap::l2cap_accept_anyone(listener.as_raw_fd()) {
                     Ok((client_fd, addr)) => {
                         debug!("SDP: client from {}", l2cap::bdaddr_to_string(&addr));
                         handle_sdp_client(client_fd);

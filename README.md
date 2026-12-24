@@ -96,13 +96,13 @@ a PWA on a phone or desktop, and it comes in dark and light themes or follows yo
   <img src="docs/screenshots/stage-phone-dark.png" width="24%" alt="Stage on a phone, dark theme">
   <img src="docs/screenshots/sound-phone-dark.png" width="24%" alt="Sound on a phone, dark theme">
   <img src="docs/screenshots/lights-phone-dark.png" width="24%" alt="Lights on a phone, dark theme">
-  <img src="docs/screenshots/settings-phone-dark.png" width="24%" alt="Settings on a phone, dark theme">
+  <img src="docs/screenshots/services-phone-dark.png" width="24%" alt="Services on a phone, dark theme">
 </p>
 <p align="center">
   <img src="docs/screenshots/stage-phone-light.png" width="24%" alt="Stage on a phone, light theme">
   <img src="docs/screenshots/sound-phone-light.png" width="24%" alt="Sound on a phone, light theme">
   <img src="docs/screenshots/lights-phone-light.png" width="24%" alt="Lights on a phone, light theme">
-  <img src="docs/screenshots/settings-phone-light.png" width="24%" alt="Settings on a phone, light theme">
+  <img src="docs/screenshots/services-phone-light.png" width="24%" alt="Services on a phone, light theme">
 </p>
 
 <sub>Captured from the dashboard's demo mode: add <code>?demo</code> to its URL and it fills in

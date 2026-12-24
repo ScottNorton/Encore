@@ -13,6 +13,18 @@ The file uses [TOML](https://toml.io/) syntax. Every field has a built-in defaul
 you only need to include the settings you want to change. An empty file (or no file at
 all) is valid and will use all defaults.
 
+If the file has a mistake in it, such as the same setting twice, the speaker starts with
+the default settings and leaves the file as it is. It may not join your Wi-Fi then, but its
+setup Wi-Fi `Invoke-XXXX` is there. The log says which line to look at. Fix the file and
+reboot to get your settings back.
+
+Saving settings before that, for example by choosing a Wi-Fi network, starts a new file.
+The damaged one is then kept next to it as `config.toml.bad`, so you can copy your settings
+over. If there is one already, the next is called `config.toml.bad2`, and so on up to 5.
+They still have your passwords in them, so delete them when you are done. A factory reset
+deletes them too. Switching a service on or off isn't worth a new file, so that is refused until
+the old one is fixed.
+
 > All subsystem defaults are consistent whether the config section is present or absent.
 > Spotify is enabled by default. To disable it, set `enabled = false` explicitly.
 

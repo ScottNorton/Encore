@@ -2,9 +2,8 @@
 
 use super::*;
 use crate::subsystem::SubsystemHealth;
-use encore_common::protocol::{
-    BtTrack, GroupStatus, LogEntry, NetworkState, ServerMsg, SourceId, TrackInfo,
-};
+use encore_common::protocol::{GroupStatus, LogEntry, NetworkState, ServerMsg};
+use encore_common::service::{Playing, Prompt, Track};
 use rumqttc::mqttbytes::v4::{read, ConnAck, ConnectReturnCode, Packet, PubAck, Publish};
 use rumqttc::mqttbytes::Error as MqttError;
 use std::sync::Arc;
@@ -260,6 +259,23 @@ async fn a_stored_command_is_not_run_again_after_a_reconnect() {
 }
 
 #[tokio::test]
+async fn the_player_controls_whatever_is_in_front() {
+    let mut room = Room::new(None).await;
+    let mut broker = room.connection().await;
+    for command in ["play", "dance", "pause", "next", "previous"] {
+        let payload = json!({ "command": command }).to_string();
+        broker.send("encore/media/command", &payload, false).await;
+    }
+    // Nobody knows how to dance.
+    for expected in [Order::Play, Order::Pause, Order::Next, Order::Previous] {
+        let ClientMsg::Order { service, order } = room.command().await else {
+            panic!("another command");
+        };
+        assert_eq!((service, order), (None, expected));
+    }
+}
+
+#[tokio::test]
 async fn values_are_sent_when_they_change_and_after_each_connect() {
     let room = Room::new(None).await;
     let mut broker = room.connection().await;
@@ -293,40 +309,29 @@ async fn values_are_sent_when_they_change_and_after_each_connect() {
 async fn song_details_never_reach_the_broker() {
     let room = Room::new(None).await;
     let mut broker = room.connection().await;
-    let track = TrackInfo {
+    let track = Track {
         title: "SONG \"GroupStatus\" \"VolumeChanged\"".into(),
         artist: "SONG artist".into(),
         album: "SONG album".into(),
         duration_ms: 1000,
-        position_ms: 0,
-        cover_url: "https://SONG.example/cover".into(),
-        uri: "spotify:track:SONG".into(),
+        cover: "https://SONG.example/cover".into(),
+        link: "https://SONG.example/track".into(),
         is_explicit: false,
     };
     room.say_volume(10);
     room.say(group(20));
-    // From JSON, so that this fits with and without Spotify's own player (#43), which changes
-    // the fields of this message.
-    let status = json!({
-        "is_playing": true,
-        "shuffle": false,
-        "repeat_context": false,
-        "repeat_track": false,
-        "volume": 77,
-        "position_ms": 0,
-        "duration_ms": 1000,
-        "track": track,
-        "connected_user": "SONG listener",
-    });
-    room.say(ServerMsg::SpotifyStatus(
-        serde_json::from_value(status).unwrap(),
-    ));
-    room.say(ServerMsg::TrackChanged(track));
-    room.say(ServerMsg::BluetoothTrack(BtTrack {
-        title: "SONG".into(),
-        artist: "SONG".into(),
-        album: "SONG".into(),
-    }));
+    for service in ["spotify", "bluetooth"] {
+        room.say(ServerMsg::Playing {
+            service: service.into(),
+            playing: Box::new(Playing {
+                is_playing: true,
+                track: Some(track.clone()),
+                note: "SONG".into(),
+                prompt: Prompt::new("SONG", "SONG listener", &[]),
+                ..Default::default()
+            }),
+        });
+    }
     room.say(ServerMsg::LogEntries(vec![LogEntry {
         timestamp_ms: 0,
         level: "INFO".into(),
@@ -490,8 +495,7 @@ fn hear(shown: &mut Shown, msg: ServerMsg) -> Option<ClientMsg> {
 }
 
 fn volume(level: u8) -> ServerMsg {
-    let source = SourceId::System;
-    ServerMsg::VolumeChanged { source, level }
+    ServerMsg::VolumeChanged { level }
 }
 
 fn light(shown: &Shown) -> serde_json::Value {

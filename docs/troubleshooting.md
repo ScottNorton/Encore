@@ -235,7 +235,7 @@ previously saved wpa_supplicant networks.
 
 ```bash
 ssh root@encore.local
-rm -f /lsync/encore/config.toml /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+rm -f /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
 rm -rf /lsync/encore/crashes
 reboot
 ```
@@ -249,7 +249,7 @@ mode and present the setup wizard when you connect to the `Invoke-XXXX` access p
 ssh root@encore.local
 
 # Clear Encore config
-rm -f /lsync/encore/config.toml /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+rm -f /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
 rm -rf /lsync/encore/crashes
 
 # Clear saved WiFi networks from wpa_supplicant

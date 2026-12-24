@@ -238,6 +238,14 @@ async fn main() -> anyhow::Result<()> {
 
         // ── The desk, where all services come together ──
         let settings = SettingsFile::at("/lsync/encore/config.toml");
+        if let Err(e) = settings.try_read() {
+            tracing::error!(
+                "Config: /lsync/encore/config.toml can't be used, starting with the \
+                 default settings: {}. Fix the file and reboot. Saving settings before \
+                 that starts a new file and keeps this one as config.toml.bad.",
+                e
+            );
+        }
         let (volume_tx, volume_rx) = tokio::sync::watch::channel(led::DEFAULT_VOLUME);
         // The ring is in charge of the volume if there is one, and says what it is.
         let change_volume_here = {

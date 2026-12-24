@@ -5,6 +5,7 @@
 //! on disconnect/error (1s → 2s → 4s → ... → 30s cap).
 
 use crate::link::socket::AppSocket;
+use crate::silence::{self, Silence};
 use encore_common::app_link::{LinkError, SocketEvent};
 use encore_common::protocol::{BtEvent, ClientMsg, ServerMsg};
 use std::cell::{Cell, RefCell};
@@ -25,6 +26,8 @@ impl Socket {
     fn close(self) {
         match self {
             Socket::Browser(ws) => {
+                ws.set_onopen(None);
+                ws.set_onmessage(None);
                 ws.set_onclose(None);
                 ws.set_onerror(None);
                 ws.close().ok();
@@ -39,6 +42,10 @@ thread_local! {
     /// Counts calls to `connect` and `disconnect`. Whatever still belongs to an earlier one
     /// has nothing to say any more.
     static ROUND: Cell<u32> = const { Cell::new(0) };
+    /// Watches the connection of a browser. The app does that itself.
+    static SILENCE: RefCell<Option<Silence>> = const { RefCell::new(None) };
+    /// Counts the watches, so that an old one can tell that it is over.
+    static WATCH: Cell<u32> = const { Cell::new(0) };
     /// The connection has worked since `connect` was called.
     static HAS_WORKED: Cell<bool> = const { Cell::new(false) };
 }
@@ -165,12 +172,22 @@ fn connect_from_browser(round: u32, speaker: Option<String>, backoff_ms: i32) {
         }
     };
 
-    let onopen = Closure::wrap(Box::new(|_: JsValue| opened()) as Box<dyn FnMut(JsValue)>);
+    let onopen = Closure::wrap(Box::new(move |_: JsValue| {
+        opened();
+        SILENCE.set(Some(Silence::new(js_sys::Date::now())));
+        WATCH.set(WATCH.get() + 1);
+        watch(round, WATCH.get());
+    }) as Box<dyn FnMut(JsValue)>);
     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
     onopen.forget();
 
     // onmessage — JSON text
     let onmessage = Closure::wrap(Box::new(|e: MessageEvent| {
+        SILENCE.with_borrow_mut(|silence| {
+            if let Some(silence) = silence {
+                silence.heard();
+            }
+        });
         if let Some(text) = e.data().as_string() {
             receive(&text);
         }
@@ -192,6 +209,33 @@ fn connect_from_browser(round: u32, speaker: Option<String>, backoff_ms: i32) {
 
     // Store handle
     WS.set(Some(Socket::Browser(ws)));
+}
+
+/// Gives up a connection that has gone silent, and takes the usual way to a new one.
+fn watch(round: u32, number: u32) {
+    crate::dom::set_timeout(
+        move || {
+            if round != ROUND.get() || number != WATCH.get() {
+                return;
+            }
+            let is_dead = SILENCE.with_borrow_mut(|silence| {
+                silence
+                    .as_mut()
+                    .is_some_and(|silence| silence.is_dead(js_sys::Date::now()))
+            });
+            if !is_dead {
+                watch(round, number);
+                return;
+            }
+            web_sys::console::log_1(&"WS: the speaker has gone silent".into());
+            // Closing it properly would wait for an answer that never comes.
+            if let Some(socket) = WS.take() {
+                socket.close();
+            }
+            closed(round);
+        },
+        silence::EVERY,
+    );
 }
 
 fn opened() {
@@ -218,6 +262,7 @@ fn receive(text: &str) {
 fn closed(round: u32) {
     web_sys::console::log_1(&"WS: disconnected".into());
     crate::app::set_connection_status(false);
+    WATCH.set(WATCH.get() + 1);
     WS.take();
     schedule_reconnect(round, RECONNECT_BASE_MS, false);
 }

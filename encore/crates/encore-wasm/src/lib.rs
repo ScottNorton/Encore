@@ -20,6 +20,7 @@ mod panels;
 mod router;
 mod saving;
 mod services;
+mod silence;
 mod ssh;
 mod state;
 mod style;

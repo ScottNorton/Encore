@@ -109,7 +109,7 @@ fresh start, see [Factory Reset](troubleshooting.md#factory-reset).
 
 Once Encore is running you should not need the cable again.
 
-**Via the web dashboard:** open the Update tab and upload either
+**Via the web dashboard:** open **Settings > System > Firmware update** and upload either
 `build/firmware/rootfs.squashfs` (full system update) or just the Encore binary
 (`build/encore`, quicker). The speaker flashes itself and reboots.
 

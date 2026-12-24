@@ -5,7 +5,7 @@ labels: bug
 ---
 
 **Firmware version**
-<!-- Run `cat /lsync/encore/version` or check the About panel in the web dashboard -->
+<!-- In the dashboard: Settings > System > About -->
 
 
 **What happened**
@@ -20,7 +20,7 @@ labels: bug
 3.
 
 **Device log**
-<!-- Paste relevant lines from the web dashboard Logs tab or /lsync/encore/encore.log -->
+<!-- Paste relevant lines from Settings > System > Logs in the dashboard, or from /lsync/encore/encore.log -->
 
 ```
 

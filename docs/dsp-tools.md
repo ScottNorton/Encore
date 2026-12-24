@@ -169,25 +169,24 @@ Encore's DSP subsystem uploads firmware via SPI at boot. It searches these
 paths in order: `/usr/share/dsp/dsp-img.ldr`, `/media/usb/dsp-img.ldr`,
 `/data/test/dsp-img.ldr`.
 
-The stock firmware lives on the **read-only** SquashFS rootfs at
-`/usr/share/dsp/dsp-img.ldr` — you cannot overwrite it at runtime. To test
-custom firmware, place it at an alternate path:
+Encore takes the first file it finds. The stock firmware is always there, on the
+**read-only** SquashFS rootfs at `/usr/share/dsp/dsp-img.ldr`, so a file in one of
+the other two places is not used. To test custom firmware, put it into your own image:
 
 ```bash
-# Upload custom firmware to writable storage (device must be running)
-cat my_firmware.ldr | ssh root@<DEVICE_IP> \
-  'mkdir -p /data/test && cat > /data/test/dsp-img.ldr && sync'
-
-# Reboot to trigger DSP firmware upload
-ssh root@<DEVICE_IP> reboot
+# Replaces the stock DSP firmware in the image you build
+mkdir -p rootfs/usr/share/dsp
+cp my_firmware.ldr rootfs/usr/share/dsp/dsp-img.ldr
+make firmware
 ```
 
-To revert: delete `/data/test/dsp-img.ldr` and reboot — Encore falls back to
-the stock firmware on the read-only rootfs.
+Then install `build/firmware/rootfs.squashfs` (see the [flashing guide](flashing.md)).
 
-**Safety**: The DSP has no persistent storage. If your firmware doesn't work,
-remove the custom .ldr and reboot — the stock firmware loads automatically.
-You cannot permanently damage the DSP through firmware upload.
+To revert: delete `rootfs/usr/share/dsp/dsp-img.ldr`, run `make firmware` again, and
+install the result. Never commit an `.ldr` file.
+
+**Safety**: The DSP has no persistent storage. It gets its firmware from the rootfs at
+every start, so an image with the stock file brings it back.
 
 ## Byte Ordering
 

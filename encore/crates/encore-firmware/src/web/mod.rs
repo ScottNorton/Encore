@@ -456,7 +456,7 @@ fn build_tls_acceptor(device_name: &str) -> Result<(tokio_rustls::TlsAcceptor, V
 /// Build a TLS acceptor from PEM-encoded cert and key bytes.
 fn build_acceptor_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<tokio_rustls::TlsAcceptor> {
     use std::io::BufReader;
-    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::{crypto::ring, ServerConfig};
 
     let cert_chain: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_pem))
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -466,7 +466,11 @@ fn build_acceptor_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<tokio_rust
         .context("parse TLS private key")?
         .ok_or_else(|| anyhow::anyhow!("no private key in PEM"))?;
 
-    let config = ServerConfig::builder()
+    // Name the crypto provider. `ServerConfig::builder()` picks it from the features
+    // enabled across the whole build, and panics if that leaves none or more than one.
+    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)
         .context("TLS single cert")?;

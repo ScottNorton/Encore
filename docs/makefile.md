@@ -34,16 +34,19 @@ packaging the rootfs.
 | `make app-icons` | Any (Rust, Tauri) | — | `encore/crates/encore-app/icons/` | Generate platform icons from branding source |
 | `make lint-app` | Any (Rust, Tauri) | — | — | Clippy on the desktop app, warnings denied (`make lint` skips it because Tauri needs system packages). Needs `build/app-dist/`, so run `make app-dist` first |
 
-`make app` clears the WebView2 cache (`%LOCALAPPDATA%/com.encore.speaker/`) before
+`make app` stops the Encore app's own WebView2 processes and clears its WebView2 cache (`%LOCALAPPDATA%/com.encore.speaker/`) before
 building to prevent stale frontend content.
 
 ### Kernel & Kexec
 
 | Target | Environment | Dependencies | Output | Description |
 |--------|-------------|-------------|--------|-------------|
-| `make kernel` | Linux/WSL | — | `build/kernel/zImage-dtb` | Build Linux 6.1 kernel for kexec boot |
-| `make kernel-vendor` | Linux/WSL | — | — | Build stock vendor 3.8.13 kernel |
-| `make kexec` | Linux/WSL | — | `build/kexec/` | Build kexec kernel module + userspace tools |
+| `make kernel` | Linux/WSL | — | `firmware/kernel_test/linux-6.1.*/zImage-dtb` | Build Linux 6.1 kernel for kexec boot |
+| `make kernel-vendor` | Linux/WSL | — | `vendor/kernel/arch/arm/boot/zImage` | Build stock vendor 3.8.13 kernel |
+| `make kexec` | Linux/WSL | — | `tools/kexec-module/`, `tools/kexec-tools/` | Build kexec kernel module + userspace tools |
+
+These targets need kernel and kexec sources that are not in this repository. See
+[Kernel Porting](kernel-porting.md#key-files).
 
 ### Setup & Verification
 
@@ -92,8 +95,9 @@ build/
 ├── android/
 │   ├── Encore.apk          Signed Android APK
 │   └── *.aab               Android App Bundle
-└── kernel/
-    └── zImage-dtb           6.1 kernel for kexec
+└── tls/
+    ├── cert.pem            TLS fallback certificate
+    └── key.pem             Its private key, never publish it
 ```
 
 ## Windows / WSL Routing
@@ -118,16 +122,17 @@ The GitHub Actions workflows use the same Makefile targets:
 ### CI (`ci.yml`)
 
 Runs on pull requests to `main`, every Monday at 06:00 UTC, and on manual dispatch
-(Actions tab → CI → Run workflow). Direct pushes do not trigger it. Jobs:
+(Actions tab → CI → Run workflow). A push or a merge into `main` does **not** start it. To check
+`main` itself after a merge, start it by hand. Jobs:
 
 | Job | What it runs | Purpose |
 |-----|-------------|---------|
 | **Test** | `make test`, then `make lint` | Unit tests (host-only), rustfmt and clippy |
 | **Desktop app** | `make lint-app`, with a placeholder `build/app-dist` | Proves the Tauri app still compiles, clippy-clean |
-| **Build ARM binary** | `wasm-pack build` → `cargo zigbuild --release` → `llvm-strip` | Verify ARM binary compiles, upload as artifact |
+| **Build ARM binary** | `make encore` | Verify ARM binary compiles, upload as artifact |
 | **Build firmware image** | Downloads stock image → `build_firmware.sh` | Proves the combined image builds; nothing is uploaded |
 | **Verify** | `make verify VERIFY_ARGS=--history` | Credential leak + line ending checks |
-| **Dependency audit** | `cargo audit` | RUSTSEC advisories; informational, with an allow-list in `encore/.cargo/audit.toml` |
+| **Dependency audit** | `cargo audit` | Fails on known RUSTSEC vulnerabilities; reviewed exceptions are in `encore/.cargo/audit.toml` |
 
 ### Release (`release.yml`)
 

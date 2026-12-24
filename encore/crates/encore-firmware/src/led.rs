@@ -47,12 +47,39 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(1000 / FPS);
 /// How many frames to show the volume arc after a volume change.
 const VOL_ARC_FRAMES: u32 = FPS as u32 * 2; // 2 seconds
 
+/// How much of the remaining way the volume light covers in each frame when the volume
+/// jumps, for example from the dashboard: it glides there.
+const GLIDE: f32 = 0.35;
+
+/// The same while a hand turns the ring. The ring only reports every 100 ms, which already
+/// puts the light behind the hand, so it must not add much of its own.
+const FOLLOW_HAND: f32 = 0.7;
+
 /// Default volume at startup (percent).
 const DEFAULT_VOLUME: u8 = 30;
 
 /// Cache of stock .bin animation files (loaded once at startup).
 struct AnimationCache {
     files: HashMap<String, Vec<[u8; LED_FRAME_SIZE]>>,
+}
+
+/// The light while the microphone is off.
+const MIC_OFF: &str = "L_301_d_micoff";
+/// What Harman's file shows for it, on all LEDs.
+const MIC_OFF_COLOR: [u8; 3] = [0xB5, 0x03, 0x03];
+
+/// Brightness of the microphone light, the only one that people leave on for hours. After a
+/// long time at Harman's brightness (71 % PWM), a speaker reported touches that nobody made,
+/// probably because the LEDs warm up the touch sensor. That stopped at 35 %.
+const PERSISTENT_BIN_THERMAL_SCALE: f32 = 0.35;
+
+/// Scale every RGB byte in a raw LED frame by `scale` (0.0..=1.0).
+fn scale_bin_frame(frame: &[u8; LED_FRAME_SIZE], scale: f32) -> [u8; LED_FRAME_SIZE] {
+    let mut out = [0u8; LED_FRAME_SIZE];
+    for (dst, &src) in out.iter_mut().zip(frame.iter()) {
+        *dst = scale_byte(src, scale);
+    }
+    out
 }
 
 impl AnimationCache {
@@ -97,6 +124,19 @@ impl AnimationCache {
             }
         }
         info!("LED: loaded {} animation files", files.len());
+
+        // keep: a muted microphone must be visible, and Harman's last firmware, which Encore's
+        // images are built from, doesn't have this file. So Encore draws the light itself.
+        let mic_off = files.entry(MIC_OFF.to_string()).or_insert_with(|| {
+            let mut frame = [0u8; LED_FRAME_SIZE];
+            for led in frame.chunks_exact_mut(3) {
+                led.copy_from_slice(&MIC_OFF_COLOR);
+            }
+            vec![frame]
+        });
+        for frame in mic_off {
+            *frame = scale_bin_frame(frame, PERSISTENT_BIN_THERMAL_SCALE);
+        }
         AnimationCache { files }
     }
 
@@ -197,6 +237,8 @@ impl Subsystem for LedSubsystem {
         let mut animation = LedAnimation::BootSurge;
         let mut frame_num: u32 = 0;
         let mut vol_arc_countdown: u32 = 0;
+        let mut display_volume: f32 = self.volume as f32;
+        let mut turned_by_hand = false;
         let mut is_first_frame: bool = true;
         let mut press_shown = false;
         let now = std::time::Instant::now;
@@ -214,6 +256,7 @@ impl Subsystem for LedSubsystem {
                                 self.volume = (self.volume as u16 + delta).min(100) as u8;
                                 let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                                 vol_arc_countdown = VOL_ARC_FRAMES;
+                                turned_by_hand = true;
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
@@ -229,6 +272,7 @@ impl Subsystem for LedSubsystem {
                                 self.volume = (self.volume as u16).saturating_sub(delta) as u8;
                                 let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                                 vol_arc_countdown = VOL_ARC_FRAMES;
+                                turned_by_hand = true;
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
@@ -298,10 +342,13 @@ impl Subsystem for LedSubsystem {
                         }
                     }
 
-                    // Volume arc overlay — render colored arc while countdown active
+                    // Volume arc overlay — smooth 30 fps glide, sub-LED fade, and 330 ms fade-out
                     if vol_arc_countdown > 0 {
                         vol_arc_countdown -= 1;
-                        let frame = render_frame(&LedAnimation::VolumeArc { level: self.volume }, frame_num, self.brightness);
+                        let target = self.volume as f32;
+                        display_volume = next_volume_light(display_volume, target, turned_by_hand);
+                        let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
+                        let frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
                         if let Ok(mut mcu) = self.mcu.lock() {
                             if let Err(e) = mcu.set_led_frames(&[frame], is_first_frame) {
                                 debug!("LED: I2C write failed: {}", e);
@@ -309,6 +356,7 @@ impl Subsystem for LedSubsystem {
                             is_first_frame = false;
                         }
                         if vol_arc_countdown == 0 {
+                            display_volume = target;
                             self.broadcast_led(&animation);
                         }
                     } else {
@@ -375,6 +423,8 @@ impl Subsystem for LedSubsystem {
                             is_first_frame = true;
                         }
                         Some(LedCmd::SetVolume(level)) => {
+                            // The same value again is only an echo of the turn.
+                            turned_by_hand &= level.min(100) == self.volume;
                             self.volume = level.min(100);
                             let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                             vol_arc_countdown = VOL_ARC_FRAMES;
@@ -384,7 +434,12 @@ impl Subsystem for LedSubsystem {
                         }
                         Some(LedCmd::PlayBin { name, repeat }) => {
                             if let Some(frames) = cache.get(&name) {
-                                info!("LED: playing {} ({} frames, repeat={})", name, frames.len(), repeat);
+                                info!(
+                                    "LED: playing {} ({} frames, repeat={})",
+                                    name,
+                                    frames.len(),
+                                    repeat
+                                );
                                 bin_playback = Some(BinPlayer {
                                     frames: frames.clone(),
                                     position: 0,
@@ -706,6 +761,46 @@ fn volume_color(level: u8) -> (u8, u8, u8) {
     }
 }
 
+/// Where the volume light goes in the next frame, on its way from `shown` to `target`.
+fn next_volume_light(shown: f32, target: f32, turned_by_hand: bool) -> f32 {
+    let way = target - shown;
+    if way.abs() < 0.15 {
+        return target;
+    }
+    shown + way * if turned_by_hand { FOLLOW_HAND } else { GLIDE }
+}
+
+/// Render a smooth, sub-LED anti-aliased volume arc across the 12 outer ring
+/// LEDs plus a subtle center LED, scaled by `brightness` (0-100) and `fade` (0.0..=1.0).
+fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_FRAME_SIZE] {
+    let mut frame = [0u8; LED_FRAME_SIZE];
+    let clamped = level.clamp(0.0, 100.0);
+    let scale = (brightness.min(100) as f32 / 100.0) * fade.clamp(0.0, 1.0);
+    if scale <= 0.0 {
+        return frame;
+    }
+
+    let exact = (clamped / 100.0) * 12.0; // 0.0..=12.0
+    let (r, g, b) = volume_color(clamped.round() as u8);
+
+    for i in 0..12usize {
+        let led_fill = (exact - i as f32).clamp(0.0, 1.0);
+        if led_fill > 0.0 {
+            let s = scale * led_fill;
+            frame[i * 3] = scale_byte(r, s);
+            frame[i * 3 + 1] = scale_byte(g, s);
+            frame[i * 3 + 2] = scale_byte(b, s);
+        }
+    }
+
+    // Center LED at reduced brightness
+    let cs = scale * 0.3;
+    frame[12 * 3] = scale_byte(r, cs);
+    frame[12 * 3 + 1] = scale_byte(g, cs);
+    frame[12 * 3 + 2] = scale_byte(b, cs);
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,5 +955,89 @@ mod tests {
         // At full volume + full brightness, the first ring LED carries the red color.
         let frame = render_frame(&LedAnimation::VolumeArc { level: 100 }, 0, 100);
         assert_eq!((frame[0], frame[1], frame[2]), volume_color(100));
+    }
+
+    #[test]
+    fn volume_light_keeps_up_with_a_hand_and_glides_for_a_jump() {
+        const ONE_LED: f32 = 100.0 / 12.0;
+
+        // A quick turn, as measured on a speaker: 10 % in every report, one report every
+        // three frames. The light is there before the next report.
+        let (mut shown, mut target) = (20.0, 20.0);
+        for _ in 0..7 {
+            target += 10.0;
+            for _ in 0..3 {
+                shown = next_volume_light(shown, target, true);
+            }
+            assert!(
+                (target - shown).abs() < ONE_LED / 10.0,
+                "{shown} of {target}"
+            );
+        }
+
+        // A jump from the dashboard takes several small steps and never goes too far.
+        let (mut shown, mut frames) = (10.0, 0);
+        while shown < 90.0 {
+            let next = next_volume_light(shown, 90.0, false);
+            assert!(next > shown && next <= 90.0);
+            assert!(next - shown <= 80.0 * GLIDE + 0.01);
+            shown = next;
+            frames += 1;
+        }
+        assert!((8..=20).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn render_volume_arc_smooth_fades_leading_edge_and_fade_out() {
+        // 50% -> 6.0 LEDs: LEDs 0..6 full, LED 6 dark.
+        let f50 = render_volume_arc_smooth(50.0, 100, 1.0);
+        assert!(f50[5 * 3] > 0);
+        assert_eq!((f50[6 * 3], f50[6 * 3 + 1], f50[6 * 3 + 2]), (0, 0, 0));
+
+        // 54.16% -> ~6.5 LEDs: LED 6 is partially lit (~50% of LED 5).
+        let f54 = render_volume_arc_smooth(54.16, 100, 1.0);
+        assert!(f54[6 * 3] > 0 && f54[6 * 3] < f54[5 * 3]);
+
+        // fade = 0.0 -> completely dark.
+        let f_off = render_volume_arc_smooth(50.0, 100, 0.0);
+        assert_eq!(f_off, [0u8; LED_FRAME_SIZE]);
+    }
+
+    #[test]
+    fn a_muted_microphone_shows_with_and_without_harmans_file() {
+        let dir = std::env::temp_dir().join(format!("encore-lights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bright = [0xB5, 0x03, 0x03].repeat(LED_COUNT);
+        std::fs::write(dir.join("L_302_d_wifisetup.bin"), &bright).unwrap();
+
+        // Harman's last firmware has no file for it. The light is there, and it is dim.
+        let cache = AnimationCache::load(&dir);
+        let drawn = cache.get(MIC_OFF).unwrap().clone();
+        assert_eq!(drawn.len(), 1);
+        for led in drawn[0].chunks_exact(3) {
+            assert!((40..=64).contains(&led[0]) && led[1] < 5 && led[2] < 5);
+        }
+
+        // An older one has. The light is the same, and nothing else gets dimmer.
+        std::fs::write(dir.join("L_301_d_micoff.bin"), &bright).unwrap();
+        let cache = AnimationCache::load(&dir);
+        assert_eq!(cache.get(MIC_OFF).unwrap(), &drawn);
+        assert_eq!(cache.get("L_302_d_wifisetup").unwrap()[0].to_vec(), bright);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scale_bin_frame_caps_persistent_micoff_brightness() {
+        // Stock L_301_d_micoff uses (0xB5, 0x03, 0x03) across all 13 LEDs.
+        let mut frame = [0u8; LED_FRAME_SIZE];
+        for i in 0..LED_COUNT {
+            frame[i * 3] = 0xB5;
+            frame[i * 3 + 1] = 0x03;
+            frame[i * 3 + 2] = 0x03;
+        }
+        let scaled = scale_bin_frame(&frame, PERSISTENT_BIN_THERMAL_SCALE);
+        assert!(scaled[0] > 0 && scaled[0] <= 64);
+        assert_eq!(scaled[0], scale_byte(0xB5, PERSISTENT_BIN_THERMAL_SCALE));
+        assert_eq!(scaled[1], scale_byte(0x03, PERSISTENT_BIN_THERMAL_SCALE));
     }
 }

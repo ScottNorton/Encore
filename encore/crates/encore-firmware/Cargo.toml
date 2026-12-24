@@ -42,5 +42,8 @@ rcgen.workspace = true
 time.workspace = true
 x509-parser.workspace = true
 
+[dev-dependencies]
+bytes = "1"
+
 [build-dependencies]
 cc = "1"

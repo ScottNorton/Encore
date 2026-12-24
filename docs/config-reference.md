@@ -35,6 +35,8 @@ volume_ring_step = 2
 idle_timeout_secs = 5
 standby_timeout_secs = 60
 dsp_power_gate = false
+max_volume_reg = 55
+# eq_boot_preset = "warm"
 
 [eq]
 enabled = true
@@ -97,6 +99,16 @@ channel = "stereo"
 [debug]
 default_mode = "production"
 # overrides = { audio = "hold", network = "trace" }
+
+[sense]
+enabled = false
+channels = "left"
+activity_db = 12.0
+attack_frames = 6
+quiet_timeout_s = 30
+loud_ratio = 8.0
+playback_tail_ms = 800
+led_feedback = false
 ```
 
 ---
@@ -129,6 +141,8 @@ Volume levels and mixing behavior. All volumes are 0-100 (percent).
 | `idle_timeout_secs` | u32 | `5`     | Seconds of silence before muting the amp (Active to Idle). |
 | `standby_timeout_secs` | u32 | `60` | Seconds in Idle before DAC standby and mixer park (Idle to Standby). |
 | `dsp_power_gate` | bool | `false` | Power-gate the DSP in Standby. Saves ~500 mW-1W but adds ~3.5s to resume. |
+| `max_volume_reg` | u8 | `55` | How loud 100% is, as a register value of the DAC. **Lower is louder.** Values below `24` count as `24`. Going below the default can strain the speaker. |
+| `eq_boot_preset` | string or null | *unset* | Sound preset at startup: `"flat"`, `"bass_boost"`, `"vocal_clarity"`, `"warm"`, or `"late_night"`. |
 
 Volume changes take effect immediately (the mixer reads these at runtime). Values are
 persisted to config on change so they survive reboot.
@@ -263,6 +277,9 @@ setup instructions.
 | `mqtt_port`     | u16 or null    | *unset*  | MQTT broker port (typically `1883`). |
 | `mqtt_user`     | string or null | *unset*  | MQTT username for authentication. |
 | `mqtt_password` | string or null | *unset*  | MQTT password for authentication. |
+| `speaker_id`    | string or null | *unset*  | Own topics and entities for this speaker, needed when several share a broker. See [home-assistant.md](home-assistant.md#more-than-one-speaker). |
+
+If the file has a `[homeassistant]` section, it must contain `enabled`. The same goes for `[wyoming]`.
 
 Home Assistant changes currently require a reboot.
 
@@ -290,14 +307,14 @@ WiFi client and access point configuration.
 |-----------------|----------------|---------|-------------|
 | `wifi_ssid`     | string or null | *unset* | WiFi network name to connect to. |
 | `wifi_password` | string or null | *unset* | WiFi network password (WPA2). |
-| `ap_keep_alive` | bool           | `true`  | Keep the setup AP running even after WiFi connects. Alias: `ap_fallback`. |
+| `ap_keep_alive` | bool           | `true`  | Has no effect at the moment, see below. Alias: `ap_fallback`. |
 | `ap_ssid`       | string or null | *auto*  | Override the AP SSID. Defaults to `Invoke-XXXX` (last 4 hex of WiFi MAC). |
 | `ap_password`   | string or null | `"ridiculous"` | Override the AP password. |
 
 When `wifi_ssid` is unset, the device stays in AP mode (SSID `Invoke-XXXX` where XXXX
-is derived from the WiFi MAC, password `ridiculous`). When WiFi credentials are set, the device connects to WiFi on boot. If
-`ap_keep_alive` is `true`, the AP remains active alongside WiFi for recovery access
-(note: 5 GHz WiFi will conflict with the 2.4 GHz AP on the single-radio chip).
+is derived from the WiFi MAC, password `ridiculous`). When WiFi credentials are set, the device connects to WiFi on boot. Once
+connected, it switches its own AP off and brings it back if the WiFi connection is lost.
+`ap_keep_alive` is saved, but the firmware doesn't act on it.
 
 Some network changes currently require a reboot.
 
@@ -333,21 +350,26 @@ synchronized audio playback.
 | `group_name` | string         | `"Home"`    | Name of the speaker group. All devices with the same group name sync together. |
 | `channel`    | string         | `"stereo"` | Channel assignment: `"stereo"`, `"left"`, or `"right"`. |
 | `peer_id`    | string or null | *unset*     | Unique peer identifier (UUID v4). Auto-generated on first boot -- do not edit manually. |
-| `peers`      | string[]       | `[]`        | Bootstrap peer IPs for cross-subnet discovery (where mDNS doesn't reach). |
+| `peers`      | string[]       | `[]`        | IP addresses of other speakers, without a port, for networks where mDNS doesn't reach. |
 | `party_mode` | bool           | `false`     | Accept audio streams from any group name, not just the configured one. |
 
-Most group changes require a reboot. Channel assignment can be changed at runtime from the
-dashboard.
+Changes in this file take effect after a reboot. On the dashboard's Groups page, group mode,
+party mode, the name, and the channel change at once. A new name or
+channel can be lost at the next restart, so set them in this file to keep them.
 
 ---
 
 ### `[debug]`
 
-Crash capture and logging behavior.
+Crash capture behavior.
+
+> These settings are saved, but the firmware doesn't act on them at the moment. To hold a crashed
+> subsystem, use **Settings > Network > Developer** in the dashboard. That choice lasts until the
+> next restart.
 
 | Field          | Type                 | Default        | Description |
 |----------------|----------------------|----------------|-------------|
-| `default_mode` | string               | `"production"` | Default crash capture mode. Values: `"production"` (minimal logging), `"trace"` (verbose), `"hold"` (pause on crash for debugging). |
+| `default_mode` | string               | `"production"` | Default crash capture mode. Values: `"production"` (restart after a crash), `"hold"` (stay stopped after a crash), `"trace"` (no function yet). |
 | `overrides`    | map of string:string | `{}`           | Per-subsystem mode overrides. Keys are subsystem names (e.g. `"audio"`, `"network"`), values are mode strings. |
 
 Example:
@@ -361,7 +383,26 @@ audio = "hold"
 network = "trace"
 ```
 
-Debug changes take effect on reboot.
+---
+
+### `[sense]`
+
+Uses the microphone level to tell whether the room is quiet, active, or loud. The result goes to
+Home Assistant over MQTT, so `[homeassistant]` must be set up too. Only the level is sent, no sound.
+
+| Field              | Type   | Default  | Description |
+|--------------------|--------|----------|-------------|
+| `enabled`          | bool   | `false`  | Turn the feature on. |
+| `channels`         | string | `"left"` | Reserved. The left channel is always used. |
+| `activity_db`      | f32    | `12.0`   | How far above the background noise counts as activity, in dB. |
+| `attack_frames`    | u32    | `6`      | How many loud readings in a row it takes. |
+| `quiet_timeout_s`  | u32    | `30`     | Seconds of quiet before the room counts as quiet again. |
+| `loud_ratio`       | f32    | `8.0`    | How sharp a sound must be to count as a loud event. Higher means fewer events. |
+| `playback_tail_ms` | u32    | `800`    | How long the microphone is ignored after playback stops, in milliseconds. |
+| `led_feedback`     | bool   | `false`  | Show activity on the LED ring. |
+
+The topics are listed in [home-assistant.md](home-assistant.md#mqtt-topics). Changes take effect
+after a reboot.
 
 ---
 

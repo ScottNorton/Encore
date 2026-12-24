@@ -52,14 +52,46 @@ pub struct LedFrame {
 #[serde(tag = "kind")]
 pub enum LedAnimation {
     Off,
-    Solid { r: u8, g: u8, b: u8 },
-    Breathe { r: u8, g: u8, b: u8, period_ms: u16 },
-    Spin { r: u8, g: u8, b: u8, speed: u8 },
-    Pulse { r: u8, g: u8, b: u8 },
-    VolumeArc { level: u8 },
+    Solid {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    Breathe {
+        r: u8,
+        g: u8,
+        b: u8,
+        period_ms: u16,
+    },
+    Spin {
+        r: u8,
+        g: u8,
+        b: u8,
+        speed: u8,
+    },
+    Pulse {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    VolumeArc {
+        level: u8,
+    },
     BootSurge,
     SafeMode,
-    Custom { frames: Vec<LedFrame> },
+    Custom {
+        frames: Vec<LedFrame>,
+    },
+    /// The classic ring, while the assistant listens (electric cyan/azure breathing ring + pulsing center).
+    ClassicListening,
+    /// The same, while it thinks: orbital dual-arc spin (cobalt/cyan arcs + pulsing core).
+    ClassicThinking,
+    /// The same, while it speaks: a bloom that follows the voice (`level` 0..=100 from live TTS envelope).
+    ClassicSpeaking {
+        level: u8,
+    },
+    /// The same, if something went wrong: double pulse (warm coral/violet flash).
+    ClassicError,
 }
 
 /// Biquad filter shape for parametric EQ
@@ -692,14 +724,6 @@ pub struct EncoreConfig {
     pub mqtt_port: Option<u16>,
     pub mqtt_user: Option<String>,
     pub mqtt_password: Option<String>,
-    pub wyoming_enabled: bool,
-    pub wyoming_host: Option<String>,
-    pub wyoming_port: Option<u16>,
-    /// The Home Assistant address allowed to use voice. `None` (an older
-    /// dashboard or app that doesn't know the field) keeps the stored value;
-    /// an empty string clears it.
-    #[serde(default)]
-    pub wyoming_allowed_ip: Option<String>,
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
     pub ap_ssid: Option<String>,
@@ -734,7 +758,7 @@ impl Default for EncoreConfig {
 impl EncoreConfig {
     /// Goes up whenever a field is removed or a new one has no default. An app from before
     /// that can't read the settings any more, and it doesn't say so.
-    pub const FORMAT: u8 = 3;
+    pub const FORMAT: u8 = 4;
 
     /// Whether these settings come from a page or app that could read the speaker's own.
     ///
@@ -765,10 +789,6 @@ impl EncoreConfig {
             mqtt_port: cfg.homeassistant.mqtt_port,
             mqtt_user: cfg.homeassistant.mqtt_user.clone(),
             mqtt_password: cfg.homeassistant.mqtt_password.clone(),
-            wyoming_enabled: cfg.wyoming.enabled,
-            wyoming_host: cfg.wyoming.server_host.clone(),
-            wyoming_port: cfg.wyoming.server_port,
-            wyoming_allowed_ip: cfg.wyoming.allowed_ip.clone(),
             wifi_ssid: cfg.network.wifi_ssid.clone(),
             wifi_password: cfg.network.wifi_password.clone(),
             ap_ssid: cfg.network.ap_ssid.clone(),
@@ -848,16 +868,8 @@ impl EncoreConfig {
                 // Config-file-only: no dashboard field, so keep it.
                 speaker_id: existing.homeassistant.speaker_id.clone(),
             },
-            wyoming: WyomingConfig {
-                enabled: self.wyoming_enabled,
-                server_host: self.wyoming_host.clone(),
-                server_port: self.wyoming_port,
-                allowed_ip: self
-                    .wyoming_allowed_ip
-                    .clone()
-                    .or_else(|| existing.wyoming.allowed_ip.clone())
-                    .filter(|ip| !ip.trim().is_empty()),
-            },
+            voice_section: existing.voice_section.clone(),
+            wyoming: None,
             network: NetworkConfig {
                 // Preserve existing WiFi credentials if the config panel sends None.
                 // The scan-list WiFi connect path only sends SetWifi (not SaveConfig),
@@ -1458,12 +1470,11 @@ mod tests {
                 mqtt_password: Some("pass".into()),
                 speaker_id: None,
             },
-            wyoming: crate::config::WyomingConfig {
+            voice_section: Some(crate::config::VoiceConfig {
                 enabled: true,
-                server_host: Some("ha.local".into()),
-                server_port: Some(10300),
-                allowed_ip: None,
-            },
+                ..Default::default()
+            }),
+            wyoming: None,
             network: crate::config::NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
                 wifi_password: Some("secret".into()),
@@ -1482,7 +1493,6 @@ mod tests {
         assert_eq!(proto.device_name, "Test");
         assert_eq!(proto.tts_duck_percent, 40);
         assert_eq!(proto.mqtt_host.as_deref(), Some("mqtt.local"));
-        assert_eq!(proto.wyoming_port, Some(10300));
         assert_eq!(proto.group_peers, vec!["192.168.1.50", "192.168.1.51"]);
 
         let back = proto.to_file();
@@ -1490,7 +1500,8 @@ mod tests {
         assert_eq!(back.audio.tts_duck_percent, 40);
         assert!(back.spotify.enabled);
         assert_eq!(back.homeassistant.mqtt_host.as_deref(), Some("mqtt.local"));
-        assert_eq!(back.wyoming.server_port, Some(10300));
+        // Not on that page, so it stays as it is.
+        assert_eq!(proto.to_file_merge(&file_cfg).voice(), file_cfg.voice());
         assert_eq!(back.group.peers, vec!["192.168.1.50", "192.168.1.51"]);
     }
 
@@ -2097,24 +2108,6 @@ mod tests {
     }
 
     #[test]
-    fn older_clients_keep_the_allowed_voice_address_and_blank_clears_it() {
-        let mut existing = crate::config::EncoreConfigFile::default();
-        existing.wyoming.allowed_ip = Some("192.168.1.10".into());
-
-        // A client built before the field existed doesn't send it at all.
-        let mut json = serde_json::to_value(EncoreConfig::from_file(&existing)).unwrap();
-        json.as_object_mut().unwrap().remove("wyoming_allowed_ip");
-        let mut proto: EncoreConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(
-            proto.to_file_merge(&existing).wyoming.allowed_ip.as_deref(),
-            Some("192.168.1.10")
-        );
-
-        proto.wyoming_allowed_ip = Some(String::new());
-        assert_eq!(proto.to_file_merge(&existing).wyoming.allowed_ip, None);
-    }
-
-    #[test]
     fn settings_from_an_older_app_are_not_saved() {
         let ours = EncoreConfig::from_file(&EncoreConfigFile::default());
         assert!(ours.can_be_saved());
@@ -2148,10 +2141,6 @@ mod tests {
             mqtt_port: Some(1884),
             mqtt_user: Some("mqtt-user".into()),
             mqtt_password: Some("mqtt-pass".into()),
-            wyoming_enabled: true,
-            wyoming_host: Some("wyo.host".into()),
-            wyoming_port: Some(10301),
-            wyoming_allowed_ip: Some("192.168.1.10".into()),
             wifi_ssid: Some("wifi-ssid".into()),
             wifi_password: Some("wifi-pass".into()),
             ap_ssid: Some("ap-ssid".into()),

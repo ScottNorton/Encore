@@ -7,6 +7,7 @@ use crate::audio::subsystem::AudioCmd;
 use crate::lights::{Bluetooth, Front, Lights};
 use crate::mcu::{Mcu, McuEvent, LED_COUNT, LED_FRAME_SIZE};
 use crate::subsystem::{Subsystem, SubsystemContext};
+use crate::voice::ring::{Light, Look, Ring};
 use anyhow::Result;
 use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState};
 use std::collections::HashMap;
@@ -158,6 +159,101 @@ struct BinPlayer {
     is_first_batch: bool,
 }
 
+/// What happened in one frame of a .bin animation.
+#[derive(PartialEq)]
+enum Played {
+    Nothing,
+    Some,
+    /// It is over.
+    All,
+}
+
+impl BinPlayer {
+    fn new(frames: &[[u8; LED_FRAME_SIZE]], repeat: bool) -> Self {
+        Self {
+            frames: frames.to_vec(),
+            position: 0,
+            repeat,
+            is_first_batch: true,
+        }
+    }
+
+    /// Hands the next few frames to the MCU, which plays them by itself. Call it in every frame: it
+    /// only acts every 8 of them (264 ms, stock takes ~280 ms).
+    fn play(&mut self, mcu: &mut Mcu, frame_num: u32) -> Result<Played> {
+        if !frame_num.is_multiple_of(8) {
+            return Ok(Played::Nothing);
+        }
+        if self.position >= self.frames.len() {
+            if !self.repeat {
+                return Ok(Played::All);
+            }
+            self.position = 0;
+            self.is_first_batch = true;
+            return Ok(Played::Nothing);
+        }
+        let end = self.frames.len().min(self.position + 10);
+        mcu.set_led_frames(&self.frames[self.position..end], self.is_first_batch)?;
+        self.is_first_batch = false;
+        self.position = end;
+        Ok(Played::Some)
+    }
+}
+
+/// What the ring shows about the voice assistant, on top of what it shows otherwise.
+#[derive(Default)]
+struct VoiceLayer {
+    look: Look,
+    /// Harman's animation, if it is wanted and there is one.
+    stock: Option<BinPlayer>,
+    frame_num: u32,
+}
+
+impl VoiceLayer {
+    fn new(look: Look, cache: &AnimationCache) -> Self {
+        let file = look.light.stock().filter(|_| !look.classic);
+        let frames = file.and_then(|name| cache.get(name));
+        Self {
+            look,
+            stock: frames.map(|frames| BinPlayer::new(frames, true)),
+            frame_num: 0,
+        }
+    }
+
+    /// Returns whether anything was drawn.
+    fn draw(&mut self, mcu: &mut Mcu, level: u8, brightness: u8, is_first: bool) -> Result<bool> {
+        let frame_num = self.frame_num;
+        self.frame_num = frame_num.wrapping_add(1);
+        if let Some(stock) = &mut self.stock {
+            return Ok(stock.play(mcu, frame_num)? == Played::Some);
+        }
+        let frame = match self.look.light.classic(level) {
+            Some(animation) => render_frame(&animation, frame_num, brightness),
+            None => {
+                let mut frame = [0; LED_FRAME_SIZE];
+                show_armed(&mut frame);
+                frame
+            }
+        };
+        mcu.set_led_frames(&[frame], is_first)?;
+        Ok(true)
+    }
+}
+
+/// The volume may cover everything but the light that says that somebody listens.
+fn keep_light(volume: &mut [u8; LED_FRAME_SIZE], light: Light) {
+    if matches!(light, Light::Armed | Light::Listening) {
+        show_armed(volume);
+    }
+}
+
+/// The light in the middle, which stays on for as long as Home Assistant waits for the wake word. The
+/// volume doesn't cover it. It is well below what warms up the touch sensor, see
+/// [`PERSISTENT_BIN_THERMAL_SCALE`].
+fn show_armed(frame: &mut [u8; LED_FRAME_SIZE]) {
+    frame[12 * 3..].copy_from_slice(&[0, 40, 64]);
+}
+
 /// LED controller that runs animations on the 13-LED ring.
 /// Also polls MCU events and routes volume changes to the audio subsystem.
 pub struct LedSubsystem {
@@ -168,6 +264,8 @@ pub struct LedSubsystem {
     ws_tx: Option<broadcast::Sender<String>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
     volume_tx: Option<watch::Sender<u8>>,
+    /// What the voice assistant wants to show. It lies on top of everything else.
+    voice: Ring,
     brightness: u8,
     volume: u8,
     vol_step: u8,
@@ -189,6 +287,7 @@ impl LedSubsystem {
             ws_tx: None,
             group_cmd_tx: None,
             volume_tx: None,
+            voice: Ring::default(),
             brightness: 100,
             volume: DEFAULT_VOLUME,
             vol_step: vol_step.clamp(1, 5),
@@ -207,6 +306,10 @@ impl LedSubsystem {
     /// Set where the current volume is published, for whoever shares it.
     pub fn set_volume_tx(&mut self, tx: watch::Sender<u8>) {
         self.volume_tx = Some(tx);
+    }
+
+    pub fn set_voice_ring(&mut self, ring: Ring) {
+        self.voice = ring;
     }
 
     fn broadcast_led(&self, anim: &LedAnimation) {
@@ -255,6 +358,7 @@ impl Subsystem for LedSubsystem {
         let mut press_shown = false;
         let now = std::time::Instant::now;
         let mut bin_playback: Option<BinPlayer> = None;
+        let mut voice = VoiceLayer::default();
         let mut lights = Lights::default();
         let mut ticker = interval(FRAME_INTERVAL);
 
@@ -355,16 +459,28 @@ impl Subsystem for LedSubsystem {
                         }
                     }
 
+                    let (look, level) = self.voice.look();
+                    if voice.look != look {
+                        voice = VoiceLayer::new(look, &cache);
+                        is_first_frame = true;
+                        if let Some(player) = &mut bin_playback {
+                            player.is_first_batch = true;
+                            player.position = 0;
+                        }
+                    }
+
                     // Volume arc overlay — smooth 30 fps glide, sub-LED fade, and 330 ms fade-out
                     if vol_arc_countdown > 0 {
                         vol_arc_countdown -= 1;
                         let target = self.volume as f32;
                         display_volume = next_volume_light(display_volume, target, turned_by_hand);
                         let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
-                        let frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
+                        let mut frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
+                        keep_light(&mut frame, look.light);
                         if let Ok(mut mcu) = self.mcu.lock() {
-                            if let Err(e) = mcu.set_led_frames(&[frame], is_first_frame) {
-                                debug!("LED: I2C write failed: {}", e);
+                            match mcu.set_led_frames(&[frame], is_first_frame) {
+                                Ok(_) => self.voice.drawn(look.light),
+                                Err(e) => debug!("LED: I2C write failed: {}", e),
                             }
                             is_first_frame = false;
                         }
@@ -372,29 +488,21 @@ impl Subsystem for LedSubsystem {
                             display_volume = target;
                             self.broadcast_led(&animation);
                         }
+                    } else if look.light != Light::Dark {
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            match voice.draw(&mut mcu, level, self.brightness, is_first_frame) {
+                                Ok(true) => self.voice.drawn(look.light),
+                                Ok(false) => {}
+                                Err(e) => debug!("LED: I2C write failed: {}", e),
+                            }
+                            is_first_frame = false;
+                        }
                     } else {
                         // .bin file playback takes priority over programmatic animations
                         let mut bin_done = false;
                         if let Some(ref mut player) = bin_playback {
-                            // Only write a batch every ~8 ticks (8 x 33ms = 264ms, matching stock ~280ms timing)
-                            if frame_num.is_multiple_of(8) {
-                                let remaining = player.frames.len() - player.position;
-                                if remaining == 0 {
-                                    if player.repeat {
-                                        player.position = 0;
-                                        player.is_first_batch = true;
-                                    } else {
-                                        bin_done = true;
-                                    }
-                                } else {
-                                    let batch_size = remaining.min(10);
-                                    let batch = &player.frames[player.position..player.position + batch_size];
-                                    if let Ok(mut mcu) = self.mcu.lock() {
-                                        let _ = mcu.set_led_frames(batch, player.is_first_batch);
-                                        player.is_first_batch = false;
-                                    }
-                                    player.position += batch_size;
-                                }
+                            if let Ok(mut mcu) = self.mcu.lock() {
+                                bin_done = matches!(player.play(&mut mcu, frame_num), Ok(Played::All));
                             }
                         }
                         if bin_done {
@@ -460,12 +568,7 @@ impl Subsystem for LedSubsystem {
                                     frames.len(),
                                     repeat
                                 );
-                                bin_playback = Some(BinPlayer {
-                                    frames: frames.clone(),
-                                    position: 0,
-                                    repeat,
-                                    is_first_batch: true,
-                                });
+                                bin_playback = Some(BinPlayer::new(frames, repeat));
                             } else {
                                 info!("LED: animation '{}' not found in cache", name);
                             }
@@ -741,6 +844,100 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             }
         }
 
+        LedAnimation::ClassicListening => {
+            // Electric cyan/azure breathing halo + bright pulsing center.
+            // Scaled to 45% PWM to avoid thermal drift on the Invoke's capacitive dome.
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let breath = ((t_ms / 1800.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let wave_phase = (t_ms / 2400.0) * std::f32::consts::TAU;
+            for i in 0..12usize {
+                let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
+                let shimmer = (angle - wave_phase).sin() * 0.12 + 0.88;
+                let intensity = cscale * (0.48 + 0.52 * breath) * shimmer;
+                frame[i * 3] = scale_byte(12, intensity);
+                frame[i * 3 + 1] = scale_byte(195, intensity);
+                frame[i * 3 + 2] = scale_byte(255, intensity);
+            }
+            let c_breath = ((t_ms / 1200.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            frame[12 * 3] = scale_byte((50.0 + 90.0 * c_breath) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((205.0 + 45.0 * c_breath) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte(255, cscale);
+        }
+
+        LedAnimation::ClassicThinking => {
+            // Dual-arc orbital spin in cyan/cobalt (45% PWM cap).
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let pos = (t_ms / 800.0 * 12.0) % 12.0;
+            let opp = (pos + 6.0) % 12.0;
+            for i in 0..12usize {
+                let fi = i as f32;
+                let d1 = {
+                    let d = (fi - pos).rem_euclid(12.0);
+                    d.min(12.0 - d)
+                };
+                let d2 = {
+                    let d = (fi - opp).rem_euclid(12.0);
+                    d.min(12.0 - d)
+                };
+                let d = d1.min(d2);
+                let arc = (1.0 - d / 2.8).max(0.0);
+                let intensity = 0.16 + 0.84 * arc * arc;
+                frame[i * 3] = scale_byte((8.0 + 42.0 * arc) as u8, cscale);
+                frame[i * 3 + 1] = scale_byte((40.0 + 185.0 * intensity) as u8, cscale);
+                frame[i * 3 + 2] = scale_byte((145.0 + 110.0 * intensity) as u8, cscale);
+            }
+            let core = ((t_ms / 900.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            frame[12 * 3] = scale_byte((10.0 + 35.0 * core) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((110.0 + 110.0 * core) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte((200.0 + 55.0 * core) as u8, cscale);
+        }
+
+        LedAnimation::ClassicSpeaking { level } => {
+            // Bloom that follows the voice: expands from azure to ice-white with speech level (45% PWM cap).
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let env = (*level as f32 / 100.0).clamp(0.0, 1.0);
+            let idle_wave = ((t_ms / 750.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let energy = (env * 0.85 + idle_wave * 0.25).clamp(0.15, 1.0);
+            let spin = (t_ms / 1400.0) * std::f32::consts::TAU;
+            for i in 0..12usize {
+                let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
+                let lobe = (2.0 * angle + spin).sin() * 0.18 + 0.82;
+                let v = (energy * lobe).clamp(0.0, 1.0);
+                frame[i * 3] = scale_byte((20.0 + 140.0 * v * v) as u8, cscale);
+                frame[i * 3 + 1] = scale_byte((130.0 + 120.0 * v) as u8, cscale);
+                frame[i * 3 + 2] = scale_byte(255, cscale);
+            }
+            frame[12 * 3] = scale_byte((80.0 + 165.0 * energy) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((215.0 + 40.0 * energy) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte(255, cscale);
+        }
+
+        LedAnimation::ClassicError => {
+            // Warm coral/violet double pulse over 900ms (45% PWM cap).
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let phase = (t_ms % 900.0) / 900.0;
+            let pulse = if phase < 0.22 {
+                (phase / 0.22 * std::f32::consts::PI).sin()
+            } else if (0.32..0.54).contains(&phase) {
+                ((phase - 0.32) / 0.22 * std::f32::consts::PI).sin()
+            } else {
+                0.08
+            };
+            let s = cscale * pulse;
+            for i in 0..12usize {
+                frame[i * 3] = scale_byte(255, s);
+                frame[i * 3 + 1] = scale_byte(70, s);
+                frame[i * 3 + 2] = scale_byte(95, s);
+            }
+            frame[12 * 3] = scale_byte(170, s);
+            frame[12 * 3 + 1] = scale_byte(40, s);
+            frame[12 * 3 + 2] = scale_byte(225, s);
+        }
+
         LedAnimation::Custom { ref frames } => {
             // Play custom frame sequence — select frame by index wrapping at FPS
             if !frames.is_empty() {
@@ -826,6 +1023,30 @@ fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_that_changes_all_the_time_never_hides_that_somebody_listens() {
+        for light in [Light::Armed, Light::Listening] {
+            let mut shown = 50.0;
+            // Ten seconds in which somebody turns it from silent to loud and back, over and over.
+            for tick in 0..300 {
+                let target = if tick / 5 % 2 == 0 { 0.0 } else { 100.0 };
+                shown = next_volume_light(shown, target, tick % 2 == 0);
+                for (brightness, fade) in [(100, 1.0), (100, 0.0), (0, 1.0)] {
+                    let mut frame = render_volume_arc_smooth(shown, brightness, fade);
+                    keep_light(&mut frame, light);
+                    assert_eq!(frame[36..], [0, 40, 64], "{light:?} at {shown}");
+                }
+            }
+        }
+        // Nothing else claims that somebody listens.
+        let volume = render_volume_arc_smooth(50.0, 100, 1.0);
+        for light in [Light::Dark, Light::Thinking, Light::Speaking] {
+            let mut frame = volume;
+            keep_light(&mut frame, light);
+            assert_eq!(frame, volume);
+        }
+    }
 
     // ---- scale_byte ----
 

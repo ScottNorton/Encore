@@ -32,6 +32,7 @@ use crate::entrance::{is_welcome, Entrance, Refusals};
 use crate::plugin::card::{Card, Field, Kind, Power};
 use crate::plugin::quota::Quota;
 use crate::plugin::settings::SettingsFile;
+use crate::plugin::sign::{Announce, Sign};
 use crate::plugin::turns::Manners;
 use crate::plugin::{Plug, Plugin, Stop};
 use crate::tickets::Tickets;
@@ -139,28 +140,9 @@ impl Settings {
     }
 }
 
-/// Makes the speaker show up on the network under a name and a port, or no longer.
-pub type Announce = Arc<dyn Fn(Option<(&str, u16)>) + Send + Sync>;
-
 /// What the announcement says besides that.
 pub fn details(name: &str) -> Vec<String> {
     vec![format!("path={}", link::PATH), format!("name={name}")]
-}
-
-/// The speaker shows up for as long as this exists.
-struct Sign(Announce);
-
-impl Sign {
-    fn put_up(announce: &Announce, name: &str, port: u16) -> Sign {
-        announce(Some((name, port)));
-        Sign(announce.clone())
-    }
-}
-
-impl Drop for Sign {
-    fn drop(&mut self) {
-        (self.0)(None);
-    }
 }
 
 pub struct Sendspin {

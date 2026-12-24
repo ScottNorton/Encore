@@ -143,7 +143,7 @@ pub fn render(container: &web_sys::Element) {
         "audio",
         "spotify",
         "bluetooth",
-        "wyoming",
+        "voice",
         "network",
         "homeassistant",
     ];

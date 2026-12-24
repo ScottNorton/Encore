@@ -137,9 +137,8 @@ pub async fn config_save_handler(
 ) -> (StatusCode, Json<Value>) {
     let host_names = config.network.allowed_hosts.clone();
     let saved = state.services.settings.replace(|existing| {
-        // Absent keeps the stored address, as for the secrets below. Blank clears it.
-        let allowed_ip = &mut config.wyoming.allowed_ip;
-        *allowed_ip = allowed_ip.take().or(existing.wyoming.allowed_ip.take());
+        // Leaving it out keeps it, as for the secrets below.
+        config.keep_voice(existing.voice_section.as_ref());
         keep_existing_secret(
             &mut config.network.wifi_password,
             &existing.network.wifi_password,

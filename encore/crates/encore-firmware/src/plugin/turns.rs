@@ -39,6 +39,8 @@ pub enum Manners {
     NeverMixed,
     /// It comes from a phone or a computer, which makes other sounds as well.
     Phone,
+    /// It isn't music but the assistant, so it has no turn and gets no orders.
+    Voice,
 }
 
 /// What has to be done now, and to whom.

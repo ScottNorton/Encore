@@ -19,12 +19,14 @@
 //! - [`desk`]: what all services are doing, and which one gets an order.
 //! - [`turns`]: who may play.
 //! - [`settings`]: the settings file, and everyone who has to know when it changes.
+//! - [`sign`]: what others see of it on the network.
 //! - [`quota`]: how much others may write to the log.
 
 pub mod card;
 pub mod desk;
 pub mod quota;
 pub mod settings;
+pub mod sign;
 pub mod turns;
 
 use crate::audio::mixer::MixerSlot;

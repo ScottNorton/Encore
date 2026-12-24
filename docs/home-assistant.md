@@ -3,10 +3,10 @@
 > **Experimental:** this integration is an early proof of concept, like much of Encore.
 > An earlier version was tested with a real Home Assistant and a single speaker. The current
 > one has only been tested with a stand-in for the MQTT broker. The group entities (group
-> switch, role and peer sensors, group volume) and the Wyoming voice satellite have never been
+> switch, role and peer sensors, group volume) and the [voice assistant](voice-assistant.md) have never been
 > tested with a real Home Assistant. Bug reports and testing feedback are welcome.
 
-The Encore integrates with Home Assistant via MQTT auto-discovery and the Wyoming voice protocol.
+The Encore integrates with Home Assistant via MQTT auto-discovery, and it can be its [voice assistant](voice-assistant.md).
 
 ## Prerequisites
 
@@ -53,31 +53,9 @@ The speaker does not appear as a media player. It doesn't report over MQTT what 
 
 Copy the relevant sections into your HA `configuration.yaml`.
 
-## Wyoming Voice Satellite
+## Voice Assistant
 
-The Encore can run a Wyoming protocol satellite on port 10700, enabling voice assistant pipelines through Home Assistant. It is off by default, and only the Home Assistant address you enter can connect.
-
-### Setup
-
-1. In the Encore dashboard, go to **Settings > Services** and find **Wyoming Voice Satellite**
-2. Enter your **Home Assistant IP Address**, turn on **Enabled**, and save
-3. In Home Assistant, go to Settings → Devices & Services
-4. Add integration: **Wyoming Protocol**
-5. Host: your device IP
-6. Port: 10700
-
-Give Home Assistant a fixed IP address in your router, because voice stops working if it changes. If Home Assistant can't connect, the speaker's Logs page shows the address that was refused.
-
-The address check is not a password. The dashboard has no login, so anyone who can open it can change this setting. While voice is on, Home Assistant receives microphone audio continuously. Muting the mic replaces that audio with silence.
-
-### Features
-
-- Wake word detection (if configured in HA pipeline)
-- Speech-to-text via HA pipeline
-- Text-to-speech playback through the speaker
-- LED ring: the error animation if something goes wrong. The rings for listening, thinking and speaking
-  need light files that Harman's last firmware no longer has, so an image built from it stays dark there
-  (see the [MCU reference](mcu-reference.md#animation-files))
+Talking to Home Assistant with the speaker has a [guide of its own](voice-assistant.md).
 
 ## More Than One Speaker
 

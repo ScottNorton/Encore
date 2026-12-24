@@ -23,7 +23,8 @@ struct Station {
 }
 
 fn stations(services: &Services) -> Vec<Station> {
-    let list = services.list().unwrap_or_default().iter().map(|service| {
+    let list = services.list().unwrap_or_default().iter();
+    let list = list.filter(|service| !service.is_assistant).map(|service| {
         let (icon, hint) = match (service.on, services.playing(&service.id).is_playing) {
             (_, true) => (icons::PLAYS, ", playing"),
             (true, _) => (icons::NOTE, ""),
@@ -101,7 +102,7 @@ fn draw(all: &[Station]) {
         let button = dom::el("button", "", Some(&name));
         button.set_id(&format!("tuner-station-{i}"));
         dom::on_click(&button, move || match id.as_str() {
-            "" => dom::go_to("settings/services"),
+            "" => crate::pages::services::open("voice"),
             id => crate::pages::home::show_service(id),
         });
         dom::append(&names, &button);

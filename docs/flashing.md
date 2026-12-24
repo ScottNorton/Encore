@@ -154,7 +154,7 @@ Your settings stay. After the update:
    speaker had still works. After the full update and a restart, your SSH client warns once that the
    speaker's key has changed. See [SSH access](troubleshooting.md#ssh-access).
 5. **If you use voice,** enter the IP address of your Home Assistant under **Settings > Services**. The
-   voice port stays closed without it. See [Home Assistant](home-assistant.md#wyoming-voice-satellite).
+   voice port stays closed without it. See [Voice Assistant](voice-assistant.md).
 
 Music Assistant is new, and off until you [switch it on](sendspin.md).
 

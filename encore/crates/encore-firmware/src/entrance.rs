@@ -36,6 +36,7 @@ pub struct Entrance {
     listener: TcpListener,
     /// Soloist runs on this speaker, too, and has no business here. See [`is_welcome`].
     is_welcome: fn(SocketAddr) -> bool,
+    only: Option<IpAddr>,
     tickets: Tickets,
     refusals: Refusals,
     closed_until: Option<Instant>,
@@ -51,10 +52,17 @@ impl Entrance {
         Entrance {
             listener,
             is_welcome,
+            only: None,
             tickets,
             refusals,
             closed_until: None,
         }
+    }
+
+    /// Lets nobody in but this one.
+    pub fn only(mut self, address: IpAddr) -> Entrance {
+        self.only = Some(address);
+        self
     }
 
     /// Waits for the next one. Nobody gets lost if this is given up.
@@ -77,7 +85,10 @@ impl Entrance {
                 }
             };
             let address = from.ip();
-            if !(self.is_welcome)(from) {
+            if let Some(only) = self.only.filter(|only| *only != address) {
+                self.refusals
+                    .tell(address, format!("only {only} may connect here"));
+            } else if !(self.is_welcome)(from) {
                 let why = "a program on this speaker has no business here";
                 self.refusals.tell(address, why);
             } else if let Some(ticket) = self.tickets.take(address) {
@@ -201,6 +212,18 @@ mod tests {
         nobody(&mut entrance).await;
         assert!(is_out(stream).await);
         assert_eq!(entrance.refusals.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn it_can_be_for_one_address_only() {
+        let (entrance, address) = entrance(|_| true).await;
+        let mut entrance = entrance.only(IpAddr::from([192, 0, 2, 1]));
+        let stream = TcpStream::connect(address).await.unwrap();
+        nobody(&mut entrance).await;
+        assert!(is_out(stream).await);
+        let mut entrance = entrance.only(Ipv4Addr::LOCALHOST.into());
+        let _stream = TcpStream::connect(address).await.unwrap();
+        entrance.next().await;
     }
 
     #[tokio::test]

@@ -44,7 +44,7 @@ the device works and pick up where the current work stops.
 | WireGuard VPN | Written, but it **can't start on a speaker yet**: it insists on a firewall rule that the stock kernel doesn't support |
 | Music Assistant | Implemented. Tested with the library that Music Assistant is built on, **not yet with a real Music Assistant** |
 | Home Assistant (MQTT) | Proof of concept: an earlier version was tested against a live Home Assistant instance with a single speaker, the current one only against a stand-in for the broker. Group entities untested |
-| Wyoming voice satellite | Implemented, **not yet validated end-to-end against a live instance** |
+| Voice assistant | Implemented. Tested with the library that Home Assistant uses, **not yet with a real Home Assistant** |
 | Wake word detection | Up to Home Assistant. Encore has no detector of its own |
 | Linux 6.1 kernel via kexec | Research in progress, documented in [docs/kernel-porting.md](docs/kernel-porting.md) |
 
@@ -140,13 +140,13 @@ channels to form pairs. See [docs/groups.md](docs/groups.md).
 MQTT integration with auto-discovery. The speaker shows up as a light (the LED ring), a volume
 control, a switch for group mode, and sensors in Home Assistant. See [docs/home-assistant.md](docs/home-assistant.md).
 
-### Wyoming Voice Satellite (experimental)
+### Voice Assistant (experimental)
 
-> Implemented but not yet validated against a live Home Assistant instance.
+> Not yet tried with a real Home Assistant.
 
-The speaker runs a [Wyoming protocol](https://www.home-assistant.io/integrations/wyoming/)
-satellite on port 10700. Microphone audio comes from the DSP's beamformed output through a
-native ALSA capture path. Speech-to-text and text-to-speech run on your Home Assistant server.
+Talk to Home Assistant with the wake word you choose there, or with the button on top. It also reads
+out announcements and rings when a timer is over. The microphones are off unless you switch this on, and
+the ring always shows when Home Assistant can hear you. See [docs/voice-assistant.md](docs/voice-assistant.md).
 
 ### LED Ring
 
@@ -216,7 +216,7 @@ on top of that while Spotify is set up.
 | Spotify | Spotify Connect through Spotify's own player, run from RAM in a sandbox | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
 | Sendspin | Player for Music Assistant, in time with other speakers | |
-| Wyoming | Voice satellite (TCP port 10700), mic streaming | |
+| Voice | Voice assistant for Home Assistant, over the Wyoming protocol (TCP port 10700) | |
 | Home Assistant | MQTT bridge with auto-discovery | |
 | VPN | WireGuard tunnel via boringtun | |
 | LED | Ring animations at 30 fps, the two other lights, buttons and volume ring | |

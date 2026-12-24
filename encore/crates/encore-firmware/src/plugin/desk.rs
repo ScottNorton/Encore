@@ -121,8 +121,12 @@ impl Seat {
         }
     }
 
+    fn is_music(&self) -> bool {
+        self.card.manners != Manners::Voice
+    }
+
     fn give(&self, order: Order) {
-        if !self.runs {
+        if !self.runs || !self.is_music() {
             return; // or it would find this when it is switched on again
         }
         if self.orders.try_send(order).is_err() {
@@ -138,7 +142,7 @@ impl Now {
 
     /// The service that the button belongs to: whatever plays, or played last.
     fn in_front(&self) -> usize {
-        let runs = |i: &usize| self.seats[*i].runs;
+        let runs = |i: &usize| self.seats[*i].runs && self.seats[*i].is_music();
         let last = self.turns.in_front().filter(runs);
         last.or_else(|| (0..self.seats.len()).find(runs))
             .unwrap_or(0)

@@ -13,6 +13,7 @@ use encore_common::service::{
 const SPOTIFY: &str = "spotify";
 const BLUETOOTH: &str = "bluetooth";
 const SENDSPIN: &str = "sendspin";
+const VOICE: &str = "voice";
 
 /// A scene: what it is called, the service in front, and what that does.
 const SCENES: [(&str, &str, fn() -> Playing); 14] = [
@@ -262,6 +263,42 @@ fn services() -> Vec<Service> {
             ],
             ..Default::default()
         },
+        Service {
+            id: VOICE.into(),
+            name: "Voice assistant".into(),
+            about: "Talk to Home Assistant with this speaker.".into(),
+            on: true,
+            is_assistant: true,
+            settings: vec![
+                Setting {
+                    key: "allowed_ip".into(),
+                    name: "Address of Home Assistant".into(),
+                    hint: "Such as 192.168.1.10. Only this address can connect, and it hears what is said near this speaker.".into(),
+                    control: Control::Address {
+                        value: "192.168.1.10".into(),
+                    },
+                },
+                Setting {
+                    key: "only_speech".into(),
+                    name: "Only send speech".into(),
+                    hint: "While Home Assistant waits for the wake word, it only gets sound when somebody speaks, whatever they say. Switched off, it gets everything all the time.".into(),
+                    control: Control::Switch { on: true },
+                },
+                Setting {
+                    key: "ring".into(),
+                    name: "Ring".into(),
+                    hint: "What it looks like while you talk. One dim light means that Home Assistant waits for the wake word.".into(),
+                    control: Control::Choice {
+                        value: "stock".into(),
+                        options: vec![
+                            choice("stock", "Harman\u{2019}s"),
+                            choice("classic", "Classic"),
+                        ],
+                    },
+                },
+            ],
+            ..Default::default()
+        },
     ]
 }
 
@@ -277,6 +314,12 @@ fn set_the_stage(s: &mut AppState, name: &str) {
     s.services.set_list(list);
     let now = dom::time_of_day();
     s.services.set_playing(BLUETOOTH.into(), pairing(), now);
+    let ready = say(
+        "Ready for the wake word",
+        "Or hold the button on top of the speaker, and talk.",
+        &[],
+    );
+    s.services.set_playing(VOICE.into(), ready, now);
     s.services.set_playing(front.to_string(), play(), now);
     s.services.set_front(front.to_string());
 }

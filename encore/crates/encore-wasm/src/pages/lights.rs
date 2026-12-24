@@ -81,6 +81,10 @@ pub fn render(container: &web_sys::Element) {
             | LedAnimation::Spin { .. }
             | LedAnimation::Pulse { .. }
             | LedAnimation::BootSurge
+            | LedAnimation::ClassicListening
+            | LedAnimation::ClassicThinking
+            | LedAnimation::ClassicSpeaking { .. }
+            | LedAnimation::ClassicError
             | LedAnimation::Custom { .. }),
         ) => {
             // Draw one frame immediately, then start animation loop
@@ -89,6 +93,10 @@ pub fn render(container: &web_sys::Element) {
                 LedAnimation::Spin { r, g, b, .. } => Some((*r, *g, *b)),
                 LedAnimation::Pulse { r, g, b } => Some((*r, *g, *b)),
                 LedAnimation::BootSurge => Some((255, 180, 30)),
+                LedAnimation::ClassicListening
+                | LedAnimation::ClassicThinking
+                | LedAnimation::ClassicSpeaking { .. } => Some((0, 185, 255)),
+                LedAnimation::ClassicError => Some((255, 95, 25)),
                 LedAnimation::Custom { .. } => Some((100, 100, 255)),
                 _ => None,
             };
@@ -217,6 +225,24 @@ pub fn render(container: &web_sys::Element) {
     }
 
     dom::append(&anim_card, &anim_grid);
+
+    let classic_grid = dom::create_div();
+    dom::set_class(&classic_grid, "flex gap-8 mt-8");
+
+    for (label, anim) in [
+        ("Classic Listen", LedAnimation::ClassicListening),
+        ("Classic Think", LedAnimation::ClassicThinking),
+        ("Classic Speak", LedAnimation::ClassicSpeaking { level: 70 }),
+    ] {
+        let btn = dom::el("button", "btn", Some(label));
+        dom::set_style(&btn, "flex", "1");
+        dom::on_click(&btn, move || {
+            crate::ws::send_msg(&ClientMsg::SetLed(anim.clone()));
+        });
+        dom::append(&classic_grid, &btn);
+    }
+
+    dom::append(&anim_card, &classic_grid);
     dom::append(container, &anim_card);
 
     // Animation designer
@@ -232,6 +258,10 @@ pub fn update() {
             | LedAnimation::Spin { .. }
             | LedAnimation::Pulse { .. }
             | LedAnimation::BootSurge
+            | LedAnimation::ClassicListening
+            | LedAnimation::ClassicThinking
+            | LedAnimation::ClassicSpeaking { .. }
+            | LedAnimation::ClassicError
             | LedAnimation::Custom { .. }),
         ) => {
             // Restart animation with new parameters

@@ -52,7 +52,8 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `spotify/` | Plugin: downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
 | `sendspin/` | Plugin: lets Music Assistant play here, in time with other speakers ([details](sendspin.md)) | no |
 | `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ). Uses the same socket | no |
-| `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
+| `voice/` | Plugin: the voice assistant. Has the microphones, the rules of a conversation, and what the ring shows ([details](voice-assistant.md)) | no |
+| `wyoming/` | Translates between it and Home Assistant (TCP port 10700). Part of `voice/` | – |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
 | `vpn/` | WireGuard via boringtun (userspace TUN) | no |
 | `led.rs`, `lights.rs` | LED ring (13 LEDs, 30fps), the front light and the one at the Bluetooth button, buttons and volume ring | no |
@@ -209,7 +210,7 @@ The microphones are off unless something needs them. `audio/microphone.rs` has t
 
 | Purpose | On while |
 |---|---|
-| Voice | Home Assistant is connected to the voice service, which is off by default |
+| Voice | Home Assistant is connected to the [voice assistant](voice-assistant.md) and waits for the wake word, or somebody holds the button to talk. Off by default |
 | Room sensor | `[sense]` is switched on in `config.toml`, which it isn't by default |
 | Microphone test | Someone runs the test on the Sound page. If that page is closed or in the background, it ends within 20 seconds |
 

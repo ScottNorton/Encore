@@ -21,6 +21,7 @@ mod sdp;
 #[cfg(target_os = "linux")]
 mod transport;
 
+use crate::crashlog::LOGBOOK;
 use crate::lights::Bluetooth as Light;
 use crate::plugin::settings::SettingsFile;
 use crate::plugin::{Plug, Quiet};
@@ -68,9 +69,10 @@ fn save_last_device(addr: &str) {
         return; // and spare the flash
     }
     let tmp = format!("{}.tmp", BT_LAST_PATH);
-    if std::fs::write(&tmp, addr).is_ok() {
-        let _ = std::fs::rename(&tmp, BT_LAST_PATH);
-    }
+    let _ = LOGBOOK.write(|| {
+        std::fs::write(&tmp, addr)?;
+        std::fs::rename(&tmp, BT_LAST_PATH)
+    });
 }
 
 /// The address of the last source we connected to, if any.
@@ -111,9 +113,10 @@ fn save_paired_names(map: &std::collections::HashMap<String, String>) {
         out.push('\n');
     }
     let tmp = format!("{}.tmp", BT_NAMES_PATH);
-    if std::fs::write(&tmp, out).is_ok() {
-        let _ = std::fs::rename(&tmp, BT_NAMES_PATH);
-    }
+    let _ = LOGBOOK.write(|| {
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, BT_NAMES_PATH)
+    });
 }
 
 /// Whoever causes more events than that at once is up to something, and doesn't get in.

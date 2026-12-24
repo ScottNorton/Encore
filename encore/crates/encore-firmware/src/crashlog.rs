@@ -8,6 +8,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 /// Default cap for the active `encore.log`. With one rotated generation
 /// (`encore.log.prev`) the on-disk total stays under 2x this (~32 MB), which
@@ -15,6 +16,78 @@ use std::path::{Path, PathBuf};
 /// `encore_next` for OTA / crash-recovery — the exact staging that failed when a
 /// chatty run let the logs grow to 117 MB and filled the partition.
 pub const LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Everything on flash that tells what has happened on this speaker. It names Wi-Fi networks and
+/// phones, for example.
+const LOGS: [&str; 7] = [
+    "/lsync/encore/encore.log",
+    "/lsync/encore/encore.log.prev",
+    "/lsync/encore/panic.log",
+    crate::debugger::CRASH_DIR,
+    "/lsync/data1/logs",
+    "/lsync/usbg_boot.log",
+    "/lsync/usbg_monitor.log",
+];
+
+/// Whether logs may still be written, and what else is noted about phones that come by.
+pub static LOGBOOK: Logbook = Logbook::new();
+
+/// Encore goes on for a moment after a factory reset. What happens then must not start new logs
+/// for the next owner to find.
+pub struct Logbook {
+    is_closed: RwLock<bool>,
+}
+
+impl Logbook {
+    const fn new() -> Logbook {
+        Logbook {
+            is_closed: RwLock::new(false),
+        }
+    }
+
+    /// Does nothing if the logs have been erased. `write` must not log anything itself.
+    pub fn write<T: Default>(
+        &self,
+        write: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let is_closed = self.is_closed.read().unwrap_or_else(|e| e.into_inner());
+        if *is_closed {
+            return Ok(T::default());
+        }
+        write()
+    }
+
+    /// Removes all logs. From then on none are written until the speaker has restarted.
+    pub fn erase(&self) -> std::io::Result<()> {
+        self.erase_all(&LOGS.map(Path::new))
+    }
+
+    fn erase_all(&self, logs: &[&Path]) -> std::io::Result<()> {
+        // Whoever is writing right now finishes first.
+        *self.is_closed.write().unwrap_or_else(|e| e.into_inner()) = true;
+        // One that can't be removed doesn't save the others.
+        let results: Vec<_> = logs.iter().map(|log| remove(log)).collect();
+        results.into_iter().collect()
+    }
+}
+
+fn remove(log: &Path) -> std::io::Result<()> {
+    // The scripts that log the boot may add a file while the folder is being emptied.
+    let mut tries = 3;
+    loop {
+        let removed = match std::fs::symlink_metadata(log) {
+            Ok(it) if it.is_dir() => std::fs::remove_dir_all(log),
+            Ok(_) => std::fs::remove_file(log),
+            Err(e) => Err(e),
+        };
+        tries -= 1;
+        match removed {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if tries > 0 => {}
+            done => return done,
+        }
+    }
+}
 
 /// A `std::io::Write` sink that caps its file at `max_bytes` by rotating to
 /// `<path>.prev` (overwriting the old `.prev`) once the next write would exceed
@@ -28,6 +101,7 @@ pub const LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Wrap in a `Mutex` to use as a `tracing_subscriber` writer (single-threaded
 /// tests can use it directly).
 pub struct RotatingWriter {
+    logbook: &'static Logbook,
     path: PathBuf,
     file: File,
     written: u64,
@@ -37,9 +111,10 @@ pub struct RotatingWriter {
 impl RotatingWriter {
     /// Open (truncating) a fresh active log at `path`. Call `rotate_log` first if
     /// you want the previous run's log preserved as `.prev`.
-    pub fn new(path: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
+    pub fn new(logbook: &'static Logbook, path: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
         let file = Self::open_fresh(&path)?;
         Ok(Self {
+            logbook,
             path,
             file,
             written: 0,
@@ -67,10 +142,8 @@ impl RotatingWriter {
         std::fs::rename(&self.path, &prev)?;
         self.reopen()
     }
-}
 
-impl Write for RotatingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn append(&mut self, buf: &[u8]) -> std::io::Result<()> {
         // Rotate before this write would push us over the cap, so the active log
         // never exceeds max_bytes (assuming a single write is <= max_bytes, which
         // a log line always is). `written > 0` guards against an infinite loop if
@@ -84,9 +157,16 @@ impl Write for RotatingWriter {
             // in place (we lose `.prev` this one cycle, but `/lsync` is safe).
             let _ = self.reopen();
         }
-        let n = self.file.write(buf)?;
-        self.written += n as u64;
-        Ok(n)
+        self.file.write_all(buf)?;
+        self.written += buf.len() as u64;
+        Ok(())
+    }
+}
+
+impl Write for RotatingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.logbook.write(|| self.append(buf))?;
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -156,11 +236,8 @@ pub fn install_panic_hook(dir: PathBuf) {
             .name()
             .unwrap_or("unnamed")
             .to_string();
-        let _ = write_panic_record(
-            &dir,
-            secs,
-            &format!("PANIC [{}] at {}: {}", thread, location, msg),
-        );
+        let record = format!("PANIC [{}] at {}: {}", thread, location, msg);
+        let _ = LOGBOOK.write(|| write_panic_record(&dir, secs, &record));
         previous(info);
     }));
 }
@@ -168,6 +245,8 @@ pub fn install_panic_hook(dir: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static OPEN: Logbook = Logbook::new();
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir =
@@ -216,7 +295,7 @@ mod tests {
         let log = dir.join("encore.log");
         let prev = log.with_extension("log.prev");
         let max = 4096u64;
-        let mut w = RotatingWriter::new(log.clone(), max).unwrap();
+        let mut w = RotatingWriter::new(&OPEN, log.clone(), max).unwrap();
 
         // Write ~200 KB through a 4 KB cap: ~50x the cap. If rotation didn't
         // bound it, the files would blow past `max`.
@@ -235,6 +314,39 @@ mod tests {
         }
         // And it actually rotated (otherwise the test proves nothing).
         assert!(prev.exists(), "expected a rotation to have produced .prev");
+    }
+
+    #[test]
+    fn nothing_is_left_after_erasing() {
+        static LOGBOOK: Logbook = Logbook::new();
+        let dir = scratch("erase");
+        let log = dir.join("encore.log");
+        let mut w = RotatingWriter::new(&LOGBOOK, log.clone(), 100).unwrap();
+        // Enough for an older one as well.
+        for _ in 0..3 {
+            w.write_all(&[b'x'; 60]).unwrap();
+        }
+        let older = log.with_extension("log.prev");
+        let crashes = dir.join("crashes");
+        std::fs::create_dir_all(crashes.join("deeper")).unwrap();
+        std::fs::write(crashes.join("1-wifi.json"), "Home Wi-Fi").unwrap();
+        assert!(log.exists() && older.exists());
+
+        let missing = dir.join("missing.log");
+        let all = [&*missing, &*log, &*older, &*crashes];
+        LOGBOOK.erase_all(&all).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // The speaker still runs for a moment. This would have started a new file.
+        for _ in 0..3 {
+            w.write_all(&[b'x'; 60]).unwrap();
+        }
+        LOGBOOK
+            .write(|| write_panic_record(&dir, 1, "Home Wi-Fi"))
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        LOGBOOK.erase_all(&all).unwrap(); // a second try is fine
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

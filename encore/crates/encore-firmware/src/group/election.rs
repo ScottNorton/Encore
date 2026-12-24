@@ -220,6 +220,14 @@ impl ElectionState {
         self.incumbent = incumbent;
     }
 
+    /// A speaker has left. Neither its vote nor its past as the leader may make it win.
+    pub fn forget(&mut self, peer_id: &str) {
+        if let Some(active) = &mut self.active {
+            active.votes.remove(peer_id);
+        }
+        self.incumbent = self.incumbent.take().filter(|(id, _)| id != peer_id);
+    }
+
     /// Whether a suppressed trigger is waiting to be fired.
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -744,5 +752,23 @@ mod tests {
         assert_eq!(zone(true, true, true, "Home"), Zone::Group("Home".into()));
         assert_eq!(zone(true, true, true, ""), Zone::Alone, "it has no name");
         assert_eq!(zone(true, true, false, "Home"), Zone::Hidden);
+    }
+
+    #[test]
+    fn who_has_left_cant_win() {
+        let mut es = ElectionState::new();
+        let ElectionAction::StartElection { election_id, .. } = es.trigger("test", "m", 500, 2)
+        else {
+            panic!("no election");
+        };
+        es.handle_vote(election_id, "gone", 0, "m");
+        es.set_incumbent(Some(("gone".into(), 1)));
+        es.forget("gone");
+        // Not enough votes, so there is more time once.
+        let mut result = es.resolve("m");
+        if matches!(result, ElectionAction::None) {
+            result = es.resolve("m");
+        }
+        assert!(matches!(result, ElectionAction::Winner { winner_id, .. } if winner_id == "m"));
     }
 }

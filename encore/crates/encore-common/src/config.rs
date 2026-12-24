@@ -630,14 +630,31 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     put_in_place(&write_beside(path, data)?, path)
 }
 
+/// Removes such a file, and what a power cut may have left of a new one.
+pub fn remove_private(path: &std::path::Path) -> std::io::Result<()> {
+    for file in [path, &beside(path)] {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// What a new file is called until it is complete.
+fn beside(path: &std::path::Path) -> std::path::PathBuf {
+    let mut new = path.as_os_str().to_owned();
+    new.push(".tmp");
+    new.into()
+}
+
 /// The first half of that: the new file is complete, but still has another name.
 fn write_beside(path: &std::path::Path, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut new = path.as_os_str().to_owned();
-    new.push(".tmp");
+    let new = beside(path);
     // A leftover from an interrupted save would keep its old permissions.
     let _ = std::fs::remove_file(&new);
     let mut how = std::fs::OpenOptions::new();
@@ -647,7 +664,7 @@ fn write_beside(path: &std::path::Path, data: &[u8]) -> std::io::Result<std::pat
     let mut file = how.open(&new)?;
     file.write_all(data)?;
     file.sync_all()?;
-    Ok(new.into())
+    Ok(new)
 }
 
 fn put_in_place(new: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
@@ -975,6 +992,20 @@ mqtt_port = 1883
 
     /// A duplicate key, as left by a hand edit.
     const DAMAGED: &str = "[network]\nwifi_ssid = \"Home\"\nwifi_password = \"hunter2\"\nwifi_password = \"hunter2\"\n";
+
+    #[test]
+    fn an_unfinished_file_is_removed_too() {
+        let path = test_config("unfinished");
+        // The power went out in the middle of saving.
+        let unfinished = write_beside(&path, b"psk").unwrap();
+        remove_private(&path).unwrap();
+        assert!(!unfinished.exists());
+        write_private(&path, b"psk").unwrap();
+        remove_private(&path).unwrap();
+        assert!(!path.exists());
+        remove_private(&path).unwrap(); // nothing there is fine
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
 
     #[test]
     fn a_damaged_file_is_kept_on_save() {

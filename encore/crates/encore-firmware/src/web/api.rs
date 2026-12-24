@@ -687,20 +687,17 @@ pub async fn reboot_handler() -> impl axum::response::IntoResponse {
 pub async fn factory_reset_handler(
     State(state): State<Arc<super::AppState>>,
 ) -> impl axum::response::IntoResponse {
+    use encore_common::config::remove_private;
     use std::process::Command;
 
     // The next owner must not find someone's Spotify login. Asking first stops Soloist, which
     // would otherwise save it again.
     let _ = forget_spotify(&state).await;
     let _ = std::fs::remove_dir_all(crate::spotify::FOLDER);
-    let _ = std::fs::remove_file(crate::sendspin::KEY);
+    let _ = remove_private(crate::sendspin::KEY.as_ref());
     state.services.settings.erase();
 
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
-    // Nor may the last owner's phones connect any more.
-    for file in crate::bluetooth::FILES {
-        let _ = std::fs::remove_file(file);
-    }
     // The old shared SSH password must not survive the reset. If it would, don't restart as if
     // all was well. Trying again does the rest.
     let closed = tokio::task::spawn_blocking(crate::ssh::on_factory_reset).await;
@@ -708,6 +705,20 @@ pub async fn factory_reset_handler(
         warn!("Factory reset: could not close SSH: {closed:?}");
         let why = json!({ "error": "Could not close SSH, try again" });
         return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
+    }
+    // Someone may have been told to trust the certificates of this speaker, and the next owner could
+    // make some with this key.
+    let _ = std::fs::remove_dir_all(super::tls::TLS_DIR);
+    // The logs name the Wi-Fi and the phones. They go last, because all of the above may log
+    // something, and nothing is written after that.
+    let erased = tokio::task::spawn_blocking(|| crate::crashlog::LOGBOOK.erase()).await;
+    if !matches!(erased, Ok(Ok(()))) {
+        let why = json!({ "error": "Could not delete the logs, try again" });
+        return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
+    }
+    // Nor may the last owner's phones connect any more. None that comes now is kept.
+    for file in crate::bluetooth::FILES {
+        let _ = remove_private(file.as_ref());
     }
     let _ = Command::new("sync").output();
 

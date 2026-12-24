@@ -17,12 +17,12 @@ TXT records with:
 - `group` -- the group name (speakers only sync with others in the same group)
 - `channel` -- the channel assignment (`stereo`, `left`, or `right`)
 
-Discovered peers expire after 120 seconds of inactivity.
-
 For speakers on different subnets, you can list static peer IPs in the
 `peers` bootstrap list (see configuration below). Bootstrap peers are
 reconnected every 60 seconds if not already connected. Enter plain IP addresses,
-without a port.
+without a port. It is enough if one of two speakers lists the other, because that one calls
+back if necessary. If one of them runs an older version, list them on both, and update that one
+if they still don't find each other.
 
 ### Peer Connections
 
@@ -305,6 +305,7 @@ peers = ["192.168.1.100"]
 
 - All speakers on the same LAN subnet (or use bootstrap `peers` for cross-subnet)
 - TCP port 48200 and UDP port 48201 open between speakers
+- At most 33 speakers in a group
 - mDNS (UDP port 5353) for automatic discovery
 - No AP isolation / client isolation between speakers
 - Recommended: 5 GHz WiFi for lower jitter

@@ -17,7 +17,7 @@ use axum::response::IntoResponse;
 use std::net::IpAddr;
 use std::path::Path;
 
-const TLS_DIR: &str = "/lsync/encore/tls";
+pub const TLS_DIR: &str = "/lsync/encore/tls";
 
 /// Ensure CA and server certs exist and are up-to-date. Run at startup.
 /// Returns `(ca_pem, server_cert_pem, server_key_pem)`.

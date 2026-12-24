@@ -6,12 +6,13 @@ use super::protocol::*;
 use super::session::{Candidate, End, Session};
 use super::{player, Sendspin, Settings, LOG};
 use crate::plugin::Stop;
+use crate::tickets::{Ticket, Tickets};
 use anyhow::{bail, Result};
 use encore_common::service::{tidy, Playing, Press, Prompt};
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Weak};
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{spawn_blocking, JoinHandle, JoinSet};
@@ -57,7 +58,7 @@ pub struct Host<'a> {
     /// Servers on their way in or out. Each of them has a connection.
     door: JoinSet<Option<Candidate>>,
     /// Where all connections come from. A ticket is gone as soon as its connection is.
-    tickets: Vec<(IpAddr, Weak<()>)>,
+    tickets: Tickets,
     session: Option<Session>,
     /// Stays like this for the next server.
     muted: bool,
@@ -77,7 +78,7 @@ impl Host<'_> {
             me,
             settings,
             door: JoinSet::new(),
-            tickets: Vec::new(),
+            tickets: Tickets::new(MOST_FROM_ONE_ADDRESS, usize::MAX),
             session: None,
             muted: false,
             stored: lasting.clone(),
@@ -147,7 +148,7 @@ impl Host<'_> {
             #[cfg(target_os = "linux")]
             Ok((_, from)) if !crate::spotify::room::is_welcome(from) => {}
             Ok((stream, from)) => {
-                if let Some(ticket) = self.ticket(from.ip()) {
+                if let Some(ticket) = self.tickets.take(from.ip()) {
                     let (identity, settings) = (identity.clone(), self.settings.clone());
                     self.door.spawn(meet(stream, ticket, identity, settings));
                 }
@@ -159,18 +160,6 @@ impl Host<'_> {
                 self.see_off(sleep(Duration::from_secs(1)));
             }
         }
-    }
-
-    /// Every connection needs one.
-    fn ticket(&mut self, from: IpAddr) -> Option<Arc<()>> {
-        self.tickets.retain(|(_, ticket)| ticket.strong_count() > 0);
-        let same = self.tickets.iter().filter(|(ip, _)| *ip == from);
-        if same.count() >= MOST_FROM_ONE_ADDRESS {
-            return None;
-        }
-        let ticket = Arc::new(());
-        self.tickets.push((from, Arc::downgrade(&ticket)));
-        Some(ticket)
     }
 
     /// Lets a server in that has introduced itself, or sends it away.
@@ -327,7 +316,7 @@ pub fn goes_first(
 /// Gets to know a server that has just connected, if it introduces itself in time.
 async fn meet(
     stream: TcpStream,
-    ticket: Arc<()>,
+    ticket: Ticket,
     identity: Arc<Identity>,
     settings: Settings,
 ) -> Option<Candidate> {
@@ -343,7 +332,7 @@ async fn meet(
 /// From the first byte to what the server wants here.
 async fn introduce(
     stream: TcpStream,
-    ticket: Arc<()>,
+    ticket: Ticket,
     identity: Arc<Identity>,
     settings: &Settings,
 ) -> Result<Candidate> {

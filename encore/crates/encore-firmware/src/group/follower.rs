@@ -21,8 +21,8 @@ const CHUNK_DUR_US: u64 = super::wire::AUDIO_CHUNK_DUR_US;
 const MAX_PENDING_CHUNKS: usize = 4096;
 
 /// Reject a chunk whose PCM is implausibly larger than a real one. A legit chunk
-/// is `AUDIO_CHUNK_SAMPLES`; the wire decoder will turn a ~1MB AudioChunk into a
-/// 262k-sample Vec, which a flood could use to amplify the buffer toward OOM.
+/// is `AUDIO_CHUNK_SAMPLES`; the wire decoder will turn a 16 KiB AudioChunk into a
+/// 4k-sample Vec, which a flood could use to amplify the buffer toward OOM.
 /// 8× the real size is generous headroom for any cross-version drift.
 const MAX_CHUNK_SAMPLES: usize = super::wire::AUDIO_CHUNK_SAMPLES * 8;
 

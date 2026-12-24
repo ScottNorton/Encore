@@ -3,7 +3,7 @@
 use super::lock;
 use anyhow::{ensure, Context, Result};
 
-use encore_common::config::EncoreConfigFile;
+use encore_common::config::{remove_private, EncoreConfigFile};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -72,8 +72,8 @@ impl SettingsFile {
         Ok(())
     }
 
-    /// Removes the file, with everything in it, and damaged ones that were kept. From then on
-    /// nothing is saved until the speaker has restarted, because it only asks its next owner for
+    /// Removes the file, with everything in it, and damaged or unfinished ones. From then on nothing
+    /// is saved until the speaker has restarted, because it only asks its next owner for
     /// everything if there is no file.
     pub fn erase(&self) {
         let mut erased = lock(&self.changing);
@@ -82,7 +82,7 @@ impl SettingsFile {
     }
 
     fn remove(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = remove_private(&self.path);
         for copy in EncoreConfigFile::damaged_copies(&self.path) {
             let _ = std::fs::remove_file(copy);
         }

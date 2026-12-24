@@ -4,6 +4,7 @@
 //! the group about that, and passes every order on to the right service.
 
 use super::card::Card;
+use super::quota::Quota;
 use super::settings::SettingsFile;
 use super::turns::{Manners, Step, Turns, CHIME};
 use super::{lock, Cover, Plug, Show, Volume};
@@ -501,21 +502,31 @@ impl Desk {
         if *self.following.borrow() {
             return; // nothing is decided here, and it has already been passed on once
         }
+        /// The other speaker decides how often it asks.
+        static LOG: Quota = Quota::of("Group", 60);
         let orders = [Order::Play, Order::Pause, Order::Next, Order::Previous];
         let order = orders.into_iter().find(|o| leader_word(*o) == Some(word));
         match (word, order) {
             (SPOKEN, _) => self.now().spoken_elsewhere = Some(Instant::now()),
             (PRESS, _) => {
-                info!("Someone pressed the button of another speaker in the group");
+                if LOG.take() {
+                    info!("Someone pressed the button of another speaker in the group");
+                }
                 self.press();
             }
             (_, Some(order)) => {
                 if !self.is_echo(order, from, Some(who)) {
-                    info!("{order:?}, by way of another speaker in the group");
+                    if LOG.take() {
+                        info!("{order:?}, by way of another speaker in the group");
+                    }
                     self.carry_out(None, order, from);
                 }
             }
-            _ => warn!("Another speaker asks for something that this one doesn't know"),
+            _ => {
+                if LOG.take() {
+                    warn!("Another speaker asks for something that this one doesn't know");
+                }
+            }
         }
     }
 

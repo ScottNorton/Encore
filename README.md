@@ -43,7 +43,7 @@ the device works and pick up where the current work stops.
 | Multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
 | Music Assistant | Implemented. Tested with the library that Music Assistant is built on, **not yet with a real Music Assistant** |
 | Home Assistant (MQTT) | Proof of concept: an earlier version was tested against a live Home Assistant instance with a single speaker, the current one only against a stand-in for the broker. Group entities untested |
-| Voice assistant | Implemented. Tested with the library that Home Assistant uses, **not yet with a real Home Assistant** |
+| Voice assistant | Implemented. Tested with the libraries that Home Assistant uses, **not yet with a real Home Assistant** |
 | Wake word detection | Up to Home Assistant. Encore has no detector of its own |
 | Linux 6.1 kernel via kexec | Research in progress, documented in [docs/kernel-porting.md](docs/kernel-porting.md) |
 
@@ -144,7 +144,8 @@ control, a switch for group mode, and sensors in Home Assistant. See [docs/home-
 > Not yet tried with a real Home Assistant.
 
 Talk to Home Assistant with the wake word you choose there, or with the button on top. It also reads
-out announcements and rings when a timer is over. The microphones are off unless you switch this on, and
+out announcements, rings when a timer is over, and can ask you something back. The connection is
+encrypted. The microphones are off unless you switch this on, and
 the ring always shows when Home Assistant can hear you. See [docs/voice-assistant.md](docs/voice-assistant.md).
 
 ### LED Ring
@@ -214,7 +215,7 @@ on top of that while Spotify is set up.
 | Spotify | Spotify Connect through Spotify's own player, run from RAM in a sandbox | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
 | Sendspin | Player for Music Assistant, in time with other speakers | |
-| Voice | Voice assistant for Home Assistant, over the Wyoming protocol (TCP port 10700) | |
+| Voice | Voice assistant for Home Assistant, over ESPHome's encrypted API (TCP port 6053) or the Wyoming protocol (10700) | |
 | Home Assistant | MQTT bridge with auto-discovery | |
 | VPN | WireGuard tunnel via boringtun | |
 | LED | Ring animations at 30 fps, the two other lights, buttons and volume ring | |

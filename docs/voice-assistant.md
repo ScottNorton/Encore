@@ -5,7 +5,7 @@ something, switch the lights, set a timer, or have announcements read out. The s
 and the mouth. Home Assistant finds the wake word, understands what you say, and answers.
 
 > The first version of this, by [Coasterfreak212](https://github.com/Coasterfreak212), was used with a
-> real Home Assistant. It has been rebuilt since then. That is tested with the library Home Assistant
+> real Home Assistant. It has been rebuilt since then. That is tested with the libraries Home Assistant
 > uses itself, but not yet with a real Home Assistant.
 
 ## What It Hears, and Who Gets It
@@ -13,8 +13,8 @@ and the mouth. Home Assistant finds the wake word, understands what you say, and
 **While Home Assistant waits for its wake word, it hears what is said near the speaker, all the time.**
 The speaker can't find the wake word itself, so the sound has to go to your Home Assistant for that.
 
-- **It is off** until you switch it on and enter the address of your Home Assistant. Without a valid
-  address, nothing can connect.
+- **It is off** until you switch it on and make a key for your Home Assistant. Without the key, nothing
+  can connect.
 - **You can see it.** One dim blue light in the middle stays on for as long as Home Assistant waits for the wake
   word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
   that light isn't on, no sound leaves the speaker.
@@ -28,8 +28,14 @@ The speaker can't find the wake word itself, so the sound has to go to your Home
 - **What you say isn't written down here.** The log and the dashboards don't show it. What Home
   Assistant does with it is up to its settings.
 
-The address is not a password. Everyone who can open the dashboard can change it, and the connection
-isn't encrypted. So only use this in a network that you trust.
+**The key** protects the connection, which is encrypted. The speaker only makes one, or a new one, after
+a long press of its Bluetooth button, because the dashboard has no login. The page that asked for it
+shows it once. After that, nobody can look it up, and it is neither in the settings file nor in the log.
+A factory reset deletes it.
+
+**With Wyoming,** the other kind of connection, there is no key, and nothing is encrypted. All that the
+speaker can check is the address of your Home Assistant, which is not a password: everyone who can open
+the dashboard can change it. So only use that in a network that you trust.
 
 ## Setting It Up
 
@@ -37,15 +43,37 @@ isn't encrypted. So only use this in a network that you trust.
 turns speech into text and text into speech. For the wake word, install the **openWakeWord** add-on and
 choose a word there. Without one, you can still hold the button to talk.
 
-**2. On the speaker,** open **Settings > Services**, switch on **Voice assistant**, and enter the IP
-address of your Home Assistant. Give Home Assistant a fixed address in your router, because this stops
-working if it changes.
+**2. On the speaker,** open **Settings > Services** and switch on **Voice assistant**. Press **Make a new
+key**, and then hold the Bluetooth button on the speaker until the page shows the key. Leave the page
+open: it shows the key only this once.
 
 **3. Back in Home Assistant,** under **Settings > Devices & services**, the speaker shows up as
-**Wyoming Protocol**. If it doesn't, add that integration by hand, with the speaker's IP address and
-port 10700.
+**ESPHome**. If it doesn't, add that integration by hand, with the speaker's IP address and port 6053.
+Home Assistant then asks for the key.
+
+If you like, also enter the IP address of your Home Assistant on the speaker. Then nothing else can
+connect, even with the key. Give Home Assistant a fixed address in your router in that case, because
+this stops working if it changes.
 
 The card on the speaker's Services page then says **Ready for the wake word**.
+
+### ESPHome or Wyoming
+
+Both do the same for you, but ESPHome does more, so it is what you get if you don't choose.
+
+| | ESPHome | Wyoming |
+|---|---|---|
+| Encrypted | Yes, with a key | No |
+| Can ask you something back, and hears the answer | Yes | No |
+| Home Assistant sets the volume | Yes | No |
+| Answers begin while a language model is still thinking | Yes | It depends on the voice |
+| Shows up in Home Assistant as | ESPHome, port 6053 | Wyoming Protocol, port 10700 |
+
+For Wyoming, choose it as the **Connection** and enter the address of your Home Assistant. That is
+needed there. If you had voice switched on before there was a choice, it stays with Wyoming.
+
+With ESPHome, Home Assistant also gets a player for this speaker. It sets the volume and plays
+announcements, but no music: that is what Spotify, [Music Assistant](sendspin.md) and Bluetooth are for.
 
 ## Using It
 
@@ -53,7 +81,7 @@ The card on the speaker's Services page then says **Ready for the wake word**.
 |---|---|
 | **Say the wake word** | The music gets quieter, and it listens. |
 | **Hold the button on top** | The same without the wake word. |
-| **Touch the top while it listens or thinks** | It forgets about it. Home Assistant is gone for a few seconds then, because it can't be stopped in any other way. |
+| **Touch the top while it listens or thinks** | It forgets about it. With Wyoming, Home Assistant is gone for a few seconds then, because it can't be stopped in any other way. |
 | **Touch the top while it speaks** | It stops. |
 | **Hold the button while it speaks** | It stops, and listens to you. |
 | **Touch the top while a timer rings** | The timer stops. It does so by itself after a minute. |
@@ -74,11 +102,13 @@ You can choose between two looks:
 
 | What you see | What to do |
 |---|---|
-| **One more step** | The address of your Home Assistant is missing, or it isn't one. |
-| **Waiting for Home Assistant** | Look in the [log](troubleshooting.md). If it says that only another address may connect, that is the one Home Assistant really has. |
+| **One more step** | The key or the address of your Home Assistant is missing. The text next to it says which. |
+| **Home Assistant says that the key is wrong** | Make a new one, and enter it there. |
+| **Waiting for Home Assistant** | Look in the [log](troubleshooting.md). If it says that only another address may connect, that is the one Home Assistant really has. With "a different key", Home Assistant still has an old one. |
+| **It understands you, but says nothing** | The log says why. The speaker only fetches answers from Home Assistant itself, so its address under **Settings > System > Network** has to lead there, and not to a proxy on another device. If it starts with `https`, its certificate has to be one that browsers trust. |
 | **Ready**, but no wake word | Home Assistant has none set up for this assistant. Once it has one, it takes up to a minute. |
 | **The ring flashes for a moment** | Something went wrong, or the microphones are off. The log has Home Assistant's code for it, such as `stt-no-text-recognized`: it didn't understand anything. |
-| **It keeps thinking for a minute** | Home Assistant had nothing to say, and doesn't tell the speaker. Touch the top to go on at once. |
+| **It keeps thinking for a minute** | Only with Wyoming: Home Assistant had nothing to say, and doesn't tell the speaker. Touch the top to go on at once. |
 
 The settings are also in the [settings file](config-reference.md#voice).
 
@@ -86,7 +116,10 @@ The settings are also in the [settings file](config-reference.md#voice).
 
 `voice/` has everything that exists only once: the microphones, the ring, the button, the voice in the
 mixer, and all limits. `voice/talk.rs` has the rules of a conversation, which know neither time nor
-network, so all of them are tested. A protocol only translates. `wyoming/` is the first one, and
-implements `voice::Assistant`.
+network, so all of them are tested. A protocol only translates: `esphome/` and `wyoming/`
+implement `voice::Assistant`. Only one of them is open at a time.
 
-`make test-voice` talks to a pretend speaker with the library that Home Assistant uses itself.
+`voice/key.rs` has the key and `web/key.rs` hands it out. Both sides of the connection, and what Home
+Assistant expects from it, are described at the top of `esphome/mod.rs`.
+
+`make test-voice` talks to a pretend speaker with the libraries that Home Assistant uses itself.

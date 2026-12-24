@@ -53,7 +53,8 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `sendspin/` | Plugin: lets Music Assistant play here, in time with other speakers ([details](sendspin.md)) | no |
 | `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ). Uses the same socket | no |
 | `voice/` | Plugin: the voice assistant. Has the microphones, the rules of a conversation, and what the ring shows ([details](voice-assistant.md)) | no |
-| `wyoming/` | Translates between it and Home Assistant (TCP port 10700). Part of `voice/` | – |
+| `esphome/` | Translates between it and Home Assistant, encrypted (TCP port 6053). Part of `voice/` | – |
+| `wyoming/` | The same for the Wyoming protocol (TCP port 10700). Only one of the two is open | – |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
 | `vpn/` | WireGuard via boringtun (userspace TUN) | no |
 | `led.rs`, `lights.rs` | LED ring (13 LEDs, 30fps), the front light and the one at the Bluetooth button, buttons and volume ring | no |
@@ -147,6 +148,9 @@ for networks with an unusual name.
 | `/api/ssh/password` | POST | Ask to set the root password (made after a long press of the Bluetooth button) |
 | `/api/ssh/close` | POST | Ask to remove the password and close SSH (same button press) |
 | `/api/ssh/progress`, `/api/ssh/cancel` | POST | Follow or cancel a request, by the id it returned |
+| `/api/voice/key` | POST | Ask for a new key for the voice assistant (made after a long press of the Bluetooth button) |
+| `/api/voice/key/progress` | POST | How that is going. The page that asked gets the key here, once |
+| `/api/voice/key/cancel` | POST | Stop waiting for the press |
 | `/api/crashes` | GET | All crash reports |
 | `/api/crashes/{subsystem}` | GET | Last crash for a subsystem |
 | `/api/wifi/scan` | GET | Trigger WiFi scan |

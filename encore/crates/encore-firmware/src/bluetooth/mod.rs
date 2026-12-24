@@ -25,12 +25,16 @@ use crate::plugin::settings::SettingsFile;
 use crate::plugin::{Plug, Quiet};
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use encore_common::door::Verdict;
+use encore_common::door::{Address, Door};
 use encore_common::protocol::SubsystemState;
 use phone::Phone;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tokio::time::{interval, Duration, Instant};
+use tokio::time::interval;
 use tracing::{debug, info, warn};
 
 /// Which A2DP codec was negotiated. Lives in `encore_common::avdtp` (pure,
@@ -39,6 +43,8 @@ use tracing::{debug, info, warn};
 pub use encore_common::avdtp::A2dpCodec;
 pub use phone::CARD;
 
+/// What this part keeps: the keys of paired devices, their names, and the last one.
+pub const FILES: [&str; 3] = [mgmt::BT_KEYS_PATH, BT_NAMES_PATH, BT_LAST_PATH];
 /// Path to the bt8xxx kernel module.
 const BT_MODULE_PATH: &str =
     "/lib/modules/3.8.13-yocto-standard/kernel/arch/arm/mach-berlin/modules/bt_sd8887/bt8xxx.ko";
@@ -51,8 +57,6 @@ const WIFI_MAC_PATH: &str = "/sys/class/net/wlan0/address";
 const BT_LAST_PATH: &str = "/lsync/encore/bt_last";
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// How long the speaker waits for a new phone after a press on the Bluetooth button.
-const PAIRING_TIME: Duration = Duration::from_secs(120);
 
 /// Persist the address of the source we just connected to (atomic write).
 #[cfg(target_os = "linux")]
@@ -106,6 +110,35 @@ fn save_paired_names(map: &std::collections::HashMap<String, String>) {
     }
 }
 
+/// More than that can wait at the door to be paired.
+#[cfg(target_os = "linux")]
+const MOST_STRANGERS: usize = 4;
+
+/// The [`Door`], for the threads that accept connections, too.
+#[derive(Clone, Default)]
+pub struct SharedDoor(Arc<std::sync::Mutex<Door>>);
+
+impl SharedDoor {
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Door> {
+        crate::plugin::lock(&self.0)
+    }
+
+    /// Whether this device may use the speaker. A phone that is just being paired may be quicker
+    /// than the news of that, so this can take a moment.
+    #[cfg(target_os = "linux")]
+    pub fn lets_in(&self, who: &Address) -> bool {
+        for _ in 0..40 {
+            let verdict = self.lock().judge(who, Instant::now());
+            match verdict {
+                Verdict::Welcome => return true,
+                Verdict::MayPair => std::thread::sleep(Duration::from_millis(50)),
+                Verdict::SendAway => return false,
+            }
+        }
+        false
+    }
+}
+
 /// Bluetooth connection state.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BtState {
@@ -156,8 +189,12 @@ pub struct BluetoothSubsystem {
     cmd_rx: mpsc::Receiver<encore_common::protocol::BtAction>,
     ws_tx: tokio::sync::broadcast::Sender<String>,
     led_tx: Option<mpsc::Sender<crate::led::LedCmd>>,
-    /// Set while the speaker waits for a new phone because somebody pressed the button.
-    pairing_until: Option<tokio::time::Instant>,
+    group_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    /// Who may pair and connect.
+    door: SharedDoor,
+    /// Those that are connected but not paired. They may do that while the door is open.
+    #[cfg(target_os = "linux")]
+    strangers: Vec<(Address, Option<String>)>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
     /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
@@ -234,7 +271,10 @@ impl BluetoothSubsystem {
             cmd_rx,
             ws_tx,
             led_tx: None,
-            pairing_until: None,
+            group_tx: None,
+            door: SharedDoor::default(),
+            #[cfg(target_os = "linux")]
+            strangers: Vec::new(),
             latency_target_ms: transport::resolve_latency_target_ms(0),
             #[cfg(target_os = "linux")]
             avrcp_handles: None,
@@ -246,6 +286,11 @@ impl BluetoothSubsystem {
     /// Set the A2DP latency-servo target from config (0 = default).
     pub fn set_latency_target_ms(&mut self, configured: u16) {
         self.latency_target_ms = transport::resolve_latency_target_ms(configured);
+    }
+
+    /// Set where to ask the speaker of the group that takes new phones.
+    pub fn set_group_tx(&mut self, tx: mpsc::Sender<crate::group::GroupCmd>) {
+        self.group_tx = Some(tx);
     }
 
     /// Set the channel to the light at the Bluetooth button.
@@ -266,6 +311,11 @@ impl BluetoothSubsystem {
         phone::plays(self.streaming, says, &phone::SOUND)
     }
 
+    fn waits_for_s(&self) -> u16 {
+        let left = self.door.lock().waits_for(Instant::now());
+        left.map_or(0, |left| left.as_secs_f32().ceil() as u16)
+    }
+
     /// Tell what plays, or what to do so that something plays.
     fn show_playing(&self) {
         let plays = self.plays();
@@ -278,6 +328,7 @@ impl BluetoothSubsystem {
                 _ => None,
             },
             reconnecting: self.reconnecting(),
+            is_open: self.door.lock().is_open(Instant::now()),
             is_playing: plays,
             codec: self.cur_codec,
             has_remote: remote.is_some(),
@@ -317,7 +368,7 @@ impl BluetoothSubsystem {
         if let Some(ref tx) = self.led_tx {
             let light = if connected.is_some() {
                 Light::Connected
-            } else if self.pairing_until.is_some() {
+            } else if self.door.lock().waits_for(Instant::now()).is_some() {
                 Light::Pairing
             } else {
                 Light::Off
@@ -340,6 +391,8 @@ impl BluetoothSubsystem {
             // The advertised name is the group name whenever a mesh name is set.
             meshed: self.mesh_name.is_some(),
             latency_ms,
+            is_open: self.door.lock().is_open(Instant::now()),
+            waits_for: self.waits_for_s(),
         };
         let msg = encore_common::protocol::ServerMsg::BluetoothStatus(status);
         if let Ok(json) = serde_json::to_string(&msg) {
@@ -351,6 +404,9 @@ impl BluetoothSubsystem {
     /// reflects pairings (call after setup and whenever link keys change).
     #[cfg(target_os = "linux")]
     fn refresh_paired(&mut self, mgmt: &mgmt::MgmtSocket) {
+        self.door
+            .lock()
+            .set_paired(mgmt.paired_addrs(), mgmt.is_new());
         self.paired = mgmt
             .paired_addrs()
             .iter()
@@ -411,12 +467,19 @@ impl BluetoothSubsystem {
         }
     }
 
-    /// Set discoverability from the current idle state and mesh permission.
-    /// Discoverable only when idle (state Discoverable) AND allowed — when meshed
-    /// only the coordinator is allowed, so the group shows as one BT device.
-    async fn apply_discoverable(&self, mgmt: &mgmt::MgmtSocket) {
-        let want = self.mesh_discoverable_allowed && matches!(self.state, BtState::Discoverable);
-        mgmt.set_discoverable(want).await;
+    /// Tells the kernel whether new devices can see the speaker and pair with it. While a phone is
+    /// connected, nobody needs to see it.
+    #[cfg(target_os = "linux")]
+    async fn apply_door(&mut self, mgmt: &mgmt::MgmtSocket) {
+        let is_open = self.door.lock().is_open(Instant::now());
+        mgmt.set_pairable(is_open).await;
+        let is_idle = matches!(self.state, BtState::Discoverable);
+        mgmt.set_discoverable(is_open && is_idle).await;
+        if !is_open {
+            for (addr, _) in std::mem::take(&mut self.strangers) {
+                mgmt.disconnect(&addr).await;
+            }
+        }
     }
 }
 
@@ -472,7 +535,9 @@ impl Subsystem for BluetoothSubsystem {
                         l2cap::bdaddr_to_string(&bdaddr)
                     );
                     self.state = BtState::Discoverable;
+                    self.strangers.clear();
                     self.refresh_paired(&mgmt);
+                    self.apply_door(&mgmt).await;
                 }
                 Err(e) => {
                     return Err(e).context("adapter setup failed");
@@ -518,14 +583,21 @@ impl Subsystem for BluetoothSubsystem {
             l2cap::l2cap_bind(avdtp_fd.as_raw_fd(), 25).context("AVDTP: bind PSM 25")?;
             l2cap::l2cap_listen(avdtp_fd.as_raw_fd(), 2).context("AVDTP: listen")?;
 
-            let (avdtp_tx, rx) =
-                avdtp::spawn_avdtp(avdtp_fd, self.plug.sound.clone(), self.latency_target_ms);
+            let (avdtp_tx, rx) = avdtp::spawn_avdtp(
+                avdtp_fd,
+                self.door.clone(),
+                self.plug.sound.clone(),
+                self.latency_target_ms,
+            );
             info!("Bluetooth: AVDTP listening on PSM 25");
 
-            // AVCTP (AVRCP control) on L2CAP PSM 23. Permissive link mode for
-            // now — some sources connect AVRCP without encryption, and the
-            // audio path is independent, so accept whatever connects and log.
+            // AVCTP (AVRCP control) on L2CAP PSM 23, only for paired devices as well.
             let avctp_fd = l2cap::l2cap_socket().context("AVCTP: socket")?;
+            l2cap::l2cap_set_link_mode(
+                avctp_fd.as_raw_fd(),
+                l2cap::L2CAP_LM_AUTH | l2cap::L2CAP_LM_ENCRYPT,
+            )
+            .context("AVCTP: set link mode")?;
             l2cap::l2cap_bind(avctp_fd.as_raw_fd(), avrcp::PSM_AVCTP).context("AVCTP: bind")?;
             l2cap::l2cap_listen(avctp_fd.as_raw_fd(), 2).context("AVCTP: listen")?;
             // AVRCP target: absolute volume -> master volume.
@@ -539,7 +611,7 @@ impl Subsystem for BluetoothSubsystem {
                 vol_registered: avrcp_vol_registered.clone(),
             };
             self.avrcp_handles = Some(handles.clone());
-            avrcp::spawn_avctp(avctp_fd, handles);
+            avrcp::spawn_avctp(avctp_fd, self.door.clone(), handles);
             info!(
                 "Bluetooth: AVCTP target listening on PSM {}",
                 avrcp::PSM_AVCTP
@@ -578,6 +650,7 @@ impl Subsystem for BluetoothSubsystem {
             }
 
             loop {
+                let waits_for = self.door.lock().waits_for(Instant::now());
                 tokio::select! {
                     // Management events (pairing, connect/disconnect, discovery)
                     Ok(event) = mgmt.read_event() => {
@@ -622,7 +695,7 @@ impl Subsystem for BluetoothSubsystem {
                                     // the only disconnect we see, and once state has
                                     // left Connected the mgmt DeviceDisconnected arm
                                     // skips its own set_discoverable(true).
-                                    self.apply_discoverable(&mgmt).await;
+                                    self.apply_door(&mgmt).await;
                                 }
                                 self.report();
                             }
@@ -657,6 +730,7 @@ impl Subsystem for BluetoothSubsystem {
                                 )
                                 .await;
                                 self.refresh_paired(&mgmt);
+                                self.apply_door(&mgmt).await;
                                 self.report();
                             }
                             encore_common::protocol::BtAction::RequestStatus => {
@@ -674,7 +748,9 @@ impl Subsystem for BluetoothSubsystem {
                                 // which is why headphones do exactly this.
                                 if self.streaming || self.cur_codec.is_some() {
                                     info!("Bluetooth: Connect ignored (already streaming)");
-                                } else if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr) {
+                                } else if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr)
+                                    .filter(|a| self.door.lock().is_paired(a))
+                                {
                                     info!("Bluetooth: sink-initiated connect -> {}", addr);
                                     avdtp::spawn_initiator(
                                         bdaddr,
@@ -683,8 +759,18 @@ impl Subsystem for BluetoothSubsystem {
                                         self.latency_target_ms,
                                     );
                                 } else {
-                                    warn!("Bluetooth: Connect with bad addr '{}'", addr);
+                                    warn!("Bluetooth: Connect to a device that isn't paired");
                                 }
+                            }
+                            encore_common::protocol::BtAction::Pair { addr } => {
+                                // Whoever picks a device in the dashboard says that it may come.
+                                if self.wait_for_phone(&mgmt).await {
+                                    mgmt.handle_action(
+                                        encore_common::protocol::BtAction::Pair { addr },
+                                    )
+                                    .await;
+                                }
+                                self.report();
                             }
                             other => {
                                 mgmt.handle_action(other).await;
@@ -727,13 +813,14 @@ impl Subsystem for BluetoothSubsystem {
                         let discoverable_changed =
                             self.mesh_discoverable_allowed != signal.discoverable;
                         self.mesh_discoverable_allowed = signal.discoverable;
+                        self.door.lock().set_elsewhere(!signal.discoverable);
                         self.apply_bt_name(&mgmt).await;
                         // Reflect a coordinator change immediately (a node that
                         // just became a meshed non-coordinator hides now), but only
                         // on an actual flip — this signal arrives on every status
                         // broadcast, so don't re-issue set_discoverable each time.
                         if discoverable_changed {
-                            self.apply_discoverable(&mgmt).await;
+                            self.apply_door(&mgmt).await;
                         }
                     }
 
@@ -767,6 +854,16 @@ impl Subsystem for BluetoothSubsystem {
                     // A paused source may fall silent, or begin a game
                     _ = look.tick(), if self.streaming => self.show_playing(),
 
+                    // The time for a new phone is over.
+                    () = tokio::time::sleep(waits_for.unwrap_or_default()), if waits_for.is_some() => {
+                        if self.door.lock().waits_for(Instant::now()).is_none() {
+                            info!("Bluetooth: no new phone came, no longer waiting");
+                            self.door.lock().stop_waiting();
+                            self.apply_door(&mgmt).await;
+                            self.report();
+                        }
+                    }
+
                     // Health heartbeat
                     _ = ticker.tick() => {
                         let now = std::time::SystemTime::now()
@@ -774,13 +871,6 @@ impl Subsystem for BluetoothSubsystem {
                             .unwrap_or_default()
                             .as_secs();
                         ctx.health.beat(now);
-                        if self
-                            .pairing_until
-                            .is_some_and(|end| end <= tokio::time::Instant::now())
-                        {
-                            info!("Bluetooth: no new phone came, no longer waiting");
-                            self.pairing_until = None;
-                        }
                         // Rebroadcast BT status so dashboards that connected
                         // mid-stream pick up the live codec/playing state.
                         self.report();
@@ -892,65 +982,101 @@ impl BluetoothSubsystem {
 
     /// The Bluetooth button: wait for a new phone, or stop waiting.
     async fn toggle_pairing(&mut self, mgmt: &mgmt::MgmtSocket) {
-        if self.pairing_until.take().is_some() {
+        if self.door.lock().waits_for(Instant::now()).is_some() {
             info!("Bluetooth: no longer waiting for a new phone");
+            self.door.lock().stop_waiting();
+            self.apply_door(mgmt).await;
             return;
         }
-        if !self.mesh_discoverable_allowed {
-            info!("Bluetooth: phones pair with the speaker that leads the group");
-            return;
+        if !self.wait_for_phone(mgmt).await {
+            info!("Bluetooth: another speaker of the group takes new phones");
+            if let Some(tx) = &self.group_tx {
+                let _ = tx.try_send(crate::group::GroupCmd::WaitForPhone);
+            }
+        }
+    }
+
+    /// Returns whether this speaker takes new phones at all.
+    async fn wait_for_phone(&mut self, mgmt: &mgmt::MgmtSocket) -> bool {
+        // Only one phone can be connected, so the current one makes room.
+        let connected = match &self.state {
+            BtState::Connected { address, .. } => l2cap::string_to_bdaddr(address),
+            _ => None,
+        };
+        if !self.door.lock().wait(connected, Instant::now()) {
+            return false;
         }
         info!("Bluetooth: waiting for a new phone");
-        self.pairing_until = Some(tokio::time::Instant::now() + PAIRING_TIME);
         self.auto_reconnect_retries = 0;
-        // Only one phone can be connected, so the current one makes room.
-        if let BtState::Connected { address, .. } = &self.state {
-            mgmt.handle_action(encore_common::protocol::BtAction::Disconnect {
-                addr: address.clone(),
-            })
-            .await;
+        if let Some(phone) = connected {
+            mgmt.disconnect(&phone).await;
         }
-        self.apply_discoverable(mgmt).await;
+        self.apply_door(mgmt).await;
+        true
+    }
+
+    /// A paired phone has connected, or a new one has just been paired.
+    async fn phone_is_here(
+        &mut self,
+        mgmt: &mgmt::MgmtSocket,
+        addr: Address,
+        name: Option<String>,
+    ) {
+        let addr_str = l2cap::bdaddr_to_string(&addr);
+        // Prefer the EIR name; if the source didn't send one, fall back to
+        // a name we learned on a past connection, then to "Unknown".
+        let name_str = name
+            .filter(|n| !n.is_empty())
+            .or_else(|| self.paired_names.get(&addr_str).cloned())
+            .unwrap_or_else(|| "Unknown".to_string());
+        info!("Bluetooth: CONNECTED: {} ({})", name_str, addr_str);
+
+        self.state = BtState::Connected {
+            name: name_str.clone(),
+            address: addr_str.clone(),
+        };
+        // Remember the friendly name so the paired list can show it
+        // later (link keys store only the address).
+        if self.remember_name(&addr_str, &name_str) {
+            self.refresh_paired(mgmt);
+        }
+        save_last_device(&addr_str);
+        // Connected — stop any pending boot auto-reconnect retries.
+        self.auto_reconnect_retries = 0;
+        // Whoever was waited for is here, or somebody has made up their mind. This also hides the
+        // speaker.
+        self.door.lock().stop_waiting();
+        self.apply_door(mgmt).await;
+        self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceConnected {
+            name: name_str,
+            addr: addr_str,
+        });
+        self.report();
     }
 
     /// Process a management event.
     async fn handle_mgmt_event(&mut self, mgmt: &mut mgmt::MgmtSocket, event: mgmt::MgmtEvent) {
         match event {
             mgmt::MgmtEvent::DeviceConnected { addr, name, .. } => {
-                let addr_str = l2cap::bdaddr_to_string(&addr);
-                // Prefer the EIR name; if the source didn't send one, fall back to
-                // a name we learned on a past connection, then to "Unknown".
-                let name_str = name
-                    .filter(|n| !n.is_empty())
-                    .or_else(|| self.paired_names.get(&addr_str).cloned())
-                    .unwrap_or_else(|| "Unknown".to_string());
-                info!("Bluetooth: CONNECTED: {} ({})", name_str, addr_str);
-
-                self.pairing_until = None;
-                self.state = BtState::Connected {
-                    name: name_str.clone(),
-                    address: addr_str.clone(),
-                };
-                // Remember the friendly name so the paired list can show it
-                // later (link keys store only the address).
-                if self.remember_name(&addr_str, &name_str) {
-                    self.refresh_paired(mgmt);
+                let verdict = self.door.lock().judge(&addr, Instant::now());
+                match verdict {
+                    Verdict::Welcome => self.phone_is_here(mgmt, addr, name).await,
+                    Verdict::MayPair if self.strangers.len() < MOST_STRANGERS => {
+                        self.strangers.retain(|(a, _)| *a != addr);
+                        self.strangers.push((addr, name));
+                    }
+                    _ => {
+                        // Anyone nearby can cause this, so it doesn't belong in the log.
+                        debug!("Bluetooth: {} has to go", l2cap::bdaddr_to_string(&addr));
+                        mgmt.disconnect(&addr).await;
+                    }
                 }
-                save_last_device(&addr_str);
-                // Connected — stop any pending boot auto-reconnect retries.
-                self.auto_reconnect_retries = 0;
-                // Hide from new-device scans while in use (paired devices can
-                // still reconnect — connectable stays on).
-                mgmt.set_discoverable(false).await;
-                self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceConnected {
-                    name: name_str,
-                    addr: addr_str,
-                });
-                self.report();
             }
             mgmt::MgmtEvent::DeviceDisconnected { addr, .. } => {
+                self.strangers.retain(|(a, _)| *a != addr);
                 let addr_str = l2cap::bdaddr_to_string(&addr);
-                if let BtState::Connected { .. } = &self.state {
+                let is_phone = |s: &BtState| matches!(s, BtState::Connected { address, .. } if *address == addr_str);
+                if is_phone(&self.state) {
                     info!("Bluetooth: DISCONNECTED: {}", addr_str);
                     self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceDisconnected {
                         addr: addr_str,
@@ -961,26 +1087,41 @@ impl BluetoothSubsystem {
                     self.set_streaming(false);
                     // Advertise again now that we're free (unless a meshed
                     // non-coordinator, which stays hidden).
-                    self.apply_discoverable(mgmt).await;
+                    self.apply_door(mgmt).await;
                     self.report();
                 }
             }
-            mgmt::MgmtEvent::NewLinkKey { .. } => {
+            mgmt::MgmtEvent::NewLinkKey {
+                addr, store_hint, ..
+            } => {
+                let will_be_kept = store_hint != 0;
+                let takes = |d: &Door| d.takes_key(&addr, will_be_kept, Instant::now());
+                if !takes(&self.door.lock()) {
+                    debug!("Bluetooth: {} may not pair", l2cap::bdaddr_to_string(&addr));
+                    self.strangers.retain(|(a, _)| *a != addr);
+                    mgmt.refuse_key(&addr).await;
+                    return;
+                }
                 mgmt.handle_new_link_key(&event);
                 self.refresh_paired(mgmt);
+                let stranger = self.strangers.iter().position(|(a, _)| *a == addr);
+                if let Some(i) = stranger {
+                    let (addr, name) = self.strangers.remove(i);
+                    self.phone_is_here(mgmt, addr, name).await;
+                }
                 self.report();
             }
             mgmt::MgmtEvent::UserConfirmRequest {
-                addr,
-                addr_type,
-                value,
+                addr, addr_type, ..
             } => {
-                info!(
-                    "Bluetooth: auto-confirm pairing {} (value={})",
-                    l2cap::bdaddr_to_string(&addr),
-                    value
+                let verdict = self.door.lock().judge(&addr, Instant::now());
+                let is_open = self.door.lock().is_open(Instant::now());
+                let yes = is_open && verdict != Verdict::SendAway;
+                debug!(
+                    "Bluetooth: pairing with {}: {yes}",
+                    l2cap::bdaddr_to_string(&addr)
                 );
-                if let Err(e) = mgmt.auto_confirm(&addr, addr_type).await {
+                if let Err(e) = mgmt.confirm(&addr, addr_type, yes).await {
                     warn!("Bluetooth: confirm reply failed: {}", e);
                 }
             }
@@ -1025,6 +1166,12 @@ impl BluetoothSubsystem {
                             );
                         }
                     }
+                } else if status != 0
+                    && [mgmt::MGMT_OP_SET_PAIRABLE, mgmt::MGMT_OP_SET_DISCOVERABLE]
+                        .contains(&opcode)
+                {
+                    // Keys and connections are checked all the same.
+                    warn!("Bluetooth: the kernel refused to open or close (status=0x{status:02x})");
                 } else if status != 0 {
                     debug!(
                         "Bluetooth: cmd 0x{:04x} completed with status=0x{:02x}",

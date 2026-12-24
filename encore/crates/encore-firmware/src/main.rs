@@ -558,6 +558,7 @@ async fn main() -> anyhow::Result<()> {
             group_sub.set_following_tx(following_tx);
             // BT mesh: the group tells the BT subsystem the mesh name to advertise.
             group_sub.set_bt_name_tx(bt_mesh_tx);
+            group_sub.set_bt_cmd_tx(bt_cmd_tx.clone());
             spotify_zone = group_sub.zone();
             mgr.start(Box::new(group_sub));
         }
@@ -587,6 +588,7 @@ async fn main() -> anyhow::Result<()> {
                     ws_tx.clone(),
                 );
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
+                bt_sub.set_group_tx(group_cmd_tx.clone());
                 if let Some(ref tx) = led_tx {
                     bt_sub.set_led_tx(tx.clone());
                 }

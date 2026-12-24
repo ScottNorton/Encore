@@ -155,6 +155,23 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 2. The MCU communicates over I2C at address 0x36
 3. Reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH)
 
+### A phone doesn't find the speaker over Bluetooth
+
+New phones can only see the speaker for two minutes after somebody has pressed its Bluetooth button,
+or **Pair a new phone** on the Bluetooth page. The light at the button blinks slowly meanwhile. Only a
+speaker that no phone has ever been paired with is always visible.
+
+- **The phone was paired before, but has forgotten the speaker.** Then it counts as a new one. Press
+  the button and pair it again.
+- **The speaker has forgotten the phone**, for example after a factory reset. Remove the speaker from
+  the phone's list, press the button, and pair it again.
+- **Another phone is connected.** Pressing the button sends it away for these two minutes.
+- **The speaker is part of a group that shows up as one device.** Only one speaker of it takes new
+  phones. It blinks, whichever button you have pressed.
+
+This is on purpose. A speaker has no screen to compare a number on, so without the button, anyone in
+range could pair and play.
+
 ### Spotify Connect not appearing
 
 The Stage in the dashboard says how far Spotify is, and what to do if something is wrong.
@@ -248,8 +265,8 @@ mode and present the setup wizard when you connect to the `Invoke-XXXX` access p
 ```bash
 ssh root@encore.local
 
-# Clear Encore config
-rm -f /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+# Clear Encore config, and forget all paired phones
+rm -f /lsync/encore/bt_keys /lsync/encore/bt_names /lsync/encore/bt_last /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
 rm -rf /lsync/encore/crashes
 
 # Clear saved WiFi networks from wpa_supplicant

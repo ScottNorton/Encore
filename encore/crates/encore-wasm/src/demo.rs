@@ -168,7 +168,7 @@ fn pairing() -> Playing {
     say(
         "Play from your phone",
         "Choose \u{201c}Kitchen\u{201d} in the Bluetooth settings of your phone or computer.",
-        &[("Paired devices", Press::OpenPage)],
+        &[("Bluetooth page", Press::OpenPage)],
     )
 }
 

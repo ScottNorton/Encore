@@ -7,6 +7,7 @@
 pub mod avdtp;
 pub mod avrcp;
 pub mod config;
+pub mod door;
 pub mod dsp;
 pub mod protocol;
 pub mod sdp;

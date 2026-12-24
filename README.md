@@ -81,6 +81,10 @@ everything else. Nothing but your login is written to the flash, so it doesn't w
 Stream from any Bluetooth device. Encore supports aptX HD, aptX, and SBC. The Bluetooth stack
 talks to the kernel directly over raw HCI/L2CAP sockets, with no BlueZ daemon on the device.
 
+The first phone can pair right away. After that, **press the Bluetooth button** on the speaker, or
+**Pair a new phone** on the Bluetooth page, and new phones can find the speaker for two minutes. At
+all other times they can't see it or connect to it. Paired phones connect whenever you like.
+
 ### Web Dashboard
 
 A single-page app compiled to WebAssembly, embedded in the firmware binary, and served from

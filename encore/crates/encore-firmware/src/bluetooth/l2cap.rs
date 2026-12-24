@@ -137,6 +137,8 @@ pub fn l2cap_bind(fd: RawFd, psm: u16) -> io::Result<()> {
 /// from a dedicated thread; paging an absent device can take ~5–10 s.
 pub fn l2cap_connect(bdaddr: &[u8; 6], psm: u16) -> io::Result<OwnedFd> {
     let fd = l2cap_socket()?;
+    // Whoever answers has to prove that it is the paired device, and not just one with its address.
+    l2cap_set_link_mode(fd.as_raw_fd(), L2CAP_LM_AUTH | L2CAP_LM_ENCRYPT)?;
     let mut addr = SockaddrL2::new(psm);
     addr.l2_bdaddr = *bdaddr;
     let ret = unsafe {

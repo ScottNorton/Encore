@@ -701,6 +701,10 @@ pub async fn factory_reset_handler(
     state.services.settings.erase();
 
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
+    // Nor may the last owner's phones connect any more.
+    for file in crate::bluetooth::FILES {
+        let _ = std::fs::remove_file(file);
+    }
     let _ = Command::new("sync").output();
 
     tokio::spawn(async {

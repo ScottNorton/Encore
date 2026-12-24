@@ -1,7 +1,7 @@
 //! Bluetooth page — connection status, paired devices, scanner.
 
 use crate::dom;
-use encore_common::protocol::{BtAction, BtConnectedDevice, BtEvent, ClientMsg};
+use encore_common::protocol::{BtAction, BtConnectedDevice, BtEvent, BtStatus, ClientMsg};
 use wasm_bindgen::JsCast;
 
 /// Friendly label for a group role string.
@@ -93,6 +93,15 @@ pub fn render(container: &web_sys::Element) {
     dom::set_class(&paired_card, "card");
     let paired_title = dom::el("div", "card-title", Some("Paired Devices"));
     dom::append(&paired_card, &paired_title);
+    let pair_btn = dom::el("button", "btn btn-primary w-full", Some(PAIR));
+    pair_btn.set_id("bt-pair");
+    dom::on_click(&pair_btn, || {
+        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::TogglePairing));
+    });
+    dom::append(&paired_card, &pair_btn);
+    let pair_hint = dom::el("p", "text-muted text-sm mb-12", None);
+    pair_hint.set_id("bt-pair-hint");
+    dom::append(&paired_card, &pair_hint);
     let paired_list = dom::create_div();
     paired_list.set_id("bt-paired");
     dom::append(&paired_card, &paired_list);
@@ -180,9 +189,40 @@ fn update_name() {
     });
 }
 
+const PAIR: &str = "Pair a new phone";
+
+/// What the button says, and what the line below it does.
+fn pairing_text(status: &BtStatus) -> (String, String) {
+    let name = &status.name;
+    let find = format!("Choose \u{201c}{name}\u{201d} in the Bluetooth settings of the phone now.");
+    if status.waits_for > 0 {
+        let button = format!("Stop waiting ({} s)", status.waits_for);
+        return (button, find);
+    }
+    let hint = if status.is_open {
+        format!("No phone has been paired yet, so any phone nearby can do that. {find}")
+    } else {
+        "New phones can only see this speaker for two minutes after this, or after a press on its \
+         Bluetooth button. A phone that has forgotten the speaker is a new one, too. All others \
+         connect as always."
+            .into()
+    };
+    (PAIR.into(), hint)
+}
+
 /// The lists are built again each time, so this only runs for messages that change them.
 pub fn update() {
     update_name();
+    crate::state::with(|s| {
+        if let Some(status) = &s.bt_status {
+            let (button, hint) = pairing_text(status);
+            for (id, text) in [("bt-pair", button), ("bt-pair-hint", hint)] {
+                if let Some(el) = dom::get_el(id) {
+                    dom::set_text(&el, &text);
+                }
+            }
+        }
+    });
     crate::state::with(|s| {
         // ── Group activity: show how playback is spread across speakers ──
         if let Some(el) = dom::get_el("bt-group") {
@@ -494,4 +534,30 @@ pub fn update() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_says_when_new_phones_can_come() {
+        let status = |is_open, waits_for| BtStatus {
+            connected: None,
+            playing: false,
+            paired: vec![],
+            name: "Kitchen".into(),
+            reconnecting: None,
+            meshed: false,
+            latency_ms: 0,
+            is_open,
+            waits_for,
+        };
+        let (button, hint) = pairing_text(&status(false, 0));
+        assert!(button == PAIR && hint.contains("forgotten"));
+        let (button, hint) = pairing_text(&status(true, 90));
+        assert!(button.contains("90") && hint.contains("Kitchen"));
+        let (button, hint) = pairing_text(&status(true, 0));
+        assert!(button == PAIR && hint.contains("any phone nearby"));
+    }
 }

@@ -359,6 +359,12 @@ pub struct BtStatus {
     /// servo holds this near its target. 0 when idle.
     #[serde(default)]
     pub latency_ms: u16,
+    /// Whether new phones can pair. At other times they can't see the speaker.
+    #[serde(default)]
+    pub is_open: bool,
+    /// How many more seconds the speaker waits for a new phone. 0 if it doesn't.
+    #[serde(default)]
+    pub waits_for: u16,
 }
 
 /// Network state

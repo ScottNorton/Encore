@@ -14,10 +14,10 @@
 
 pub use encore_common::avdtp::*;
 
-use super::l2cap;
 use super::transport;
 use super::transport::ReaderHandle;
 use super::A2dpCodec;
+use super::{l2cap, SharedDoor};
 use crate::audio::mixer::MixerSlot;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::Ordering;
@@ -68,6 +68,7 @@ pub enum AvdtpEvent {
 /// same events) and the receiver for the main BT event loop.
 pub fn spawn_avdtp(
     listener: OwnedFd,
+    door: SharedDoor,
     slot: Arc<MixerSlot>,
     latency_target_ms: u32,
 ) -> (mpsc::Sender<AvdtpEvent>, mpsc::Receiver<AvdtpEvent>) {
@@ -78,7 +79,7 @@ pub fn spawn_avdtp(
         .name("bt-avdtp".into())
         .spawn(move || {
             info!("AVDTP: listening on PSM 25");
-            avdtp_loop(listener, slot, loop_tx, latency_target_ms);
+            avdtp_loop(listener, door, slot, loop_tx, latency_target_ms);
             info!("AVDTP: accept loop exited");
         })
         .expect("failed to spawn AVDTP thread");
@@ -97,6 +98,7 @@ pub fn spawn_avdtp(
 #[allow(unused_assignments, unused_variables, clippy::while_let_loop)]
 fn avdtp_loop(
     listener: OwnedFd,
+    door: SharedDoor,
     slot: Arc<MixerSlot>,
     tx: mpsc::Sender<AvdtpEvent>,
     latency_target_ms: u32,
@@ -126,6 +128,9 @@ fn avdtp_loop(
             }
         };
 
+        if !door.lets_in(&remote_addr) {
+            continue; // which hangs up
+        }
         info!(
             "AVDTP: signaling connection from {}",
             l2cap::bdaddr_to_string(&remote_addr)

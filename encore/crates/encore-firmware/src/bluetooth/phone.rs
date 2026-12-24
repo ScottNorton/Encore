@@ -68,6 +68,8 @@ pub struct Phone {
     pub name: Option<String>,
     /// It was connected before, and the speaker is trying to reach it again.
     pub reconnecting: Option<String>,
+    /// New phones can see the speaker.
+    pub is_open: bool,
     pub is_playing: bool,
     pub codec: Option<A2dpCodec>,
     /// It takes orders and tells what it plays.
@@ -129,12 +131,16 @@ impl Phone {
                 &*format!("Looking for {phone}"),
                 "It was connected last. You can also connect another device.",
             ),
+            (None, None) if !self.is_open => (
+                "Play from your phone",
+                "A phone that knows this speaker can connect. For a new one, press the Bluetooth button on the speaker, or open the Bluetooth page.",
+            ),
             (None, None) => (
                 "Play from your phone",
                 &*format!("Choose \u{201c}{speaker}\u{201d} in the Bluetooth settings of your phone or computer."),
             ),
         };
-        Prompt::new(title, text, &[("Paired devices", Press::OpenPage)])
+        Prompt::new(title, text, &[("Bluetooth page", Press::OpenPage)])
     }
 }
 
@@ -164,6 +170,8 @@ mod tests {
     #[test]
     fn a_phone_from_connecting_to_playing() {
         let mut phone = Phone::default();
+        assert!(phone.describe("Kitchen").prompt.text.contains("button"));
+        phone.is_open = true;
         let title = |p: &Phone| p.describe("Kitchen").prompt.title;
         assert_eq!(title(&phone), "Play from your phone");
         assert!(phone

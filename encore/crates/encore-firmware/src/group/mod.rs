@@ -41,6 +41,8 @@ const HOME_ASSISTANT: &str = "home-assistant";
 /// Commands sent to the GroupSubsystem from other subsystems.
 #[derive(Debug)]
 pub enum GroupCmd {
+    /// Somebody wants to pair a new phone, but another speaker of the group takes those.
+    WaitForPhone,
     /// A local audio source started producing audio.
     LocalAudioStarted { source: String },
     /// A local audio source stopped producing audio.
@@ -111,6 +113,9 @@ pub enum GroupRole {
     /// This speaker is receiving audio from the leader.
     Follower,
 }
+
+/// What a speaker says to the one that takes new phones for the group, in place of a button.
+const WAIT_FOR_PHONE: &str = "pair";
 
 /// Group → Bluetooth advertising signal.
 pub struct BtMeshSignal {
@@ -205,6 +210,7 @@ pub struct GroupSubsystem {
     /// mesh is on (so the group looks like one BT device), `None` to revert to
     /// the speaker's own name.
     bt_name_tx: Option<mpsc::Sender<BtMeshSignal>>,
+    bt_cmd_tx: Option<mpsc::Sender<encore_common::protocol::BtAction>>,
     /// Whether the group looks like one Bluetooth device.
     mesh: watch::Receiver<bool>,
 }
@@ -253,12 +259,24 @@ impl GroupSubsystem {
             discovery_rx: None,
             zone: watch::Sender::default(),
             bt_name_tx: None,
+            bt_cmd_tx: None,
         }
     }
 
     /// Set the channel that tells the BT subsystem the mesh name.
     pub fn set_bt_name_tx(&mut self, tx: mpsc::Sender<BtMeshSignal>) {
         self.bt_name_tx = Some(tx);
+    }
+
+    /// Set where to ask for a new phone on behalf of another speaker.
+    pub fn set_bt_cmd_tx(&mut self, tx: mpsc::Sender<encore_common::protocol::BtAction>) {
+        self.bt_cmd_tx = Some(tx);
+    }
+
+    fn wait_for_phone(&self) {
+        if let Some(tx) = &self.bt_cmd_tx {
+            let _ = tx.try_send(encore_common::protocol::BtAction::TogglePairing);
+        }
     }
 
     /// Set where to say whether this speaker follows another one.
@@ -1147,6 +1165,13 @@ impl Subsystem for GroupSubsystem {
                                     }
                                 }
                                 GroupPacket::PlayPause { source, action } => {
+                                    if action == WAIT_FOR_PHONE {
+                                        // Bluetooth knows whether this speaker takes phones. If
+                                        // not, it asks the one that does, which has a lower ID.
+                                        info!("Group: {} wants to pair a new phone", peer_id);
+                                        self.wait_for_phone();
+                                        continue;
+                                    }
                                     // Only the leader handles play/pause from followers
                                     if role == GroupRole::Leader {
                                         let from = match source.as_str() {
@@ -1338,6 +1363,16 @@ impl Subsystem for GroupSubsystem {
                             } else if let Some(desk) = &self.desk {
                                 // The leader has just gone, so it is up to this speaker.
                                 desk.asked_by_follower(&self.peer_id, word, from);
+                            }
+                        }
+                        GroupCmd::WaitForPhone => {
+                            let others = peers.keys().map(String::as_str);
+                            let coordinator = election::choose_coordinator(&self.peer_id, others);
+                            if coordinator != self.peer_id {
+                                peer_mgr.send_to(&coordinator, &GroupPacket::PlayPause {
+                                    source: "group".into(),
+                                    action: WAIT_FOR_PHONE.into(),
+                                });
                             }
                         }
                         GroupCmd::SetPartyMode(enabled) => {

@@ -14,6 +14,7 @@ mod crashlog;
 #[cfg(target_os = "linux")]
 mod debug;
 mod debugger;
+mod entrance;
 mod group;
 mod home;
 #[cfg(target_os = "linux")]

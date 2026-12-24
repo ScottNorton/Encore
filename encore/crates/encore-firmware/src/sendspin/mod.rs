@@ -28,11 +28,13 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+use crate::entrance::{is_welcome, Entrance, Refusals};
 use crate::plugin::card::{Card, Field, Kind, Power};
 use crate::plugin::quota::Quota;
 use crate::plugin::settings::SettingsFile;
 use crate::plugin::turns::Manners;
 use crate::plugin::{Plug, Plugin, Stop};
+use crate::tickets::Tickets;
 use anyhow::{Context, Result};
 use encore_common::config::{EncoreConfigFile, SendspinConfig};
 use encore_common::service::tidy;
@@ -190,14 +192,20 @@ impl Plugin for Sendspin {
 
     async fn run(&mut self, stop: &mut Stop) -> Result<()> {
         let identity = Arc::new(Identity::load_or_create(&self.key)?);
+        let refusals = Refusals::new(&LOG);
         loop {
             let settings = self.settings.borrow_and_update().clone();
             let listener = listen(settings.config.port)?;
             let port = listener.local_addr()?.port();
             info!("Sendspin: listening on port {port}");
             let _sign = Sign::put_up(&self.announce, &settings.name, port);
+            // A ticket is gone as soon as its connection is.
+            let tickets = Tickets::new(host::MOST_FROM_ONE_ADDRESS, usize::MAX);
+            let mut entrance = Entrance::new(listener, is_welcome, tickets, refusals.clone());
             let host = Host::new(self, settings);
-            if host.serve(&listener, &identity, stop).await == GoodbyeReason::Shutdown {
+            if host.serve(&mut entrance, &refusals, &identity, stop).await
+                == GoodbyeReason::Shutdown
+            {
                 return Ok(());
             }
         }

@@ -5,18 +5,17 @@ use super::noise::Identity;
 use super::protocol::*;
 use super::session::{Candidate, End, Session};
 use super::{player, Sendspin, Settings, LOG};
+use crate::entrance::{Entrance, Guest, Refusals};
 use crate::plugin::Stop;
-use crate::tickets::{Ticket, Tickets};
+use crate::tickets::Ticket;
 use anyhow::{bail, Result};
 use encore_common::service::{tidy, Playing, Press, Prompt};
 use std::future::Future;
-use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::task::{spawn_blocking, JoinHandle, JoinSet};
-use tokio::time::{sleep, sleep_until, timeout, Instant};
+use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
 
 /// How many servers may be on their way in or out at the same time.
@@ -57,8 +56,6 @@ pub struct Host<'a> {
     settings: Settings,
     /// Servers on their way in or out. Each of them has a connection.
     door: JoinSet<Option<Candidate>>,
-    /// Where all connections come from. A ticket is gone as soon as its connection is.
-    tickets: Tickets,
     session: Option<Session>,
     /// Stays like this for the next server.
     muted: bool,
@@ -78,7 +75,6 @@ impl Host<'_> {
             me,
             settings,
             door: JoinSet::new(),
-            tickets: Tickets::new(MOST_FROM_ONE_ADDRESS, usize::MAX),
             session: None,
             muted: false,
             stored: lasting.clone(),
@@ -91,7 +87,8 @@ impl Host<'_> {
     /// Returns why it is over: `Shutdown`, or `Restart` if the speaker has to be announced anew.
     pub async fn serve(
         mut self,
-        listener: &TcpListener,
+        entrance: &mut Entrance,
+        refusals: &Refusals,
         identity: &Arc<Identity>,
         stop: &mut Stop,
     ) -> GoodbyeReason {
@@ -102,8 +99,9 @@ impl Host<'_> {
             tokio::select! {
                 _ = stop.wait() => break GoodbyeReason::Shutdown,
                 done = step(&mut self.session) => self.check(done),
-                accepted = listener.accept(), if self.door.len() < MOST_AT_DOOR => {
-                    self.open(accepted, identity);
+                guest = entrance.next(), if self.door.len() < MOST_AT_DOOR => {
+                    let (identity, settings) = (identity.clone(), self.settings.clone());
+                    self.door.spawn(meet(guest, refusals.clone(), identity, settings));
                 }
                 Some(server) = self.door.join_next() => {
                     if let Ok(Some(server)) = server {
@@ -139,27 +137,6 @@ impl Host<'_> {
             let _ = storing.await;
         }
         reason
-    }
-
-    /// Someone has connected.
-    fn open(&mut self, accepted: io::Result<(TcpStream, SocketAddr)>, identity: &Arc<Identity>) {
-        match accepted {
-            // Soloist runs on this speaker, too, and has no business here.
-            #[cfg(target_os = "linux")]
-            Ok((_, from)) if !crate::spotify::room::is_welcome(from) => {}
-            Ok((stream, from)) => {
-                if let Some(ticket) = self.tickets.take(from.ip()) {
-                    let (identity, settings) = (identity.clone(), self.settings.clone());
-                    self.door.spawn(meet(stream, ticket, identity, settings));
-                }
-            }
-            // Too many open files, for example. This takes up a place at the door for a moment, so
-            // it doesn't go round in circles.
-            Err(e) => {
-                debug!("Sendspin: can't accept a connection: {e}");
-                self.see_off(sleep(Duration::from_secs(1)));
-            }
-        }
     }
 
     /// Lets a server in that has introduced itself, or sends it away.
@@ -315,18 +292,17 @@ pub fn goes_first(
 
 /// Gets to know a server that has just connected, if it introduces itself in time.
 async fn meet(
-    stream: TcpStream,
-    ticket: Ticket,
+    guest: Guest,
+    refusals: Refusals,
     identity: Arc<Identity>,
     settings: Settings,
 ) -> Option<Candidate> {
-    let introduction = introduce(stream, ticket, identity, &settings);
-    match timeout(INTRODUCTION, introduction).await {
-        Ok(Ok(candidate)) => return Some(candidate),
-        Ok(Err(e)) => debug!("Sendspin: a server didn't get in: {}", End::from(e).why),
-        Err(_) => debug!("Sendspin: a server took too long"),
-    }
-    None
+    let introduction = introduce(guest.stream, guest.ticket, identity, &settings);
+    let server = refusals
+        .meet(guest.address, INTRODUCTION, introduction)
+        .await?;
+    refusals.forget(guest.address);
+    Some(server)
 }
 
 /// From the first byte to what the server wants here.

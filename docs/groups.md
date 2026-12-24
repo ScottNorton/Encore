@@ -138,6 +138,16 @@ This is the only setting synced across speakers. In party mode it also reaches t
 
 Equalizer / custom audio settings are not synchronized.
 
+### Spotify and Bluetooth in a Group
+
+In the Spotify app, a group with at least two connected speakers shows up once, under the
+group's name. The speaker with the smallest peer ID stands for it, and the others don't show
+up. That speaker doesn't have to be the leader.
+
+Bluetooth can do the same. Switch on **Appear as one with the group** under **Settings >
+Services > Bluetooth** on each speaker. It is off by default. The same speaker then takes
+new phones for the whole group.
+
 ---
 
 ## Configuration
@@ -166,8 +176,9 @@ channel = "stereo"
 | `party_mode` | bool     | `false`    | Accept audio streams from leaders in any group, not just your own. |
 
 Changes in the file take effect after a reboot. On the dashboard's Groups page, group
-mode, party mode, the name, and the channel change at once. A new name or channel can
-be lost at the next restart, so set them in the file to keep them.
+mode, party mode, the name, and the channel change at once. They are
+saved as well. Addresses added under **Bootstrap Peers** are saved, too, but only used
+after a restart.
 
 ---
 

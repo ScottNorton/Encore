@@ -373,7 +373,7 @@ needs the AP at the same time, Encore starts it on the same band as the STA conn
 | Property | Value |
 |----------|-------|
 | Standard | Bluetooth v4.1 + Low Energy (BLE) |
-| Profiles | A2DP 1.2, AVRCP 1.3, SPP, HFP, HSP, HOGP |
+| Profiles | A2DP 1.2, AVRCP 1.3, SPP, HFP, HSP, HOGP. Encore itself announces A2DP 1.3 and AVRCP 1.6 |
 | Kernel module | `bt8xxx.ko` (in-tree, Marvell vendor driver) |
 | BT firmware | `sd8887_bt_a2.bin` (258 KB) / `sd8887_bt_a2_new.bin` (181 KB) |
 | Module params | `drv_mode` (bit 0: BT, bit 1: FM, bit 2: NFC), `fw_name`, `bt_mac`, `psmode` |
@@ -383,7 +383,16 @@ The BT radio is confirmed working: `insmod bt8xxx.ko drv_mode=1` creates
 assigned (WiFi MAC +1).
 
 Encore uses raw kernel sockets (HCI management + L2CAP) to control Bluetooth
-directly. A2DP sink with aptX HD, aptX, and SBC codecs is fully functional.
+directly. It offers a phone these codecs, in this order:
+
+| Codec | Sample rates |
+|-------|--------------|
+| aptX HD | 44.1 and 48 kHz |
+| aptX | 44.1 and 48 kHz |
+| SBC, bitpool 2 to 76 | 16, 32, 44.1 and 48 kHz |
+
+With SBC, the rate that each frame states is the one that counts. Everything is converted to the
+mixer's 48 kHz.
 
 ## Watchdog
 

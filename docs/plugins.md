@@ -121,7 +121,8 @@ listed below.
   else fills.
 - **It is silent while another speaker of the group leads** (`plug.following`).
 - **It can fail.** After an error or a panic it goes silent and is started again. If that happens three
-  times, it waits until someone uses its switch. The other services don't notice.
+  times, it waits until someone uses its switch or presses **Restart** on the Health page. The other
+  services don't notice.
 
 Spotify (`spotify/life.rs`) is the example to follow for a service that has a program of its own, and
 Music Assistant (`sendspin/mod.rs`) for one that others connect to. Bluetooth is older than the

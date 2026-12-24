@@ -84,7 +84,7 @@ The Invoke uses a Marvell 88W8887 single-radio combo chip. Common issues:
    ```
    If this fixes the drops, the issue is power management. These settings reset on reboot.
 
-3. **AP band conflict**: The Invoke cannot operate its internal AP and STA (WiFi client) on different frequency bands. If your router is on 5 GHz and the AP is on 2.4 GHz, the driver kills the AP after ~35 seconds. Encore handles this by restarting the AP on the same band as the STA connection.
+3. **AP band conflict**: The Invoke cannot operate its internal AP and STA (WiFi client) on different frequency bands. If your router is on 5 GHz and the AP is on 2.4 GHz, the driver kills the AP after ~35 seconds. Encore avoids this by switching its AP off once WiFi is connected.
 
 4. **5 GHz DFS channels**: Some 5 GHz channels require Dynamic Frequency Selection (DFS) radar avoidance. The Invoke may have issues with DFS channels. Try switching your router to a non-DFS channel (36, 40, 44, 48, 149, 153, 157, 161, 165).
 
@@ -155,6 +155,18 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 1. Check Encore log for MCU I2C errors: `grep -i mcu /lsync/encore/encore.log`
 2. The MCU communicates over I2C at address 0x36
 3. Reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH)
+
+### Bluetooth sound has gaps, or is out of sync with a video
+
+The speaker keeps a small reserve of sound, 100 ms by default, so that short trouble with the radio isn't
+heard. If the reserve runs out, there is one gap, and the sound goes on once the reserve is there again.
+
+- **Gaps:** raise `latency_target_ms` in [the configuration](config-reference.md#bluetooth), for example
+  to `200`, and restart. The log counts the gaps in lines that begin with `BT A2DP`.
+- **A video is ahead of its sound:** lower it, down to `40`.
+
+The speaker plays aptX HD and aptX at 44.1 and 48 kHz, and SBC at 16, 32, 44.1 and 48 kHz. You don't have
+to set anything on the phone for that. Version 0.1 played 48 kHz too slowly.
 
 ### A phone doesn't find the speaker over Bluetooth
 
@@ -372,7 +384,6 @@ portal should open automatically with the setup wizard. If it doesn't, navigate 
 If Encore crashed and entered safe mode, clear the quarantine state:
 
 ```bash
-ssh root@encore.local
 rm -f /lsync/encore/encore.bad /lsync/encore/safe_mode /lsync/encore/disabled
 reboot
 ```
@@ -452,7 +463,7 @@ You can choose per subsystem what happens after a crash:
 
 | Mode | Behavior |
 |------|----------|
-| `production` | Default. A failed subsystem restarts: audio, network, web, and watchdog always, the others up to three times. |
+| `production` | Default. A failed subsystem restarts: audio, network, web, watchdog, and services (which shares the speaker among the music services) always, the others up to three times. |
 | `hold` | Failed subsystems freeze for dashboard inspection instead of restarting. |
 | `trace` | Accepted, but has no function yet. |
 
@@ -500,6 +511,6 @@ when a binary starts and then disappears, since it survives even a watchdog rebo
 | `/tmp/supervisor.log` | Supervisor startup/crash log |
 | `/tmp/auto_wifi_firewall.log` | WiFi connection |
 | `/tmp/start_ap.log` | Access point |
-| `/lsync/data1/logs/boot.log` | Persistent boot log (the one before is `boot.prev.log`) |
+| `/lsync/data1/logs/boot.log` | Boot log, if `S02bootlog` has run (see [architecture.md](architecture.md#boot-sequence)). The one before is `boot.prev.log` |
 | `/lsync/data1/logs/dmesg.log` | Kernel messages at boot (`dmesg-30s.log` and `dmesg-120s.log` are taken later) |
 | `/lsync/usbg_boot.log`, `/lsync/usbg_monitor.log` | USB network gadget |

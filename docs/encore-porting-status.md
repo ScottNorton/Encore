@@ -8,10 +8,9 @@ against Encore's Rust implementation status.
 **Encore source**: `encore/crates/` (Rust workspace), `rootfs/` (overlay)
 
 > **Note (snapshot):** This audit is a point-in-time cross-reference (see the date at the
-> bottom), and so is the scorecard in section 13. Some items listed below as not-yet-ported have since landed in Encore — most
-> notably native microphone capture (`audio/capture.rs`, replacing `arecord`) and DSP event
-> handling (bootup, version, mic mute) in `mcu/dsp.rs`. When a row disagrees with the
-> source tree, trust the source tree.
+> bottom). The rows about Encore were compared with version 0.2 in December 2026. The scorecard in
+> section 13 still has the numbers from the first audit. When a row disagrees with the source
+> tree, trust the source tree.
 
 ---
 
@@ -44,7 +43,7 @@ Encore hooks in at `mount_partition.sh`, replacing Podium and all downstream dae
 | `start_ap.sh` | `/sbin/start_ap.sh` | :red_circle: | — | Shell: hostapd + dnsmasq on p2p0 |
 | `auto_wifi_firewall.sh` | `/sbin/auto_wifi_firewall.sh` | :red_circle: | — | Shell: wpa_cli connect + iptables |
 | `S01firewall` | `/etc/init.d/S01firewall` | :red_circle: | — | Shell: iptables rules (LAN-only inbound) |
-| Boot-time I2C mute | `S00audiomute` | :white_check_mark: | `tools/i2c_mute.c` | Static C binary (9.5 KB), replaces Python3 snippet |
+| Boot-time I2C mute | `mount_partition.sh` | :white_check_mark: | `tools/i2c_mute.c` | Static C binary (9.5 KB), replaces Python3 snippet |
 | `boot_complete.sh` | `/sbin/boot_complete.sh` | :no_entry: | — | Writes marker file; not needed |
 | `unmute_audio.sh` | `/sbin/unmute_audio.sh` | :no_entry: | — | amixer commands; disabled in stock init.rc |
 | `copy_firmware.sh` | `/sbin/copy_firmware.sh` | :no_entry: | — | OTA recovery; disabled |
@@ -103,10 +102,11 @@ DesignWare I2C driver (`i2c-designware-platdrv.c`).
 | Version query (`0x01`) | :white_check_mark: | |
 | LED ring write (39 bytes) | :white_check_mark: | 13 LEDs × 3 RGB |
 | LED acknowledge (`0x23`) | :white_check_mark: | |
-| Heartbeat (`0x24`) | :white_check_mark: | |
+| Heartbeat (`0x24`) | :white_check_mark: | Sent every 30 s, but the MCU ignores it |
 | Device color (`0x25`) | :white_check_mark: | |
 | Status query (`0x26`) | :white_check_mark: | |
-| Volume set (`0x03`) | :white_check_mark: | With sequence toggle |
+| Volume set (`0x03`) | :no_entry: | Not used. Encore draws the volume on the ring itself |
+| Front light and Bluetooth light (`0x09`) | :white_check_mark: | `lights.rs` |
 | Touch press events | :white_check_mark: | Short + long |
 | Volume ring events | :white_check_mark: | Up/down with step count |
 | Bluetooth button events | :white_check_mark: | Short + long |
@@ -127,7 +127,7 @@ Ghidra decompilation of `mcu-interface` (2,624 functions) revealed:
 | Feature | Status | Encore Module | Notes |
 |---------|--------|-------------|-------|
 | SoC register programming | :white_check_mark: | `mcu/dsp.rs` | `/dev/mem` mmap: AVIO_404, AVIO_400, AUDIO_CLK |
-| Firmware upload (SPI) | :white_check_mark: | `mcu/dsp.rs` | 160 KB, bit-reversed, 1 MHz, 4-byte chunks |
+| Firmware upload (SPI) | :white_check_mark: | `mcu/dsp.rs` | 160 KB, bit-reversed, 4-byte chunks |
 | IO Expander DSP reset | :white_check_mark: | `mcu/io_expander.rs` | Toggle bit 0 |
 | Volume command | :white_check_mark: | `mcu/dsp.rs` | Message type 0x0000, data `[0x04, level]` |
 | Mic mute command | :white_check_mark: | `mcu/dsp.rs` | Message type 0x0000, data `[0x09, 0/1]` — decoded via Ghidra |
@@ -137,9 +137,9 @@ Ghidra decompilation of `mcu-interface` (2,624 functions) revealed:
 | DSP firmware internals | :red_circle: | — | ADSP-21489 SHARC ISA; beamforming/AEC/EQ baked into firmware |
 
 ### DSP Firmware (`dsp-img.ldr`)
-- **Size**: 160,768 bytes (157 KB)
+- **Size**: 160,484 bytes (157 KB) in Harman's last firmware
 - **Format**: Custom Libre Wireless `.ldr` loader image, bit-reversed per byte
-- **Upload**: SPI-0 at 1 MHz, 4-byte chunks with pause every 1536 bytes
+- **Upload**: SPI-0 in 4-byte chunks, the first 1536 bytes at 1 MHz and the rest at 58,824 Hz, with a pause every 1536 bytes
 - **Location**: `/usr/share/dsp/dsp-img.ldr` (also checked `/media/usb/`, `/data/test/`)
 
 ### DSP Command Set — FULLY DECODED (Ghidra)
@@ -197,7 +197,7 @@ only controls volume and mic mute. This means Encore is NOT missing any DSP func
 | WM8904 codec init | Kernel driver (wm8904.c) | :white_check_mark: | `audio/subsystem.rs` | Master=90, HP=50, OSR=on |
 | Software mixer | GStreamer / audio-ui | :white_check_mark: | `audio/mixer.rs` | Ring buffer SPSC, lock-free |
 | 44.1→48kHz resampler | GStreamer | :white_check_mark: | `audio/polyphase.rs` | Polyphase filter, flat to 19 kHz |
-| Microphone capture | `arecord` binary | :red_circle: | — | Wyoming uses `arecord -D mic` |
+| Microphone capture | `arecord` binary | :white_check_mark: | `audio/capture.rs` | Direct ioctl, 48 kHz stereo from the DSP, converted to 16 kHz mono |
 | Microphone array / beamforming | DSP firmware | :red_circle: | — | 7-mic array, DSP handles |
 | AEC (echo cancellation) | DSP firmware | :red_circle: | — | DSP firmware handles |
 
@@ -260,7 +260,7 @@ From `vendor/kernel/sound/soc/berlin/marvell-wm8904.c`:
 | `txpwrlimit_cfg_8887.bin` | 8.9 KB | `/lib/firmware/mrvl/` | :red_circle: Required | WiFi TX power limits |
 | `cortana_mcu.bin` | 13 KB | `/usr/share/mcu/` | :red_circle: Unknown | MSP430FR5739 MCU firmware — update protocol decoded |
 | `WlanCalData_ext-LS9*.conf` | 1.7 KB ea | `/lib/firmware/mrvl/` | :red_circle: Required | WiFi calibration data |
-| LED animations (×35) | ~144 KB | `/usr/share/lights/` | :no_entry: Replaceable | Binary animation files; format RE'd |
+| LED animations | 86 KB for the 28 of version 11.1842.0 | `/usr/share/lights/` | :no_entry: Replaceable | Binary animation files; format RE'd. Harman's last firmware only has [eight](mcu-reference.md#animation-files) |
 
 ---
 
@@ -278,7 +278,7 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 | `ifconfig` | Get interface IP | Encore `network/mod.rs` | :white_check_mark: Yes — parse `/proc/net/fib_trie` or netlink |
 | `iptables` | Firewall rules | `S01firewall` | Not needed — the stock binary (`/usr/sbin/iptables`) works |
 | `insmod` | Load kernel modules | Boot scripts | No — need `init_module` syscall |
-| `i2c_mute` | Boot-time I2C mute | `S00audiomute` | :white_check_mark: Static C binary (9.5 KB), runs before Encore starts |
+| `i2c_mute` | Boot-time I2C mute | `mount_partition.sh` | :white_check_mark: Static C binary (9.5 KB), runs before Encore starts |
 | `amixer` | ALSA mixer control | Removed | :white_check_mark: Already replaced by `alsa_ctl.rs` |
 | `aplay` | Audio playback | Removed | :white_check_mark: Already replaced by `pcm.rs` |
 
@@ -304,13 +304,11 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 |-----------|-------|--------|-------------|-------|
 | WiFi client (wpa_supplicant) | Stock binary | :white_check_mark: | `network/wpa.rs` | Unix socket IPC |
 | WiFi state monitoring | `connection-manager` | :white_check_mark: | `network/mod.rs` | Parse `/proc/net/wireless` |
-| WiFi AP mode | `hostapd` + `start_ap.sh` | :red_circle: Shell | Encore relies on boot script |
-| DNS/DHCP (AP mode) | `dnsmasq` | :red_circle: Shell | Boot script handles |
-| Firewall | `iptables` | :red_circle: Missing | `network/firewall.rs` exists but can't run |
-| mDNS (Spotify discovery) | `mdnsd` (stock) | :white_check_mark: | `network/mdns.rs` announces Spotify's player |
-| DNS resolution fix | `auto_wifi_firewall.sh` | :red_circle: Shell | Writes gateway IP to `/etc/resolv.conf` |
-
-**Correction to the table**: the firewall is not missing. `iptables` comes with the stock rootfs, and Encore's rules have been checked on a real speaker.
+| WiFi AP mode | `hostapd` | :white_check_mark: | `network/ap.rs` | Runs the stock `hostapd`. `start_ap.sh` is for safe mode |
+| DNS/DHCP (AP mode) | `dnsmasq` | :white_check_mark: | `network/ap.rs` | Runs the stock `dnsmasq` |
+| Firewall | `iptables` | :white_check_mark: | `network/firewall.rs` | Runs the stock `iptables`. Checked on a real speaker |
+| mDNS (Spotify discovery) | `mdnsd` (stock) | :white_check_mark: | `network/mdns.rs` | Announces the dashboard, groups, Spotify and Music Assistant |
+| DNS resolution fix | `auto_wifi_firewall.sh` | :white_check_mark: | `network/mod.rs` | Writes the gateway and two public servers to `/etc/resolv.conf`. The script does it once at boot, too |
 
 ### USB RNDIS network gadget — :white_check_mark: Working (verified on hardware 2026-06-17)
 
@@ -345,7 +343,7 @@ Stock firmware has an MCU firmware update binary. The update protocol is now kno
    - Payload: `[0x12, ...128 data bytes...]` (129 bytes total)
    - 10ms delay between chunks
 2. **CRC verification**: After all chunks, send command `0x11` with:
-   - `[0x11, size_lo, size_hi, crc_lo, crc_hi]`
+   - `[0x11, size_hi, size_lo, crc_hi, crc_lo, 0x00]` (big-endian)
    - CRC16 computed across entire firmware file (custom polynomial)
 3. **Firmware path**: `/usr/share/mcu/`
 
@@ -364,8 +362,7 @@ sockets directly — no BlueZ daemon needed.
 
 The kernel's `hal_dhub.c` (52 KB) and `dHub.h` (236 KB) reveal the Berlin SoC's
 proprietary DMA engine used for audio transfer. Encore doesn't need to touch this
-directly — the ALSA PCM driver abstracts it — but understanding it would be
-necessary for capture (microphone array) without `arecord`.
+directly: the ALSA PCM driver abstracts it, for playback and for capture.
 
 ### 11d. Audio PLL (`avpll.c` — 24 KB)
 
@@ -440,8 +437,8 @@ Output in `vendor/ghidra_output/`.
 - MCU I2C protocol (6-byte commands, volume sequence toggle)
 
 **New capabilities decoded:**
-- DSP mic mute command (`[0x09, 0/1]`) — implement for privacy button
-- DSP version query (`[0x08]`) — useful for diagnostics
+- DSP mic mute command (`[0x09, 0/1]`) — used by Encore for the mic button
+- DSP version query (`[0x08]`) — used by Encore at boot
 - MCU firmware update protocol (cmd 0x12 data + cmd 0x11 CRC16)
 - DSP GPIO sequence (pins 4, 5, 12, 13, 15) for reset/upload
 - Audio-ui ducking/fading system (soft volumes for alert overlay)
@@ -482,7 +479,7 @@ Output in `vendor/ghidra_output/`.
 
 **Resolved** (no longer needed):
 - ~~I2C 0x10 / 0x64 initialization~~ — 0x10 is a bitmask, 0x64 is unused
-- ~~Full DSP command set~~ — Only 6 commands exist; volume already implemented
+- ~~Full DSP command set~~ — Only 6 commands exist
 - ~~MCU undocumented commands~~ — All commands now documented
 
 **Resolved**:
@@ -554,7 +551,7 @@ User volume (0-100) → ALSA mixer → snd_mixer_selem_set_playback_volume_all()
 ```
 
 ### Encore Equivalent
-Encore's volume path: MCU volume ring event → `AudioCmd::SetVolume` → DAC register write + DSP volume command. The mixer lowers the music while a voice answer plays (`tts_duck_percent`).
+Encore's volume path: MCU volume ring event → `AudioCmd::SetVolume` → DAC register write. The DSP stays at full volume. The mixer lowers the music while a voice answer plays (`tts_duck_percent`), except for Spotify, which pauses.
 
 ---
 

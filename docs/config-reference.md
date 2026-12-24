@@ -7,7 +7,7 @@ You can edit the config in three ways:
 
 1. **Web dashboard** -- most settings are editable from the Settings panel
 2. **SSH** -- `vi /lsync/encore/config.toml` (see [SSH access](troubleshooting.md#ssh-access))
-3. **OTA** -- some settings can be changed via the REST API
+3. **REST API** -- `GET` and `POST /api/config`, see [architecture.md](architecture.md#rest-api)
 
 The file uses [TOML](https://toml.io/) syntax. Every field has a built-in default, so
 you only need to include the settings you want to change. An empty file (or no file at
@@ -25,8 +25,9 @@ They still have your passwords in them, so delete them when you are done. A fact
 deletes them too. Switching a service on or off isn't worth a new file, so that is refused until
 the old one is fixed.
 
-> All subsystem defaults are consistent whether the config section is present or absent.
-> Spotify is enabled by default. To disable it, set `enabled = false` explicitly.
+> A section that is missing has the same defaults as an empty one. Spotify, Bluetooth and the
+> equalizer, which is flat, are on by default. Everything else that has an `enabled` is off.
+> Spotify plays once you have [set it up](spotify.md).
 
 ---
 
@@ -106,6 +107,8 @@ persistent_keepalive = 25
 enabled = false
 group_name = "Home"
 channel = "stereo"
+party_mode = false
+peers = []
 # peer_id is auto-generated on first boot
 
 [sense]
@@ -128,9 +131,11 @@ General device identity.
 
 | Field  | Type   | Default    | Description |
 |--------|--------|------------|-------------|
-| `name` | string | `"Encore"` | Display name shown in Spotify Connect, Bluetooth pairing, mDNS, and the web dashboard. |
+| `name` | string | `"Encore"` | Display name shown in Spotify Connect, Music Assistant, Bluetooth pairing, and the web dashboard. The speaker's address on your network comes from it too: `Living Room` is `living-room.local`, and the default is `encore.local`. |
 
-Changes take effect on reboot, except for Spotify, which takes a new name once the music has stopped.
+Spotify and Music Assistant take a new name once the music has stopped. The address changes at once
+if you save the name under **Settings > System > Advanced**, and the name for Bluetooth if you save it
+on the Bluetooth page. Everything else, and an edit to the file, needs a restart.
 
 ---
 
@@ -144,9 +149,9 @@ the apps change it. Older settings such as `master_volume` and `spotify_volume` 
 |--------------------|------|---------|-------------|
 | `tts_duck_percent` | u8   | `80`    | How much to duck music volume during TTS playback (percent of current volume). |
 | `volume_ring_step` | u8   | `2`     | Volume change per MCU volume ring tick. |
-| `idle_timeout_secs` | u32 | `5`     | Seconds of silence before muting the amp (Active to Idle). |
-| `standby_timeout_secs` | u32 | `60` | Seconds in Idle before DAC standby and mixer park (Idle to Standby). |
-| `dsp_power_gate` | bool | `false` | Power-gate the DSP in Standby. Saves ~500 mW-1W but adds ~3.5s to resume. |
+| `idle_timeout_secs` | u32 | `5`     | Seconds of silence before the speaker counts as idle (Active to Idle). Nothing is switched off yet. |
+| `standby_timeout_secs` | u32 | `60` | Seconds in Idle before Standby. This only switches something off if `dsp_power_gate` is on. |
+| `dsp_power_gate` | bool | `false` | In Standby, mute the DAC and cut the power of the DSP. The next sound then has to wait until the DSP has its firmware again, about 3.5 seconds. |
 | `max_volume_reg` | u8 | `55` | How loud 100% is, as a register value of the DAC. **Lower is louder.** Values below `24` count as `24`. Going below the default can strain the speaker. |
 | `eq_boot_preset` | string or null | *unset* | Sound preset at startup: `"flat"`, `"bass_boost"`, `"vocal_clarity"`, `"warm"`, or `"late_night"`. |
 
@@ -278,10 +283,11 @@ Bluetooth A2DP sink (aptX HD, aptX, SBC). Uses raw kernel sockets.
 |---------------------|------|---------|-------------|
 | `enabled`           | bool | `true`  | Enable Bluetooth A2DP sink. Takes effect after a restart. |
 | `mesh_enabled`      | bool | `false` | Speakers in a [group](groups.md) appear as a single Bluetooth device. Takes effect immediately. |
-| `latency_target_ms` | u16  | `0`     | How far the sound is behind the phone, in milliseconds, from 40 to 400. `0` = 100. This much is kept waiting to ride out small delays of the radio. After a dropout, it can be up to 250 more for a while. If you hear gaps, try more. If videos are out of sync, try less. Takes effect after a restart. |
+| `latency_target_ms` | u16  | `0`     | The reserve: how far the sound is behind the phone, in milliseconds, from 40 to 400. `0` = 100. This much is kept waiting to ride out small delays of the radio. If it runs out, the speaker pauses until it is there again. After a dropout, it can be up to 250 more for a while. If you hear gaps, try more. If videos are out of sync, try less. Takes effect after a restart. |
 
-The speaker can be found while no device is connected. An older setting, `discoverable`, never
-had an effect and is ignored.
+New phones only find the speaker for two minutes after you ask for it. See
+[Bluetooth](troubleshooting.md#a-phone-doesnt-find-the-speaker-over-bluetooth). An older setting,
+`discoverable`, never had an effect and is ignored.
 
 ---
 
@@ -298,8 +304,6 @@ setup instructions.
 | `mqtt_user`     | string or null | *unset*  | MQTT username for authentication. |
 | `mqtt_password` | string or null | *unset*  | MQTT password for authentication. |
 | `speaker_id`    | string or null | *unset*  | Own topics and entities for this speaker, needed when several share a broker. See [home-assistant.md](home-assistant.md#more-than-one-speaker). |
-
-If the file has a `[homeassistant]` section, it must contain `enabled`. The same goes for `[wyoming]`.
 
 Home Assistant changes currently require a reboot.
 
@@ -376,7 +380,8 @@ synchronized audio playback.
 | `party_mode` | bool           | `false`     | Accept audio streams from any group name, not just the configured one. |
 
 Changes in this file take effect after a reboot. On the dashboard's Groups page, group mode,
-party mode, the name, and the channel change at once and are saved.
+party mode, the name, and the channel change at once and are saved. Addresses that you add to `peers`
+there are saved, too, but only used after a restart.
 
 ---
 

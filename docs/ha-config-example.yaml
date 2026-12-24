@@ -4,7 +4,7 @@
 # You do NOT need to add sensors, lights, or buttons manually.
 #
 # This file provides:
-#   1. Example scripts for Spotify playback and the LED ring
+#   1. Example scripts for playback and the LED ring
 #   2. Example automations for common use cases
 #
 # Prerequisites:
@@ -16,7 +16,7 @@
 # ─── Scripts ─────────────────────────────────────────────
 
 script:
-  # Control Spotify on the speaker
+  # Control whatever plays on the speaker
   encore_play:
     alias: "Encore Play"
     sequence:

@@ -9,6 +9,7 @@ End-to-end instructions for building custom Harman Kardon Invoke firmware from s
 - **Rust nightly** — version pinned in `encore/rust-toolchain.toml`
 - **cargo-zigbuild** — ARM cross-compilation
 - **wasm-pack** — compiles the WASM dashboard
+- **Python 3** — packs the libraries for Spotify's player
 - **USB-A to USB Mini-B cable** for initial flashing
 
 ### WSL Setup
@@ -80,7 +81,8 @@ This builds both the WASM web dashboard and the ARM binary:
 
 The binary is statically linked against musl libc — no shared library dependencies on the device.
 
-Output: `build/encore` (stripped, statically linked)
+Output: `build/encore` (stripped, statically linked), and `build/usb_ssh`, a small program for
+[SSH over the USB cable](usb-access.md) that becomes part of the firmware image
 
 ## Step 2b: Build Desktop/Mobile App (Optional)
 
@@ -127,7 +129,7 @@ make firmware
 This runs in WSL and:
 1. Extracts the stock rootfs from 83_IMAGE
 2. Removes Cortana, Microsoft services, and bloat (~45MB stripped)
-3. Copies the rootfs overlay (Encore binary, init scripts, web UI)
+3. Copies the rootfs overlay (init scripts, USB modules) and the programs from `build/`
 4. Builds a new SquashFS (must fit in 84.8MB NAND partition)
 5. Packages it into 83_IMAGE with correct CRC32
 
@@ -198,6 +200,7 @@ make test
 On Linux, `make test-spotify` also tries out the sandbox for Spotify's player, with a stand-in
 for the player. It needs root and asks for it through `sudo`. `make test-sendspin` plays to two
 pretend speakers with the library that Music Assistant is built on, and checks that they are in time.
+`make test-ssh` (Linux, root) tests the SSH password with real mounts.
 
 ### Verify No Credential Leaks
 
@@ -237,9 +240,9 @@ For values only you know are private, such as your own WiFi name, put one patter
 
 Edit files under `rootfs/`. The build script copies the entire overlay tree onto the stock rootfs:
 
-- `rootfs/usr/bin/` — Encore binary, helper scripts
-- `rootfs/etc/init.d/` — Boot-time init scripts (S00, S01, S02)
-- `rootfs/sbin/` — System scripts (WiFi, AP, mount_partition, supervisor)
+- `rootfs/usr/bin/` — `i2c_mute` and the stub for `run-podium.sh`. The build adds `encore` and `usb_ssh`
+- `rootfs/etc/init.d/` — `S01firewall`, which `auto_wifi_firewall.sh` runs, and two more scripts (see [architecture.md](architecture.md#boot-sequence))
+- `rootfs/sbin/` — System scripts (WiFi, AP, mount_partition, supervisor, SSH password, USB)
 
 ### Boot Sequence
 

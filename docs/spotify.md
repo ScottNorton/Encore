@@ -60,7 +60,7 @@ The Stage says what is wrong and has a button for what you can do about it.
 
 If the speaker doesn't show up in the Spotify app, check that the phone is on the same network, and
 that the router doesn't keep devices apart (often called *client isolation* or *guest network*).
-A follower in a [group](groups.md) doesn't show up on purpose: choose the group instead.
+In a [group](groups.md#spotify-and-bluetooth-in-a-group), only one speaker shows up, under the group's name.
 
 The log is on the Logs page, or in `/lsync/encore/encore.log`. It never contains your key or what
 you play.

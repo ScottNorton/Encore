@@ -11,7 +11,7 @@ Run `make` with no arguments to see the target list.
 
 | Target | Environment | Dependencies | Output | Description |
 |--------|-------------|-------------|--------|-------------|
-| `make encore` | Any (Rust, Python) | `wasm` | `build/encore` | WASM dashboard + ARM binary — the main firmware binary. The first run fetches five pinned Debian packages for [Spotify's player](spotify.md#the-libraries); `SKIP_SPOTIFY=1` builds without them, and without Spotify. `RELEASE=1` fails if [Spotify's logo](spotify.md#the-logo) can't be fetched |
+| `make encore` | Any (Rust, Python) | `wasm` | `build/encore`, `build/usb_ssh` | WASM dashboard + ARM binary — the main firmware binary. The first run fetches five pinned Debian packages for [Spotify's player](spotify.md#the-libraries); `SKIP_SPOTIFY=1` builds without them, and without Spotify. `RELEASE=1` fails if [Spotify's logo](spotify.md#the-logo) can't be fetched |
 | `make spotify-logos` | Any (Python) | — | `encore/web/branding/spotify-*.svg` | Fetches Spotify's logo for the dashboard. `make encore` and `make app-dist` do that by themselves |
 | `make wasm` | Any (Rust) | — | `encore/web/pkg/` | WASM dashboard only (via `wasm-pack`) |
 | `make firmware` | Linux/WSL | `encore` | `build/firmware/83_IMAGE`, `build/firmware/rootfs.squashfs` | Full flashable firmware image (extracts stock, merges overlay, packages SquashFS) |
@@ -65,6 +65,7 @@ These targets need kernel and kexec sources that are not in this repository. See
 | `make test-spotify` | Linux, as root through `sudo` | Runs a stand-in for Spotify's player in the real sandbox, from the first key to the last song |
 | `make test-spotify-arm` | Linux with QEMU | The same on emulated 32-bit ARM, with the libraries that ship in the binary |
 | `make test-arm` | Linux with QEMU | The tests in which it matters that numbers have 32 bits on the speaker |
+| `make test-ssh` | Linux, as root through `sudo` | Sets and removes an SSH password with real mounts, in a namespace of its own |
 | `make test-sendspin` | Linux or macOS, with Python 3.12 | Two pretend speakers play in time with the library that Music Assistant is built on |
 
 ### Clean Targets
@@ -96,6 +97,7 @@ All build outputs go to `build/` in the repo root:
 ```
 build/
 ├── encore                  ARM binary (statically linked)
+├── usb_ssh                 SSH over the USB cable, for the firmware image
 ├── firmware/
 │   ├── 83_IMAGE            Full flashable image
 │   └── rootfs.squashfs     OTA-flashable rootfs
@@ -140,11 +142,11 @@ Runs on pull requests to `main`, every Monday at 06:00 UTC, and on manual dispat
 
 | Job | What it runs | Purpose |
 |-----|-------------|---------|
-| **Test** | `make test`, `make test-spotify`, `make test-sendspin`, then `make lint` | Unit tests (host-only), the sandbox for Spotify's player, playing with Music Assistant's library, rustfmt and clippy |
+| **Test** | `make test-ssh`, `make test`, `make test-spotify`, `make test-sendspin`, then `make lint` | The SSH password with real mounts, unit tests (host-only), the sandbox for Spotify's player, playing with Music Assistant's library, rustfmt and clippy |
 | **Spotify on 32-bit ARM** | `make test-spotify-arm`, then `make test-arm` | Proves that the libraries for Spotify's player work on the speaker's kind of processor, and that the sound does with its smaller numbers |
 | **Desktop app** | `make lint-app`, with a placeholder `build/app-dist` | Proves the Tauri app still compiles, clippy-clean |
 | **Build ARM binary** | `make encore` | Verify ARM binary compiles, upload as artifact |
-| **Build firmware image** | Downloads stock image → `build_firmware.sh` | Proves the combined image builds; nothing is uploaded |
+| **Build firmware image** | Downloads stock image → `build_firmware.sh`, then `scripts/test/ssh_in_image.sh` | Proves the combined image builds, and logs in to its SSH server. Nothing is uploaded |
 | **Verify** | `make verify VERIFY_ARGS=--history` | Credential leak + line ending checks |
 | **Dependency audit** | `cargo audit` | Fails on known RUSTSEC vulnerabilities; reviewed exceptions are in `encore/.cargo/audit.toml` |
 

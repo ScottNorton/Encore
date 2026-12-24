@@ -63,6 +63,25 @@ struct AnimationCache {
     files: HashMap<String, Vec<[u8; LED_FRAME_SIZE]>>,
 }
 
+/// The light while the microphone is off.
+const MIC_OFF: &str = "L_301_d_micoff";
+/// What Harman's file shows for it, on all LEDs.
+const MIC_OFF_COLOR: [u8; 3] = [0xB5, 0x03, 0x03];
+
+/// Brightness of the microphone light, the only one that people leave on for hours. After a
+/// long time at Harman's brightness (71 % PWM), a speaker reported touches that nobody made,
+/// probably because the LEDs warm up the touch sensor. That stopped at 35 %.
+const PERSISTENT_BIN_THERMAL_SCALE: f32 = 0.35;
+
+/// Scale every RGB byte in a raw LED frame by `scale` (0.0..=1.0).
+fn scale_bin_frame(frame: &[u8; LED_FRAME_SIZE], scale: f32) -> [u8; LED_FRAME_SIZE] {
+    let mut out = [0u8; LED_FRAME_SIZE];
+    for (dst, &src) in out.iter_mut().zip(frame.iter()) {
+        *dst = scale_byte(src, scale);
+    }
+    out
+}
+
 impl AnimationCache {
     fn load(dir: &Path) -> Self {
         let mut files = HashMap::new();
@@ -105,6 +124,19 @@ impl AnimationCache {
             }
         }
         info!("LED: loaded {} animation files", files.len());
+
+        // keep: a muted microphone must be visible, and Harman's last firmware, which Encore's
+        // images are built from, doesn't have this file. So Encore draws the light itself.
+        let mic_off = files.entry(MIC_OFF.to_string()).or_insert_with(|| {
+            let mut frame = [0u8; LED_FRAME_SIZE];
+            for led in frame.chunks_exact_mut(3) {
+                led.copy_from_slice(&MIC_OFF_COLOR);
+            }
+            vec![frame]
+        });
+        for frame in mic_off {
+            *frame = scale_bin_frame(frame, PERSISTENT_BIN_THERMAL_SCALE);
+        }
         AnimationCache { files }
     }
 
@@ -385,7 +417,12 @@ impl Subsystem for LedSubsystem {
                         }
                         Some(LedCmd::PlayBin { name, repeat }) => {
                             if let Some(frames) = cache.get(&name) {
-                                info!("LED: playing {} ({} frames, repeat={})", name, frames.len(), repeat);
+                                info!(
+                                    "LED: playing {} ({} frames, repeat={})",
+                                    name,
+                                    frames.len(),
+                                    repeat
+                                );
                                 bin_playback = Some(BinPlayer {
                                     frames: frames.clone(),
                                     position: 0,
@@ -936,5 +973,43 @@ mod tests {
         // fade = 0.0 -> completely dark.
         let f_off = render_volume_arc_smooth(50.0, 100, 0.0);
         assert_eq!(f_off, [0u8; LED_FRAME_SIZE]);
+    }
+
+    #[test]
+    fn a_muted_microphone_shows_with_and_without_harmans_file() {
+        let dir = std::env::temp_dir().join(format!("encore-lights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bright = [0xB5, 0x03, 0x03].repeat(LED_COUNT);
+        std::fs::write(dir.join("L_302_d_wifisetup.bin"), &bright).unwrap();
+
+        // Harman's last firmware has no file for it. The light is there, and it is dim.
+        let cache = AnimationCache::load(&dir);
+        let drawn = cache.get(MIC_OFF).unwrap().clone();
+        assert_eq!(drawn.len(), 1);
+        for led in drawn[0].chunks_exact(3) {
+            assert!((40..=64).contains(&led[0]) && led[1] < 5 && led[2] < 5);
+        }
+
+        // An older one has. The light is the same, and nothing else gets dimmer.
+        std::fs::write(dir.join("L_301_d_micoff.bin"), &bright).unwrap();
+        let cache = AnimationCache::load(&dir);
+        assert_eq!(cache.get(MIC_OFF).unwrap(), &drawn);
+        assert_eq!(cache.get("L_302_d_wifisetup").unwrap()[0].to_vec(), bright);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scale_bin_frame_caps_persistent_micoff_brightness() {
+        // Stock L_301_d_micoff uses (0xB5, 0x03, 0x03) across all 13 LEDs.
+        let mut frame = [0u8; LED_FRAME_SIZE];
+        for i in 0..LED_COUNT {
+            frame[i * 3] = 0xB5;
+            frame[i * 3 + 1] = 0x03;
+            frame[i * 3 + 2] = 0x03;
+        }
+        let scaled = scale_bin_frame(&frame, PERSISTENT_BIN_THERMAL_SCALE);
+        assert!(scaled[0] > 0 && scaled[0] <= 64);
+        assert_eq!(scaled[0], scale_byte(0xB5, PERSISTENT_BIN_THERMAL_SCALE));
+        assert_eq!(scaled[1], scale_byte(0x03, PERSISTENT_BIN_THERMAL_SCALE));
     }
 }

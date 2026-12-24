@@ -721,6 +721,14 @@ impl EncoreConfig {
         self.format == Self::FORMAT
     }
 
+    /// The settings as every page gets them. /ws has no login, so passwords and keys stay on the
+    /// speaker. `to_file_merge` keeps the stored ones when a page saves.
+    pub fn for_pages(cfg: &EncoreConfigFile) -> ServerMsg {
+        let mut config = Self::from_file(cfg);
+        config.redact_secrets();
+        ServerMsg::ConfigLoaded(Box::new(config))
+    }
+
     /// Convert from EncoreConfigFile to protocol EncoreConfig
     pub fn from_file(cfg: &EncoreConfigFile) -> Self {
         Self {

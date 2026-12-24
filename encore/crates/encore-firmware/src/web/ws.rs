@@ -8,7 +8,7 @@ use super::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::IntoResponse;
-use encore_common::protocol::ClientMsg;
+use encore_common::protocol::{ClientMsg, EncoreConfig};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
@@ -105,8 +105,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         debug!("WebSocket: client lagged, skipped {} messages", n);
                         // What a service does is only said once. The page would show the wrong
-                        // song until the next one.
-                        for json in state.services.desk.greeting() {
+                        // song until the next one. And it sends all settings back when it saves
+                        // one, which would undo a change that it has missed.
+                        let config = EncoreConfig::for_pages(&state.services.settings.read());
+                        let config = serde_json::to_string(&config).ok();
+                        for json in state.services.desk.greeting().into_iter().chain(config) {
                             if !send(&mut socket, json).await {
                                 break 'connected;
                             }

@@ -347,12 +347,14 @@ const docs = [
     { name: "License",          file: ROOT + "LICENSE" },
     { name: "Legal",            file: ROOT + "LEGAL.md" },
     { name: "Contributing",     file: ROOT + "CONTRIBUTING.md" },
+    { name: "Security",         file: ROOT + ".github/SECURITY.md" },
   ]},
   { section: "Getting Started", items: [
     { name: "Architecture",     file: BASE + "architecture.md" },
     { name: "Build Guide",      file: BASE + "build-guide.md" },
     { name: "Makefile Reference", file: BASE + "makefile.md" },
     { name: "Flashing",         file: BASE + "flashing.md" },
+    { name: "USB Access",       file: BASE + "usb-access.md" },
     { name: "Troubleshooting",  file: BASE + "troubleshooting.md" },
     { name: "Config Reference", file: BASE + "config-reference.md" },
   ]},
@@ -369,12 +371,26 @@ const docs = [
   ]},
   { section: "Development", items: [
     { name: "Porting Status",      file: BASE + "encore-porting-status.md" },
+    { name: "Feature Gaps",        file: BASE + "feature-and-hardware-gaps.md" },
     { name: "Kernel Porting",      file: BASE + "kernel-porting.md" },
     { name: "Kexec Method",        file: BASE + "kexec-method.md" },
   ]},
 ];
 
-let currentFile = null;
+const allDocs = docs.flatMap(g => g.items);
+
+// Only the documents listed above are ever loaded. The address bar and the links
+// inside a document can pick one of them, but can't name any other file.
+function docByFile(file) {
+  return allDocs.find(d => d.file === file);
+}
+
+function docByUrl(url) {
+  return allDocs.find(d => {
+    const own = new URL(d.file, location.href);
+    return own.origin === url.origin && own.pathname === url.pathname;
+  });
+}
 
 function buildNav() {
   const nav = document.getElementById("nav");
@@ -388,7 +404,7 @@ function buildNav() {
       a.className = "doc-link";
       a.textContent = doc.name;
       a.dataset.file = doc.file;
-      a.addEventListener("click", () => loadDoc(doc.file, doc.name));
+      a.addEventListener("click", () => loadDoc(doc));
       nav.appendChild(a);
     }
   }
@@ -469,22 +485,37 @@ function onScroll() {
   });
 }
 
-function updateBreadcrumb(name, file) {
+function updateBreadcrumb(file) {
   const bc = document.getElementById("breadcrumb");
-  if (file) {
-    const basename = file.split("/").pop();
-    const inDocs = file.includes("docs/") || (!file.includes("/") && !["README.md","LICENSE","LEGAL.md","CONTRIBUTING.md"].includes(file));
-    const display = inDocs ? "docs / " + basename : basename;
-    bc.innerHTML = `<span class="filename">${display}</span>`;
-  } else {
-    bc.textContent = "";
-  }
+  const basename = file.split("/").pop();
+  const inDocs = file === BASE + basename;
+  const label = document.createElement("span");
+  label.className = "filename";
+  label.textContent = inDocs ? "docs / " + basename : basename;
+  bc.replaceChildren(label);
 }
 
-async function loadDoc(file, name) {
-  currentFile = file;
+function showError(content, file, err) {
+  const box = document.createElement("div");
+  box.className = "status error";
+  const hint = document.createElement("small");
+  hint.append(
+    "Make sure you're serving these files over HTTP.",
+    document.createElement("br"),
+    "e.g. run "
+  );
+  const cmd = document.createElement("code");
+  cmd.textContent = "python -m http.server 8000";
+  hint.append(cmd, " in the repository folder and open /docs/");
+  const br = () => document.createElement("br");
+  box.append(`Failed to load ${file}`, br(), br(), err.message, br(), br(), hint);
+  content.replaceChildren(box);
+}
+
+async function loadDoc(doc) {
+  const file = doc.file;
   setActive(file);
-  updateBreadcrumb(name, file);
+  updateBreadcrumb(file);
 
   const content = document.getElementById("content");
   content.className = "";
@@ -510,57 +541,30 @@ async function loadDoc(file, name) {
 
     content.innerHTML = marked.parse(md);
 
-    // Rebase relative URLs for root-level documents (file starts with "../")
-    const fileDir = file.substring(0, file.lastIndexOf("/") + 1) || "";
-    if (fileDir) {
-      content.querySelectorAll("img[src]").forEach(img => {
-        const src = img.getAttribute("src");
-        if (src && !src.startsWith("http") && !src.startsWith("/") && !src.startsWith("data:") && !src.startsWith("../")) {
-          img.setAttribute("src", fileDir + src);
-        }
-      });
-      content.querySelectorAll("source[srcset]").forEach(el => {
-        const ss = el.getAttribute("srcset");
-        if (ss && !ss.startsWith("http") && !ss.startsWith("/") && !ss.startsWith("data:") && !ss.startsWith("../")) {
-          el.setAttribute("srcset", fileDir + ss);
-        }
-      });
-      content.querySelectorAll("a[href]").forEach(a => {
-        const href = a.getAttribute("href");
-        if (href && !href.startsWith("http") && !href.startsWith("#") && !href.startsWith("/") && !href.match(/\.md(#.*)?$/) && !href.startsWith("../")) {
-          // Check if this links to a doc we know about before rebasing
-          const entry = docs.flatMap(g => g.items).find(d => d.file === fileDir + href || d.file.endsWith("/" + href));
-          if (entry) {
-            a.addEventListener("click", e => { e.preventDefault(); loadDoc(entry.file, entry.name); });
-          } else {
-            a.setAttribute("href", fileDir + href);
-          }
-        }
+    // Relative links and images are relative to the document, not to this page.
+    const docUrl = new URL(file, location.href);
+    const isRelative = v => v && !/^([a-z][a-z0-9+.-]*:|\/|#)/i.test(v);
+    for (const [selector, attr] of [["img[src]", "src"], ["source[srcset]", "srcset"]]) {
+      content.querySelectorAll(selector).forEach(el => {
+        const value = el.getAttribute(attr);
+        if (isRelative(value)) el.setAttribute(attr, new URL(value, docUrl).href);
       });
     }
 
-    // Rewrite relative .md links to use the viewer
+    // Links to a listed document open in this viewer, all others open as usual.
     content.querySelectorAll("a[href]").forEach(a => {
       const href = a.getAttribute("href");
-      if (href && !href.startsWith("http")) {
-        const match = href.match(/^([^#]*\.md)(#.*)?$/);
-        if (match) {
-          a.addEventListener("click", async e => {
-            e.preventDefault();
-            const basename = match[1].split("/").pop();
-            const hash = match[2] || "";
-            const entry = docs.flatMap(g => g.items).find(d =>
-              d.file === basename || d.file.endsWith("/" + basename) || d.file === match[1]
-            );
-            const targetFile = entry ? entry.file : (BASE + basename);
-            await loadDoc(targetFile, entry ? entry.name : basename.replace(".md", ""));
-            if (hash) {
-              const el = document.getElementById(hash.slice(1));
-              if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-            }
-          });
-        }
-      }
+      if (!isRelative(href)) return;
+      const target = new URL(href, docUrl);
+      a.setAttribute("href", target.href);
+      const entry = docByUrl(target);
+      if (!entry) return;
+      a.addEventListener("click", async e => {
+        e.preventDefault();
+        await loadDoc(entry);
+        const el = target.hash && document.getElementById(target.hash.slice(1));
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
     });
 
     // Build TOC after content is rendered
@@ -570,23 +574,14 @@ async function loadDoc(file, name) {
     history.replaceState(null, "", "#" + file);
 
   } catch (err) {
-    content.innerHTML = `<div class="status error">Failed to load ${file}<br><br>${err.message}<br><br>
-      <small>Make sure you're serving these files over HTTP.<br>
-      e.g. <code>python -m http.server 8000</code> from the docs/ folder</small></div>`;
+    showError(content, file, err);
   }
 }
 
 // Init
 buildNav();
 
-const hash = location.hash.slice(1);
-if (hash) {
-  const entry = docs.flatMap(g => g.items).find(d => d.file === hash);
-  if (entry) loadDoc(entry.file, entry.name);
-  else loadDoc(hash, hash.replace(".md", ""));
-} else {
-  loadDoc(ROOT + "README.md", "README");
-}
+loadDoc(docByFile(location.hash.slice(1)) || docByFile(ROOT + "README.md"));
 </script>
 </body>
 </html>

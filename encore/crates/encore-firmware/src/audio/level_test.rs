@@ -7,9 +7,10 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{sleep_until, Instant};
 
-/// Dashboards that show it ask again every ten seconds. Without that, one that was closed in the
-/// middle would leave the microphones on.
-const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 60_000 });
+/// Dashboards that show it ask again every five seconds. Without that, one that was closed in the
+/// middle would leave the microphones on. It also brings the test back for the others after one of
+/// them has stopped it.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 20_000 });
 
 /// `wanted` says when someone starts or stops it.
 pub async fn run(

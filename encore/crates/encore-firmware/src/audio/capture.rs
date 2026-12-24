@@ -62,8 +62,10 @@ impl Drop for Capture {
     }
 }
 
-/// How long to wait after the device couldn't be opened.
+/// How long to wait after the device couldn't be opened or read.
 const RETRY: Duration = Duration::from_secs(5);
+/// Reads that may fail in a row, 20 ms apart, before the device is closed and opened again.
+const MOST_ERRORS: u32 = 50;
 
 /// Throw away the samples just read while the mic is muted, leaving silence.
 ///
@@ -89,11 +91,15 @@ fn capture_thread(
     while microphone.wait_until_needed(running) {
         match open(card, device) {
             Ok((file, period)) => {
-                has_failed = false;
-                microphone.is_on(true);
-                listen(&file, period, microphone, running, muted);
+                microphone.switched(true);
+                let end = listen(&file, period, microphone, running, muted);
                 drop(file);
-                microphone.is_on(false);
+                microphone.switched(false);
+                has_failed = end.is_err();
+                if let Err(e) = end {
+                    warn!("Capture: the microphones deliver nothing, trying again: {e}");
+                    microphone.pause(RETRY, running);
+                }
             }
             Err(e) => {
                 if !std::mem::replace(&mut has_failed, true) {
@@ -166,20 +172,19 @@ fn open(card: u32, device: u32) -> Result<(File, usize)> {
     Ok((file, actual_period as usize))
 }
 
-/// Reads for as long as someone listens.
+/// Reads for as long as someone listens, or until it fails too often in a row.
 fn listen(
     file: &File,
     frames_per_period: usize,
     microphone: &Microphone,
     running: &AtomicBool,
     muted: &AtomicBool,
-) {
+) -> nix::Result<()> {
     let fd = file.as_raw_fd();
     let samples_per_period = frames_per_period * 2; // stereo
     let mut read_buf: Vec<i32> = vec![0i32; samples_per_period];
 
-    // Count consecutive READI failures so a transient stream error self-heals
-    // (re-prepare) while a truly wedged device backs off instead of hot-spinning.
+    // One failure heals by itself (re-prepare). A truly wedged device has to be opened again.
     let mut consecutive_errors = 0u32;
 
     while running.load(Ordering::Acquire) && microphone.is_needed() {
@@ -203,20 +208,17 @@ fn listen(
             Err(e) => {
                 // EPIPE (overrun), ESTRPIPE (stream suspended), EBADFD (stale stream
                 // state), or any other errno: re-prepare and restart rather than dying.
-                // This thread is the sole mic producer — a permanent exit here would
-                // silently end all listening until reboot, so we never bail. We keep re-preparing with backoff so a transient DSP/power hiccup
-                // self-heals instead of bricking voice for the rest of the process life.
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                if consecutive_errors == 1 || consecutive_errors.is_multiple_of(200) {
-                    warn!(
-                        "Capture: READI error ({}), re-preparing (attempt {})",
-                        e, consecutive_errors
-                    );
+                consecutive_errors += 1;
+                if consecutive_errors == 1 {
+                    warn!("Capture: READI error ({e}), re-preparing");
+                }
+                if consecutive_errors > MOST_ERRORS {
+                    return Err(e);
                 }
                 let recovered = unsafe { pcm_prepare(fd) }.and_then(|_| unsafe { pcm_start(fd) });
-                if recovered.is_err() {
+                if recovered.is_err() || consecutive_errors > 1 {
                     // Device not ready yet — back off so we don't hot-spin the CPU.
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 continue;
             }
@@ -231,6 +233,7 @@ fn listen(
         let (far, near) = to_16k(&read_buf[..frames_read * 2]);
         microphone.hear(Heard { far, near });
     }
+    Ok(())
 }
 
 /// Deinterleaves stereo S32 into two mono streams, 48 kHz to 16 kHz, S32 to S16.
@@ -247,6 +250,7 @@ fn to_16k(stereo: &[i32]) -> (Arc<[i16]>, Arc<[i16]>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::microphone::Purpose;
     use super::*;
 
     #[test]
@@ -296,5 +300,19 @@ mod tests {
         muted.store(true, Ordering::Release);
         silence_if_muted(&muted, &mut samples);
         assert_eq!(samples, [0; 4]);
+    }
+
+    #[test]
+    fn it_ends_at_once_although_the_device_is_missing() {
+        let microphone = Microphone::default();
+        for _ in 0..2 {
+            let muted = Arc::new(AtomicBool::new(false));
+            let capture = Capture::start(99, 0, microphone.clone(), muted).unwrap();
+            let _listening = microphone.listen(Purpose::Voice);
+            std::thread::sleep(Duration::from_millis(50));
+            let start = std::time::Instant::now();
+            drop(capture);
+            assert!(start.elapsed() < RETRY / 2);
+        }
     }
 }

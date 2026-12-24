@@ -211,9 +211,9 @@ The microphones are off unless something needs them. `audio/microphone.rs` has t
 |---|---|
 | Voice | Home Assistant is connected to the voice service, which is off by default |
 | Room sensor | `[sense]` is switched on in `config.toml`, which it isn't by default |
-| Microphone test | Someone has the test on the Sound page open |
+| Microphone test | Someone runs the test on the Sound page. If that page is closed or in the background, it ends within 20 seconds |
 
-Whoever wants to listen gets a handle, and the device is closed again once the last handle is gone, also after a crash. The log says when the microphones go on, what for, and when they go off. It never says anything about what was heard. The mute button on the back works on top of that: while it is on, everyone gets silence.
+Whoever wants to listen gets a handle, and the device is closed again once the last handle is gone, also after a crash. The log says when the microphones go on, what for, and when they go off. It never repeats what was said. The room sensor keeps them on while music plays, but ignores what it hears then. The mute button on the back works on top of all that: while it is on, everyone gets silence.
 
 Encore has no wake word detector of its own, that is up to Home Assistant. One that runs on the speaker would be one more purpose on this list.
 

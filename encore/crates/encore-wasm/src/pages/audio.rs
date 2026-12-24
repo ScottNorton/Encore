@@ -309,6 +309,21 @@ fn render_vu_meter(container: &web_sys::Element) {
 
 // ─────────────────────── Microphone Test ───────────────────────
 
+/// The speaker ends the test if nobody asks again, for example because this page was closed. While
+/// nobody can see it, this doesn't ask either.
+fn keep_testing() {
+    thread_local!(static ASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    let ask = || {
+        if crate::state::with(|s| s.mic_testing) && !dom::document().hidden() {
+            crate::ws::send_msg(&ClientMsg::StartMicTest);
+        }
+    };
+    ask();
+    if !ASKS.replace(true) {
+        dom::set_interval(ask, 5_000);
+    }
+}
+
 fn render_mic_test(container: &web_sys::Element) {
     let card = dom::create_div();
     dom::set_class(&card, "card");
@@ -357,8 +372,8 @@ fn render_mic_test(container: &web_sys::Element) {
                 dom::set_style(&legend, "display", "none");
             }
         } else {
-            crate::ws::send_msg(&ClientMsg::StartMicTest);
             crate::state::with_mut(|s| s.mic_testing = true);
+            keep_testing();
             if let Some(btn) = dom::get_el("mic-test-btn") {
                 dom::set_text(&btn, "Stop Test");
                 dom::set_class(&btn, "btn btn-danger");

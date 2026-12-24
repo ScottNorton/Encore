@@ -343,7 +343,7 @@ async fn main() -> anyhow::Result<()> {
         );
 
         let microphone = audio.microphone();
-        // The room sensor doesn't listen while the speaker itself makes noise.
+        // The room sensor ignores what it hears while the speaker itself makes noise.
         let playback_flag = audio.playback_active_flag();
         let mic_mute = audio.mic_mute(audio_cmd_tx.clone());
         let thermal_flag = audio.thermal_flag();

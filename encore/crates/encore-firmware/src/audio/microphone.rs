@@ -126,10 +126,13 @@ impl Microphone {
             purpose,
             to,
         });
-        if room.is_on && is_new {
+        let joins = room.is_on && is_new;
+        self.0.changed.notify_all();
+        // Writing to the log takes time, and nobody could hear anything during it.
+        drop(room);
+        if joins {
             info!("Microphone: now also on for {}", purpose.name());
         }
-        self.0.changed.notify_all();
         Listening {
             from,
             number,
@@ -170,13 +173,15 @@ impl Microphone {
     }
 
     /// The device was opened or closed.
-    pub fn is_on(&self, on: bool) {
+    pub fn switched(&self, on: bool) {
         let mut room = self.room();
         if std::mem::replace(&mut room.is_on, on) == on {
             return;
         }
+        let purposes = room.purposes();
+        drop(room);
         if on {
-            info!("Microphone: on, for {}", room.purposes());
+            info!("Microphone: on, for {purposes}");
         } else {
             info!("Microphone: off");
         }

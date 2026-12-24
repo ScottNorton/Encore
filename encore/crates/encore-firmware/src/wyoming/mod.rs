@@ -345,7 +345,7 @@ impl Session {
             .await;
 
         // Phase 3: Cleanup — always runs, even if the streaming loop errored, so the
-        // mixer slot / LED / voice-cmd state never leaks into the next session.
+        // mixer slot and the ring never leak into the next session.
         self.cleanup();
 
         result
@@ -526,12 +526,7 @@ impl Session {
         }
         match event.event_type.as_str() {
             "detection" => {
-                let name = event
-                    .data
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                info!("Wyoming: wake word '{}' detected", name);
+                info!("Wyoming: wake word detected");
                 health.beat(now);
                 health.inc_msg();
                 self.send_led(crate::led::LedCmd::PlayBin {
@@ -553,12 +548,8 @@ impl Session {
             }
 
             "transcript" => {
-                let text = event
-                    .data
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                info!("Wyoming: STT \"{}\"", text);
+                // What was said stays out of the log: every dashboard can read it.
+                info!("Wyoming: command understood");
             }
 
             "audio-start" => {
@@ -582,9 +573,7 @@ impl Session {
                 info!("Wyoming: TTS done");
                 self.stop_playback();
                 self.muted = false;
-                write_event(writer, &WyomingEvent::new("played", json!({})))
-                    .await
-                    .ok();
+                write_event(writer, &WyomingEvent::new("played", json!({}))).await?;
                 self.send_led(crate::led::LedCmd::Animate(
                     encore_common::protocol::LedAnimation::Off,
                 ));
@@ -622,16 +611,16 @@ impl Session {
             }
 
             "error" => {
-                let text = event
-                    .data
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                warn!("Wyoming: HA error: {}", text);
+                // Only the code, because the text could repeat what was said.
+                let code = event.data.get("code").and_then(|v| v.as_str());
+                let mut code = code.unwrap_or("without a code").to_string();
+                encore_common::service::tidy(&mut code, 60);
+                warn!("Wyoming: HA error: {code}");
                 self.muted = false;
                 self.stop_playback(); // or the music would wait for the end of the answer
-                                      // Play the dedicated error animation once (stock state "voice:error"),
-                                      // then playback ends and the ring falls back to the idle animation.
+
+                // Play the dedicated error animation once (stock state "voice:error"),
+                // then playback ends and the ring falls back to the idle animation.
                 self.send_led(crate::led::LedCmd::PlayBin {
                     name: "L_108_c_error".into(),
                     repeat: false,

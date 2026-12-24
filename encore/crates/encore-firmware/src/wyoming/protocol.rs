@@ -13,6 +13,9 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
+/// Someone who takes nothing for this long is gone. The microphones would stay on for them.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Longest header line accepted. Home Assistant's are around 100 bytes.
 const MAX_HEADER_LEN: usize = 8 * 1024;
 /// Most JSON data accepted per event. The largest is a spoken reply's text.
@@ -171,8 +174,15 @@ pub fn serialize_event(event: &WyomingEvent) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Write a single event to the TCP stream.
+/// Write a single event to the TCP stream. After an error, a part of it may have been sent, so the
+/// connection is of no more use.
 pub async fn write_event(writer: &mut OwnedWriteHalf, event: &WyomingEvent) -> Result<()> {
+    tokio::time::timeout(SEND_TIMEOUT, write(writer, event))
+        .await
+        .context("nobody takes it")?
+}
+
+async fn write(writer: &mut OwnedWriteHalf, event: &WyomingEvent) -> Result<()> {
     let data_bytes = serde_json::to_vec(&event.data).context("serialize data")?;
 
     let header = Header {

@@ -251,7 +251,6 @@ pub enum AudioCmd {
     DspPollEvents {
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<String>>>,
     },
-    // Mic test
     /// Re-broadcast EQ, DRC, and DSP state to dashboards (cold-start resync).
     BroadcastState,
 }
@@ -1023,10 +1022,10 @@ impl Subsystem for AudioSubsystem {
             warn!("Audio: mixer thread panicked: {:?}", e);
         }
 
-        drop(capture);
-
         // Mute before exit
         io.mute().ok();
+        // Last, because it can take a while if the microphones are stuck.
+        drop(capture);
         info!("Audio: muted, shutdown complete");
 
         Ok(())

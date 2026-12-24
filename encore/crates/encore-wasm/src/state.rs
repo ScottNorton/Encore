@@ -49,8 +49,6 @@ pub struct AppState {
     pub mic_left_peak: f32,
     pub mic_right_peak: f32,
     pub mic_testing: bool,
-    /// When the speaker was last asked to go on with that.
-    pub mic_asked_ms: f64,
 
     // ── Audio visualization ──
     pub audio_spectrum: Option<[f32; 32]>,
@@ -131,7 +129,6 @@ impl Default for AppState {
             mic_left_peak: 0.0,
             mic_right_peak: 0.0,
             mic_testing: false,
-            mic_asked_ms: 0.0,
             audio_spectrum: None,
             audio_waveform: None,
             viz_mode: "spectrum".into(),

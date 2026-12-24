@@ -413,23 +413,12 @@ fn dispatch(msg: ServerMsg) {
             left_peak,
             right_peak,
         } => {
-            // The speaker ends the test if nobody asks again, for example because this page is closed.
-            let asks_again = crate::state::with_mut(|s| {
+            crate::state::with_mut(|s| {
                 s.mic_left_rms = left_rms;
                 s.mic_right_rms = right_rms;
                 s.mic_left_peak = left_peak;
                 s.mic_right_peak = right_peak;
-                let now = crate::dom::time_of_day();
-                let is_recent = (0.0..10_000.0).contains(&(now - s.mic_asked_ms));
-                let is_time = s.mic_testing && !is_recent;
-                if is_time {
-                    s.mic_asked_ms = now;
-                }
-                is_time
             });
-            if asks_again {
-                send_msg(&ClientMsg::StartMicTest);
-            }
         }
     }
 

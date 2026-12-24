@@ -1385,6 +1385,19 @@ channels = "both"
             ..stored.clone()
         };
         assert_eq!(sent("[wyoming]\nenabled = false\n"), off);
+
+        // The way it is sent over the network. Off always wins, also without an address.
+        for section in ["voice", "wyoming"] {
+            for address in [r#""""#, r#""192.168.1.10""#] {
+                let text = format!(r#"{{"{section}":{{"enabled":false,"allowed_ip":{address}}}}}"#);
+                let mut cfg: EncoreConfigFile = serde_json::from_str(&text).unwrap();
+                cfg.keep_voice(Some(&stored));
+                assert!(!cfg.voice().enabled, "{text}");
+            }
+        }
+        let mut cfg: EncoreConfigFile = serde_json::from_str("{}").unwrap();
+        cfg.keep_voice(Some(&stored));
+        assert_eq!(cfg.voice(), &stored);
     }
 
     #[test]

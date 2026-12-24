@@ -240,6 +240,13 @@ impl VoiceLayer {
     }
 }
 
+/// The volume may cover everything but the light that says that somebody listens.
+fn keep_light(volume: &mut [u8; LED_FRAME_SIZE], light: Light) {
+    if matches!(light, Light::Armed | Light::Listening) {
+        show_armed(volume);
+    }
+}
+
 /// The light in the middle, which stays on for as long as Home Assistant waits for the wake word. The
 /// volume doesn't cover it. It is well below what warms up the touch sensor, see
 /// [`PERSISTENT_BIN_THERMAL_SCALE`].
@@ -469,9 +476,7 @@ impl Subsystem for LedSubsystem {
                         display_volume = next_volume_light(display_volume, target, turned_by_hand);
                         let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
                         let mut frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
-                        if matches!(look.light, Light::Armed | Light::Listening) {
-                            show_armed(&mut frame);
-                        }
+                        keep_light(&mut frame, look.light);
                         if let Ok(mut mcu) = self.mcu.lock() {
                             match mcu.set_led_frames(&[frame], is_first_frame) {
                                 Ok(_) => self.voice.drawn(look.light),
@@ -1020,11 +1025,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_volume_never_hides_that_somebody_listens() {
-        for level in [0.0, 50.0, 100.0] {
-            let mut frame = render_volume_arc_smooth(level, 100, 0.0);
-            show_armed(&mut frame);
-            assert_eq!(frame[36..], [0, 40, 64]);
+    fn a_volume_that_changes_all_the_time_never_hides_that_somebody_listens() {
+        for light in [Light::Armed, Light::Listening] {
+            let mut shown = 50.0;
+            // Ten seconds in which somebody turns it from silent to loud and back, over and over.
+            for tick in 0..300 {
+                let target = if tick / 5 % 2 == 0 { 0.0 } else { 100.0 };
+                shown = next_volume_light(shown, target, tick % 2 == 0);
+                for (brightness, fade) in [(100, 1.0), (100, 0.0), (0, 1.0)] {
+                    let mut frame = render_volume_arc_smooth(shown, brightness, fade);
+                    keep_light(&mut frame, light);
+                    assert_eq!(frame[36..], [0, 40, 64], "{light:?} at {shown}");
+                }
+            }
+        }
+        // Nothing else claims that somebody listens.
+        let volume = render_volume_arc_smooth(50.0, 100, 1.0);
+        for light in [Light::Dark, Light::Thinking, Light::Speaking] {
+            let mut frame = volume;
+            keep_light(&mut frame, light);
+            assert_eq!(frame, volume);
         }
     }
 

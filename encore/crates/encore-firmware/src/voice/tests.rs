@@ -360,6 +360,35 @@ async fn speech_only_leaves_while_the_ring_shows_it() {
 }
 
 #[tokio::test]
+async fn what_is_said_while_it_thinks_or_speaks_never_goes_out() {
+    let speaker = Speaker::new("meanwhile");
+    let _heard = play(&speaker.sound);
+    let mut client = speaker.armed().await;
+    client.send("detection", json!({})).await;
+    speaker.shines(Light::Listening).await;
+    client.send("transcript", json!({ "text": "x" })).await;
+    speaker.shines(Light::Thinking).await;
+    speaker.speak(9_999);
+    client.hears_nothing().await;
+
+    client.answer(500).await;
+    speaker.shines(Light::Speaking).await;
+    speaker.speak(9_999);
+    client.hears_nothing().await;
+
+    client.expect("played").await;
+    client.is_asked_to_run("wake").await;
+    speaker.speak(9_999); // it isn't ready yet
+    client.hears_nothing().await;
+    client.send("detect", json!({})).await;
+    speaker.shines(Light::Armed).await;
+    for _ in 0..5 {
+        speaker.speak(5_000);
+        assert_eq!(client.hears().await, 5_000, "that was from before");
+    }
+}
+
+#[tokio::test]
 async fn it_is_quiet_while_the_microphones_are_off() {
     let speaker = Speaker::new("muted");
     let mut client = speaker.armed().await;

@@ -12,6 +12,7 @@ mod components;
 mod dom;
 mod graphics;
 mod haptic;
+mod link;
 mod pages;
 mod panels;
 mod router;

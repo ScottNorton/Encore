@@ -495,26 +495,8 @@ fn setup_routing() {
 /// Check if setup is required and redirect to wizard if so.
 pub fn check_setup_status() {
     wasm_bindgen_futures::spawn_local(async {
-        let window = dom::window();
-        let origin = dom::api_origin();
-        let url = format!("{}/api/setup", origin);
-
-        let resp_val = match wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(&url)).await
-        {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        let resp: web_sys::Response = resp_val.unchecked_into();
-        let text_val = match resp.text() {
-            Ok(p) => match wasm_bindgen_futures::JsFuture::from(p).await {
-                Ok(v) => v,
-                Err(_) => return,
-            },
-            Err(_) => return,
-        };
-        let text = match text_val.as_string() {
-            Some(s) => s,
-            None => return,
+        let Ok(text) = crate::link::get("/api/setup").await else {
+            return;
         };
 
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -531,7 +513,7 @@ pub fn check_setup_status() {
                 if let Some(nav) = dom::get_el("primary-nav") {
                     dom::set_style(&nav, "display", "none");
                 }
-                window.location().set_hash("setup").ok();
+                dom::window().location().set_hash("setup").ok();
             } else {
                 crate::state::with_mut(|s| s.setup_complete = true);
             }

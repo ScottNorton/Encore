@@ -181,21 +181,17 @@ where
     cb.forget();
 }
 
-// ── Standalone app support ──
-
-/// Get the API origin for the speaker.
-///
-/// In standalone mode (Tauri app), reads the saved speaker host from localStorage.
-/// When served directly from the device, returns `window.location.origin`.
-pub fn api_origin() -> String {
-    if let Some(host) = get_local("encore_speaker_host") {
-        if host.starts_with("http://") || host.starts_with("https://") {
-            return host;
-        }
-        return format!("https://{}", host);
-    }
-    window().location().origin().unwrap_or_default()
+/// Wait without blocking the page.
+pub async fn sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        window()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+            .ok();
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
+
+// ── Standalone app support ──
 
 /// Check if running as a standalone app (not served from the speaker).
 pub fn is_standalone() -> bool {
@@ -213,16 +209,10 @@ pub fn has_tauri() -> bool {
     }
 }
 
-/// Invoke a Tauri command by name. Returns the result, or None on error.
-pub async fn tauri_invoke(cmd: &str) -> Option<wasm_bindgen::JsValue> {
-    let code = format!("window.__TAURI__.core.invoke('{}')", cmd);
-    let promise: js_sys::Promise = js_sys::eval(&code).ok()?.dyn_into().ok()?;
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok()
-}
-
 /// Discover speakers via Tauri mDNS backend. Returns (name, host_ip) pairs.
 pub async fn tauri_discover_speakers() -> Vec<(String, String)> {
-    let Some(result) = tauri_invoke("discover_speakers").await else {
+    let no_args = wasm_bindgen::JsValue::UNDEFINED;
+    let Ok(result) = crate::link::invoke("discover_speakers", &no_args).await else {
         return Vec::new();
     };
     let Some(arr) = result.dyn_ref::<js_sys::Array>() else {

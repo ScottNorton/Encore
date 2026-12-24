@@ -4,6 +4,7 @@
 //! file schema, and subsystem status tracking. Used by both the firmware
 //! binary (encore-firmware) and the WASM dashboard (encore-wasm).
 
+pub mod app_link;
 pub mod avdtp;
 pub mod avrcp;
 pub mod config;

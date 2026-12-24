@@ -100,6 +100,12 @@ pub struct AppState {
     // ── Standalone app (Tauri) ──
     /// Speaker host/IP for standalone mode (e.g. "192.168.43.1").
     pub speaker_host: Option<String>,
+    /// Why there is no connection, if it takes the owner to change that.
+    pub link_error: Option<encore_common::app_link::LinkError>,
+    /// The speaker the connect page has to explain something about, and what.
+    pub refused: Option<(String, encore_common::app_link::LinkError)>,
+    /// Speakers found at startup, as (name, host).
+    pub found_speakers: Vec<(String, String)>,
 
     // ── Boot sequence ──
     /// Set to true when ConfigLoaded message arrives via WebSocket.
@@ -206,6 +212,9 @@ impl Default for AppState {
             safe_mode_modal_shown: false,
             boot_source: String::new(),
             speaker_host: None,
+            link_error: None,
+            refused: None,
+            found_speakers: Vec::new(),
             boot_config_received: false,
             boot_system_received: false,
         }

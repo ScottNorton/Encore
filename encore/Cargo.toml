@@ -5,6 +5,7 @@ members = [
     "crates/encore-common",
     "crates/encore-wasm",
     "crates/encore-app",
+    "crates/encore-link",
 ]
 
 [workspace.package]

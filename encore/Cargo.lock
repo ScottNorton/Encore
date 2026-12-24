@@ -1173,11 +1173,15 @@ dependencies = [
 name = "encore-app"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
+ "encore-common",
+ "encore-link",
  "mdns-sd",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
 ]
 
 [[package]]
@@ -1230,9 +1234,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "encore-link"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "encore-common",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-tungstenite",
+ "x509-parser",
+]
+
+[[package]]
 name = "encore-wasm"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "console_error_panic_hook",
  "encore-common",
  "js-sys",

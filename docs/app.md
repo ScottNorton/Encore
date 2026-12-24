@@ -25,10 +25,11 @@ On launch, the app shows a **Connect** screen:
 
 1. Enter your speaker's IP address (e.g., `192.168.1.42`) or hostname (`encore.local`
    if mDNS works on your network).
-2. Tap **Connect**. The app saves this address in local storage and reconnects automatically
-   on next launch.
+2. Tap **Connect**. The app remembers the speaker and reconnects automatically on next
+   launch. If the speaker has a new address by then, the app looks for it on your network.
 3. In the Tauri app (not browser), you can also tap **Scan Network** to discover speakers
-   via mDNS. Discovered speakers appear as clickable items.
+   via mDNS. Discovered speakers appear as clickable items. The app never connects to a
+   speaker by itself that you haven't connected to before.
 
 Once connected, you get the full dashboard -- the same pages, settings, setup wizard,
 and real-time WebSocket telemetry as the browser version.
@@ -39,10 +40,27 @@ for a phone-like layout but freely resizable.
 
 ## TLS Certificates
 
-The app doesn't use HTTPS. It connects to the speaker without encryption on port 80, and the
-firmware currently accepts that only over the speaker's own WiFi (`Invoke-XXXX`,
-`192.168.43.1`) and over USB (`10.55.55.1`). It sends every other device to HTTPS, so the app
-can't connect over your home network. There, open `https://encore.local` in a browser instead.
+The app always talks to the speaker over HTTPS, on every network. The speaker makes its own
+certificate authority (CA) on first boot, and the app remembers it when you first connect, as
+SSH does with a host key. There is nothing to install. From then on the app accepts nobody
+else at that address.
+
+If something else answers there later, the app sends it nothing and tells you:
+
+- **"This speaker's certificate has changed"** is normal if the speaker's storage was erased,
+  or if you connected a different speaker. Choose **Trust new certificate**. If nothing like
+  that happened, cancel: another device on your network may be posing as your speaker. On a
+  speaker's own Wi-Fi (`192.168.43.1`) a different speaker is normal too, because they all
+  use that address.
+- **"You have not used this speaker with the app before"** appears for every speaker after
+  the first. Choose **Use this speaker** if it is a new one. If you expected a speaker you
+  already use, cancel.
+- **"Another of your speakers answers at this address now"** happens when your router hands
+  out new addresses. Choose **Use this speaker**.
+
+Updates, a new name, a new address and the factory reset in the dashboard all keep the
+certificate. The first connection is the one the app can't check, so make it on a network you
+trust.
 
 For a trusted green padlock in the browser, see the
 [HTTPS / TLS Setup](troubleshooting.md#https--tls-setup) section in troubleshooting.
@@ -86,5 +104,9 @@ on first build and handles zipalign + apksigner automatically.
   and handle this automatically.
 - The app crate lives at `encore/crates/encore-app/`. Tauri configuration is in
   `encore/crates/encore-app/tauri.conf.json`.
+- The webview doesn't trust the speaker's certificate, so in the app the dashboard never
+  connects to the speaker itself. `encore/crates/encore-link/` makes the connections and holds
+  the rules about certificates, and `encore-wasm/src/link.rs` is the dashboard's side of
+  it. Send new requests through that module; a plain `fetch` only works in a browser.
 - The WASM dashboard is assembled into `build/app-dist/` (web assets + branding) which
   Tauri bundles as the frontend.

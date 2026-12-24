@@ -3,9 +3,15 @@
 //! Shown when running as a standalone app (Tauri or external browser)
 //! and no speaker host has been configured yet.
 
-use crate::dom;
+use crate::components::modal::Modal;
+use crate::dom::{self, sleep};
+use encore_common::app_link::LinkError;
+use serde_json::json;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+
+/// Where a speaker is on its own Wi-Fi and over USB. All of them.
+const SHARED_ADDRESSES: [&str; 2] = ["192.168.43.1", "10.55.55.1"];
 
 pub fn render(container: &web_sys::Element) {
     let wrap = dom::create_div();
@@ -87,6 +93,31 @@ pub fn render(container: &web_sys::Element) {
 
     dom::append(&wrap, &discovery);
     dom::append(container, &wrap);
+
+    // These stay until the owner connects, because the page may be drawn more than once.
+    let (found, refused) = crate::state::with(|s| (s.found_speakers.clone(), s.refused.clone()));
+    if !found.is_empty() {
+        show_discovered_speakers(found);
+    }
+    if let Some((host, error)) = refused {
+        explain(&host, &error);
+    }
+}
+
+/// Gives up the speaker that was in use and takes its owner to this page, which explains why.
+pub fn leave_speaker(host: String, error: LinkError) {
+    crate::ws::disconnect();
+    dom::remove_local("encore_speaker_host");
+    let is_here = crate::state::with_mut(|s| {
+        s.speaker_host = None;
+        s.refused = Some((host.clone(), error.clone()));
+        s.active_page == "connect"
+    });
+    if is_here {
+        explain(&host, &error);
+    } else {
+        dom::window().location().set_hash("connect").ok();
+    }
 }
 
 pub fn update() {
@@ -118,7 +149,11 @@ pub fn connect_to_speaker(host: &str) {
 
     // Save to localStorage and state
     dom::set_local("encore_speaker_host", &host);
-    crate::state::with_mut(|s| s.speaker_host = Some(host.clone()));
+    crate::state::with_mut(|s| {
+        s.speaker_host = Some(host.clone());
+        s.found_speakers.clear();
+        s.refused = None;
+    });
 
     // Reset boot flags for fresh data gate
     crate::state::with_mut(|s| {
@@ -140,20 +175,10 @@ pub fn connect_to_speaker(host: &str) {
 /// Async connection verification — waits for WS + data gate.
 async fn verify_connection(host: String) {
     set_logo_status("Connecting...");
-    crate::ws::connect();
+    crate::ws::connect_to_chosen();
 
-    // Wait for WebSocket to connect (up to 3s)
-    let mut elapsed = 0;
-    while elapsed < 3000 {
-        if crate::state::with(|s| s.connected) {
-            break;
-        }
-        sleep(100).await;
-        elapsed += 100;
-    }
-
-    if !crate::state::with(|s| s.connected) {
-        connection_failed(&host, "Could not reach speaker");
+    if let Err(error) = crate::ws::connected_within(8000).await {
+        connection_failed(&host, &error);
         return;
     }
 
@@ -186,7 +211,7 @@ async fn verify_connection(host: String) {
 }
 
 /// Revert to connect screen after a failed connection attempt.
-fn connection_failed(host: &str, reason: &str) {
+fn connection_failed(host: &str, error: &LinkError) {
     dom::remove_local("encore_speaker_host");
     crate::state::with_mut(|s| s.speaker_host = None);
     crate::ws::disconnect();
@@ -195,13 +220,61 @@ fn connection_failed(host: &str, reason: &str) {
     crate::brand::set_state(crate::brand::LogoState::Hero);
     set_connect_form_visible(true);
 
+    explain(host, error);
+}
+
+/// Says why there is no connection to this speaker, and what the owner can do about it.
+fn explain(host: &str, error: &LinkError) {
     if let Some(el) = dom::get_el("connect-host-input") {
         if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
             input.set_value(host);
         }
     }
+    // Nothing is reconnecting any more. It waits for the owner.
+    if let Some(bar) = dom::get_el("reconnect-bar") {
+        dom::set_style(&bar, "display", "none");
+    }
+    show_status(&error.to_string(), true);
 
-    show_status(reason, true);
+    let (found, label) = match error {
+        LinkError::Changed {
+            found,
+            known: false,
+            ..
+        } => (found, "Trust new certificate"),
+        LinkError::Changed { found, .. } | LinkError::NewSpeaker { fingerprint: found } => {
+            (found, "Use this speaker")
+        }
+        _ => return,
+    };
+    if dom::get_el("modal-backdrop").is_some() {
+        return; // It is being asked already.
+    }
+    // With spaces it wraps on a phone.
+    let shown = found.replace(':', " ");
+    let shared = if SHARED_ADDRESSES.contains(&host) {
+        " Every speaker uses this address on its own Wi-Fi or over USB, so a different \
+         speaker is normal here."
+    } else {
+        ""
+    };
+    let message = format!("{error}{shared} Its certificate: {shown}");
+    let (host, found) = (host.to_string(), found.clone());
+    Modal::confirm(
+        &message,
+        label,
+        move || wasm_bindgen_futures::spawn_local(accept(host.clone(), found.clone())),
+        || {},
+    );
+}
+
+/// Accepts the certificate the owner has just seen, and no other.
+async fn accept(host: String, fingerprint: String) {
+    let args = json!({ "host": host, "fingerprint": fingerprint });
+    match crate::link::invoke("speaker_accept", &crate::link::to_js(&args)).await {
+        Ok(_) => connect_to_speaker(&host),
+        Err(error) => explain(&host, &error),
+    }
 }
 
 /// Show/hide the connect form content during connection verification.
@@ -219,16 +292,6 @@ fn set_logo_status(text: &str) {
     if let Some(el) = dom::get_el("logo-status") {
         dom::set_text(&el, text);
     }
-}
-
-/// Async sleep utility.
-async fn sleep(ms: i32) {
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        dom::window()
-            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
-            .ok();
-    });
-    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// Show a status message on the connect page.
@@ -256,7 +319,7 @@ fn scan_for_speakers() {
         } else {
             // Browser fallback: probe AP default via WebSocket
             let mut found = Vec::new();
-            if let Ok(ws) = web_sys::WebSocket::new("ws://192.168.43.1/ws") {
+            if let Ok(ws) = web_sys::WebSocket::new("wss://192.168.43.1/ws") {
                 sleep(4000).await;
                 if ws.ready_state() == web_sys::WebSocket::OPEN {
                     found.push(("Encore".to_string(), "192.168.43.1".to_string()));

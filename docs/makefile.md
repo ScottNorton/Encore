@@ -34,16 +34,19 @@ packaging the rootfs.
 | `make app-icons` | Any (Rust, Tauri) | — | `encore/crates/encore-app/icons/` | Generate platform icons from branding source |
 | `make lint-app` | Any (Rust, Tauri) | — | — | Clippy on the desktop app, warnings denied (`make lint` skips it because Tauri needs system packages). Needs `build/app-dist/`, so run `make app-dist` first |
 
-`make app` clears the WebView2 cache (`%LOCALAPPDATA%/com.encore.speaker/`) before
+`make app` stops WebView2 in every running program and clears the app's WebView2 cache (`%LOCALAPPDATA%/com.encore.speaker/`) before
 building to prevent stale frontend content.
 
 ### Kernel & Kexec
 
 | Target | Environment | Dependencies | Output | Description |
 |--------|-------------|-------------|--------|-------------|
-| `make kernel` | Linux/WSL | — | `build/kernel/zImage-dtb` | Build Linux 6.1 kernel for kexec boot |
-| `make kernel-vendor` | Linux/WSL | — | — | Build stock vendor 3.8.13 kernel |
-| `make kexec` | Linux/WSL | — | `build/kexec/` | Build kexec kernel module + userspace tools |
+| `make kernel` | Linux/WSL | — | `firmware/kernel_test/linux-6.1.*/zImage-dtb` | Build Linux 6.1 kernel for kexec boot |
+| `make kernel-vendor` | Linux/WSL | — | `vendor/kernel/arch/arm/boot/zImage` | Build stock vendor 3.8.13 kernel |
+| `make kexec` | Linux/WSL | — | `tools/kexec-module/`, `tools/kexec-tools/` | Build kexec kernel module + userspace tools |
+
+These targets need kernel and kexec sources that are not in this repository. See
+[Kernel Porting](kernel-porting.md#key-files).
 
 ### Setup & Verification
 
@@ -92,8 +95,9 @@ build/
 ├── android/
 │   ├── Encore.apk          Signed Android APK
 │   └── *.aab               Android App Bundle
-└── kernel/
-    └── zImage-dtb           6.1 kernel for kexec
+└── tls/
+    ├── cert.pem            TLS fallback certificate
+    └── key.pem             Its private key, never publish it
 ```
 
 ## Windows / WSL Routing

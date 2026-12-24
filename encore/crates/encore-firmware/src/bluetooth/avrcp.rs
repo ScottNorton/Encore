@@ -87,7 +87,12 @@ pub enum News {
 
 /// Spawn the passive AVCTP accept loop on L2CAP PSM 23.
 #[cfg(target_os = "linux")]
-pub fn spawn_avctp(listener: OwnedFd, door: super::SharedDoor, handles: AvrcpHandles) {
+pub fn spawn_avctp(
+    listener: OwnedFd,
+    door: super::SharedDoor,
+    events: tokio::sync::mpsc::Sender<super::avdtp::AvdtpEvent>,
+    handles: AvrcpHandles,
+) {
     std::thread::Builder::new()
         .name("bt-avctp".into())
         .spawn(move || {
@@ -99,6 +104,7 @@ pub fn spawn_avctp(listener: OwnedFd, door: super::SharedDoor, handles: AvrcpHan
                     Ok((fd, addr)) => {
                         let addr_str = l2cap::bdaddr_to_string(&addr);
                         info!("AVRCP: AVCTP connection from {}", addr_str);
+                        let _ = events.blocking_send(super::avdtp::AvdtpEvent::Connected { addr });
                         run_avctp_session(fd, "inbound", &handles);
                     }
                     Err(e) => {

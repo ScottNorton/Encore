@@ -26,7 +26,7 @@ use crate::plugin::{Plug, Quiet};
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
-use encore_common::door::Verdict;
+use encore_common::door::{self, Verdict};
 use encore_common::door::{Address, Door};
 use encore_common::protocol::SubsystemState;
 use phone::Phone;
@@ -202,7 +202,7 @@ pub struct BluetoothSubsystem {
     /// Those that were sent away, until they have left. The kernel only takes one such request at a
     /// time.
     #[cfg(target_os = "linux")]
-    leaving: Vec<Address>,
+    leaving: Vec<(Address, Instant)>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
     /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
@@ -492,28 +492,34 @@ impl BluetoothSubsystem {
             arriving.filter(has_to_go).collect()
         };
         for addr in too_late {
-            self.send_away(mgmt, addr).await;
+            self.send_away(mgmt, addr);
         }
     }
 
     #[cfg(target_os = "linux")]
-    async fn send_away(&mut self, mgmt: &mgmt::MgmtSocket, addr: Address) {
+    fn send_away(&mut self, mgmt: &mgmt::MgmtSocket, addr: Address) {
+        self.expect_to_leave(addr);
+        mgmt.disconnect(&addr);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn expect_to_leave(&mut self, addr: Address) {
         self.arriving.retain(|(a, _)| *a != addr);
-        if !self.leaving.contains(&addr) {
-            self.leaving.push(addr);
-        }
-        mgmt.disconnect(&addr).await;
+        self.leaving.retain(|(a, _)| *a != addr);
+        self.leaving.push((addr, Instant::now()));
     }
 
     /// Asks again for what the kernel had no time for, and forgets what is over.
     #[cfg(target_os = "linux")]
     async fn look_after_leaving(&mut self, mgmt: &mgmt::MgmtSocket) {
-        for addr in &self.leaving {
+        self.leaving
+            .retain(|(_, since)| since.elapsed() < door::REFUSED);
+        for (addr, _) in &self.leaving {
             let is_refused = self.door.lock().is_refused(addr);
             if is_refused {
                 mgmt.refuse_key(addr).await;
             } else {
-                mgmt.disconnect(addr).await;
+                mgmt.disconnect(addr);
             }
         }
         let is_over = self.door.lock().forget_refused(Instant::now());
@@ -657,7 +663,7 @@ impl Subsystem for BluetoothSubsystem {
                 vol_registered: avrcp_vol_registered.clone(),
             };
             self.avrcp_handles = Some(handles.clone());
-            avrcp::spawn_avctp(avctp_fd, self.door.clone(), handles);
+            avrcp::spawn_avctp(avctp_fd, self.door.clone(), avdtp_tx.clone(), handles);
             info!(
                 "Bluetooth: AVCTP target listening on PSM {}",
                 avrcp::PSM_AVCTP
@@ -1064,7 +1070,7 @@ impl BluetoothSubsystem {
         info!("Bluetooth: waiting for a new phone");
         self.auto_reconnect_retries = 0;
         if let Some(phone) = connected {
-            self.send_away(mgmt, phone).await;
+            self.send_away(mgmt, phone);
         }
         self.apply_door(mgmt).await;
         true
@@ -1110,7 +1116,7 @@ impl BluetoothSubsystem {
     async fn handle_mgmt_event(&mut self, mgmt: &mut mgmt::MgmtSocket, event: mgmt::MgmtEvent) {
         match event {
             mgmt::MgmtEvent::DeviceConnected { addr, name, .. } => {
-                self.leaving.retain(|a| *a != addr); // so it had left
+                self.leaving.retain(|(a, _)| *a != addr); // so it had left
                 self.arriving.retain(|(a, _)| *a != addr);
                 let strangers = {
                     let door = self.door.lock();
@@ -1132,13 +1138,13 @@ impl BluetoothSubsystem {
                     _ => {
                         // Anyone nearby can cause this, so it doesn't belong in the log.
                         debug!("Bluetooth: {} has to go", l2cap::bdaddr_to_string(&addr));
-                        self.send_away(mgmt, addr).await;
+                        self.send_away(mgmt, addr);
                     }
                 }
             }
             mgmt::MgmtEvent::DeviceDisconnected { addr, .. } => {
                 self.arriving.retain(|(a, _)| *a != addr);
-                self.leaving.retain(|a| *a != addr);
+                self.leaving.retain(|(a, _)| *a != addr);
                 let was_refused = self.door.lock().is_gone(&addr);
                 if was_refused {
                     mgmt.restore_keys().await;
@@ -1167,10 +1173,7 @@ impl BluetoothSubsystem {
                 if !takes(&self.door.lock()) {
                     debug!("Bluetooth: {} may not pair", l2cap::bdaddr_to_string(&addr));
                     self.door.lock().refuse(addr, Instant::now());
-                    self.arriving.retain(|(a, _)| *a != addr);
-                    if !self.leaving.contains(&addr) {
-                        self.leaving.push(addr);
-                    }
+                    self.expect_to_leave(addr);
                     mgmt.refuse_key(&addr).await;
                     return;
                 }

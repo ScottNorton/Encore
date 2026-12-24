@@ -95,6 +95,9 @@ pub enum MgmtEvent {
 /// Wrapper around the Bluetooth management socket.
 pub struct MgmtSocket {
     fd: AsyncFd<OwnedFd>,
+    /// Only asks to end connections. Whoever does that is the only one that the kernel doesn't tell
+    /// when the device has left, and the other socket has to know.
+    goodbye: OwnedFd,
     /// In-memory link keys, loaded from file at startup.
     link_keys: Vec<LinkKey>,
     /// Nobody has ever paired: there is no file with keys, or a good one without any.
@@ -114,9 +117,13 @@ struct LinkKey {
 impl MgmtSocket {
     /// Open the management socket and bind to HCI_CHANNEL_CONTROL.
     pub fn open() -> Result<Self> {
-        let fd = l2cap::mgmt_socket().context("failed to create mgmt socket")?;
-        l2cap::mgmt_bind(fd.as_raw_fd()).context("failed to bind mgmt socket")?;
-        l2cap::set_nonblocking(fd.as_raw_fd()).context("failed to set mgmt nonblocking")?;
+        let open = || -> Result<OwnedFd> {
+            let fd = l2cap::mgmt_socket().context("failed to create mgmt socket")?;
+            l2cap::mgmt_bind(fd.as_raw_fd()).context("failed to bind mgmt socket")?;
+            l2cap::set_nonblocking(fd.as_raw_fd()).context("failed to set mgmt nonblocking")?;
+            Ok(fd)
+        };
+        let (fd, goodbye) = (open()?, open()?);
         let async_fd = AsyncFd::new(fd).context("failed to create AsyncFd for mgmt")?;
 
         let stored = load_link_keys_from_file();
@@ -133,6 +140,7 @@ impl MgmtSocket {
 
         Ok(Self {
             fd: async_fd,
+            goodbye,
             link_keys,
             is_new,
         })
@@ -239,12 +247,7 @@ impl MgmtSocket {
 
     /// Send a management command (fire-and-forget).
     pub async fn send_cmd(&self, opcode: u16, index: u16, params: &[u8]) -> Result<()> {
-        let mut msg = Vec::with_capacity(6 + params.len());
-        msg.extend_from_slice(&opcode.to_le_bytes());
-        msg.extend_from_slice(&index.to_le_bytes());
-        msg.extend_from_slice(&(params.len() as u16).to_le_bytes());
-        msg.extend_from_slice(params);
-
+        let msg = message(opcode, index, params);
         loop {
             let mut guard = self.fd.writable().await?;
             match guard.try_io(|inner| {
@@ -377,10 +380,16 @@ impl MgmtSocket {
         }
     }
 
-    pub async fn disconnect(&self, addr: &[u8; 6]) {
+    /// Asks the kernel to end a connection. It may be busy with another one, so ask again until
+    /// there is a [`MgmtEvent::DeviceDisconnected`].
+    pub fn disconnect(&self, addr: &[u8; 6]) {
+        let fd = self.goodbye.as_raw_fd();
+        // The answers and events that come here are of no use, but must not pile up.
+        let mut buf = [0u8; 1024];
+        while l2cap::raw_read(fd, &mut buf).is_ok_and(|n| n > 0) {}
         let mut params = [0u8; 7]; // the last one is the type, BR/EDR
         params[..6].copy_from_slice(addr);
-        if let Err(e) = self.send_cmd(MGMT_OP_DISCONNECT, 0, &params).await {
+        if let Err(e) = l2cap::raw_write(fd, &message(MGMT_OP_DISCONNECT, 0, &params)) {
             warn!("Bluetooth mgmt: DISCONNECT failed: {}", e);
         }
     }
@@ -551,7 +560,7 @@ impl MgmtSocket {
             BtAction::Disconnect { addr } => {
                 if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr) {
                     info!("Bluetooth mgmt: disconnecting {}", addr);
-                    self.disconnect(&bdaddr).await;
+                    self.disconnect(&bdaddr);
                 }
             }
             BtAction::Forget { addr } => {
@@ -600,6 +609,15 @@ impl MgmtSocket {
         // which require &mut self. For the fire-and-forget action handler,
         // the main loop should call remove_link_key() after the command completes.
     }
+}
+
+fn message(opcode: u16, index: u16, params: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(6 + params.len());
+    msg.extend_from_slice(&opcode.to_le_bytes());
+    msg.extend_from_slice(&index.to_le_bytes());
+    msg.extend_from_slice(&(params.len() as u16).to_le_bytes());
+    msg.extend_from_slice(params);
+    msg
 }
 
 // ── Event parsing ──

@@ -48,7 +48,8 @@ enum AvdtpState {
 /// main loop to update mixer-slot/group/UI state, never to stop the reader.
 #[derive(Debug)]
 pub enum AvdtpEvent {
-    /// A device has connected and proven that it is the paired one with this address.
+    /// A device has connected, for sound or as a remote control, and proven that it is the paired
+    /// one with this address.
     Connected { addr: [u8; 6] },
     /// First START after OPEN — a reader thread is now producing audio.
     Streaming { codec: A2dpCodec },

@@ -110,7 +110,7 @@ You can choose between two looks:
 | **One more step** | The key or the address of your Home Assistant is missing. The text next to it says which. |
 | **Home Assistant says that the key is wrong** | Make a new one, and enter it there. |
 | **Waiting for Home Assistant** | Look in the [log](troubleshooting.md). If it says that only another address may connect, that is the one Home Assistant really has. With "a different key", Home Assistant still has an old one. |
-| **It understands you, but says nothing** | The log says why. The speaker only fetches answers from Home Assistant itself, so its address under **Settings > System > Network** has to lead there, and not to a proxy on another device. If it starts with `https`, its certificate has to be one that browsers trust. |
+| **It understands you, but says nothing** | The log says why. The speaker only fetches answers from Home Assistant itself, so its address under **Settings > System > Network** has to lead there, and not to a proxy on another device. If it starts with `https`, its certificate has to be one that browsers trust. The speaker also blocks ports 80 and 443 of other devices at home, which an address without a port leads to. Use Home Assistant's own port there, usually `:8123`. |
 | **Ready**, but no wake word | Home Assistant has none set up for this assistant. Once it has one, it takes up to a minute. |
 | **The ring flashes for a moment** | Something went wrong, or the microphones are off. The log has Home Assistant's code for it, such as `stt-no-text-recognized`: it didn't understand anything. |
 | **It keeps thinking for a minute** | Only with Wyoming: Home Assistant had nothing to say, and doesn't tell the speaker. Touch the top to go on at once. |

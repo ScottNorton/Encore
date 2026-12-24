@@ -8,6 +8,7 @@
 //! - If the address is encrypted, the name in it has to match the certificate, as in a browser.
 //! - It reads no faster than people can listen, so a long announcement doesn't fill the memory.
 
+use crate::home::{is_private, SERVICES};
 use crate::http;
 use crate::voice::Format;
 use anyhow::{bail, ensure, Context, Result};
@@ -225,10 +226,18 @@ impl Place {
             );
         }
         let usual = if is_encrypted { 443 } else { 80 };
+        let port = authority.port_u16().unwrap_or(usual);
+        // The firewall keeps everything on this speaker away from other devices' dashboards. Without
+        // this, the log would only say that there is no connection.
+        let is_blocked = is_private(home) && SERVICES.contains(&port);
+        ensure!(
+            !is_blocked,
+            "the speaker blocks port {port} at home, use Home Assistant's own port"
+        );
         let path = uri.path_and_query().map_or("/", |path| path.as_str());
         Ok(Place {
             home,
-            port: authority.port_u16().unwrap_or(usual),
+            port,
             is_encrypted,
             name: name.to_string(),
             host: authority.to_string(),
@@ -431,7 +440,14 @@ pub mod tests {
         assert_eq!((place.home, place.port), (home, 8123));
         assert!(place.is_encrypted);
         assert_eq!((&*place.name, &*place.path), ("ha.example", "/api/tts?x=1"));
-        assert_eq!(Place::of("http://192.168.1.10/x", home).unwrap().port, 80);
+        // The firewall doesn't let these through at home, but on the internet it does.
+        for address in ["http://192.168.1.10/x", "https://ha.example/x"] {
+            let why = Place::of(address, home).unwrap_err().to_string();
+            assert!(why.contains("Home Assistant's own port"), "{why}");
+        }
+        let away: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(Place::of("http://ha.example/x", away).unwrap().port, 80);
+        assert_eq!(Place::of("https://ha.example/x", away).unwrap().port, 443);
         for bad in [
             "http://192.168.1.11/x",
             "http://127.0.0.1/x",

@@ -738,7 +738,7 @@ impl Core<'_> {
             Some(News::Failed { no_wake_word, why }) => {
                 if LOG.take() {
                     let mut why = why;
-                    tidy(&mut why, 60);
+                    tidy(&mut why, 100);
                     warn!("Voice: Home Assistant has a problem: {why}");
                 }
                 if let Some(reply) = &mut self.reply {

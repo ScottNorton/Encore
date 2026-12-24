@@ -483,14 +483,12 @@ impl Subsystem for BluetoothSubsystem {
             let avctp_fd = l2cap::l2cap_socket().context("AVCTP: socket")?;
             l2cap::l2cap_bind(avctp_fd.as_raw_fd(), avrcp::PSM_AVCTP).context("AVCTP: bind")?;
             l2cap::l2cap_listen(avctp_fd.as_raw_fd(), 2).context("AVCTP: listen")?;
-            // AVRCP target: absolute volume -> master volume. Seed current volume
-            // at mid-scale; the controller overwrites it on connect.
-            let avrcp_cur_vol = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(50));
-            let (news_tx, news_rx) = mpsc::unbounded_channel();
+            // AVRCP target: absolute volume -> master volume.
+            let (news_tx, news_rx) = mpsc::channel(16);
             avrcp::spawn_avctp(
                 avctp_fd,
                 news_tx,
-                avrcp_cur_vol,
+                self.plug.volume.level.clone(),
                 avrcp_fd.clone(),
                 avrcp_vol_label.clone(),
                 avrcp_vol_registered.clone(),

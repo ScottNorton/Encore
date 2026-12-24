@@ -23,7 +23,7 @@ use super::l2cap;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 #[cfg(target_os = "linux")]
 use tracing::{info, warn};
 
@@ -49,17 +49,18 @@ pub enum News {
     },
 }
 
-/// Spawn the AVCTP accept loop. `news` carries what the controller has to say,
-/// and `cur_vol` is read to answer volume notifications. `session_fd` exposes the active socket as a shared owning handle so the
-/// subsystem can send transport keys / volume notifications. It holds an
+/// Spawn the AVCTP accept loop. `news` carries what the controller has to say. It has
+/// to wait while nobody takes that, or a phone could fill the memory. `volume` is what
+/// the speaker is set to, for the answers to the controller. `session_fd` exposes the
+/// active socket as a shared owning handle so the subsystem can send transport keys / volume notifications. It holds an
 /// `Arc<OwnedFd>` (not a raw int) so a writer that has cloned it keeps the
 /// descriptor alive — the session can't close it out from under an in-flight
 /// write, and the SEQPACKET socket keeps concurrent writes atomic.
 #[cfg(target_os = "linux")]
 pub fn spawn_avctp(
     listener: OwnedFd,
-    news: mpsc::UnboundedSender<News>,
-    cur_vol: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    news: mpsc::Sender<News>,
+    volume: watch::Receiver<u8>,
     session_fd: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<OwnedFd>>>>,
     vol_label: std::sync::Arc<std::sync::atomic::AtomicU8>,
     vol_registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -83,12 +84,12 @@ pub fn spawn_avctp(
                         // the publication before our own clone drops (and closes it).
                         let fd = std::sync::Arc::new(fd);
                         *session_fd.lock().unwrap() = Some(fd.clone());
-                        let _ = news.send(News::Connected);
-                        avctp_session(fd.as_raw_fd(), &news, &cur_vol, &vol_label, &vol_registered);
+                        let _ = news.blocking_send(News::Connected);
+                        avctp_session(fd.as_raw_fd(), &news, &volume, &vol_label, &vol_registered);
                         *session_fd.lock().unwrap() = None;
                         vol_registered.store(false, Ordering::Relaxed);
                         info!("AVRCP: AVCTP session ended");
-                        let _ = news.send(News::Disconnected);
+                        let _ = news.blocking_send(News::Disconnected);
                     }
                     Err(e) => {
                         if e.kind() == std::io::ErrorKind::Interrupted {
@@ -108,8 +109,8 @@ pub fn spawn_avctp(
 #[cfg(target_os = "linux")]
 fn avctp_session(
     raw: RawFd,
-    news: &mpsc::UnboundedSender<News>,
-    cur_vol: &std::sync::atomic::AtomicU8,
+    news: &mpsc::Sender<News>,
+    volume: &watch::Receiver<u8>,
     vol_label: &std::sync::atomic::AtomicU8,
     vol_registered: &std::sync::atomic::AtomicBool,
 ) {
@@ -124,7 +125,7 @@ fn avctp_session(
     let _ = l2cap::raw_write(raw, &build_register(4, EVENT_PLAYBACK_POS_CHANGED, 1));
     let mut cur_duration: u32 = 0;
     let tell_position = |position_ms, duration_ms| {
-        let _ = news.send(News::Position {
+        let _ = news.blocking_send(News::Position {
             position_ms,
             duration_ms,
         });
@@ -149,7 +150,7 @@ fn avctp_session(
             // Controller side: a response to one of our queries.
             match parse_ct_response(frame) {
                 CtEvent::Track(t) => {
-                    let _ = news.send(News::Track(t));
+                    let _ = news.blocking_send(News::Track(t));
                 }
                 CtEvent::TrackChanged => {
                     // Re-register (notifications are one-shot) and re-query the
@@ -174,10 +175,9 @@ fn avctp_session(
         }
 
         // Target side: a command addressed to us.
-        let action = handle_frame(frame, cur_vol.load(Ordering::Relaxed));
+        let action = handle_frame(frame, *volume.borrow());
         if let Some(pct) = action.set_volume_pct {
-            cur_vol.store(pct, Ordering::Relaxed);
-            let _ = news.send(News::Volume(pct));
+            let _ = news.blocking_send(News::Volume(pct));
             info!("AVRCP: absolute volume -> {}%", pct);
         }
         if let Some(label) = action.register_vol_label {

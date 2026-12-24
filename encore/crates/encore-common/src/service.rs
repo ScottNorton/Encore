@@ -142,6 +142,8 @@ pub enum Value {
 #[serde(default)]
 pub struct Playing {
     pub is_playing: bool,
+    /// It may only be a short sound, such as a phone's notification.
+    pub may_be_brief: bool,
     /// What plays or is paused. Without it, the `prompt` is shown.
     pub track: Option<Track>,
     /// Goes on by itself while something plays, so it is only sent after a jump.

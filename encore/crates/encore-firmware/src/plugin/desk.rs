@@ -311,15 +311,20 @@ impl Desk {
 
     /// Tells the group what plays here. Whoever had to make way doesn't, even if it takes a while
     /// to stop.
-    fn tell_group(&self, now: &mut Now, following: bool, at: Duration) {
+    fn tell_group(&self, now: &mut Now, at: Duration) {
         let Now { seats, turns, .. } = now;
         for (i, seat) in seats.iter_mut().enumerate() {
             seat.plays_since = (seat.playing.is_playing).then(|| seat.plays_since.unwrap_or(at));
-            // Whatever starts here ends what another speaker plays for the group. A phone's
-            // notification isn't worth that.
-            let wait = following && seat.card.manners == Manners::Phone;
-            let wait = if wait { CHIME } else { Duration::ZERO };
+            // Whatever starts here ends the music on the other speakers. A phone's notification
+            // isn't worth that.
+            let wait = if seat.playing.may_be_brief {
+                CHIME
+            } else {
+                Duration::ZERO
+            };
             let plays = seat.plays_since.is_some_and(|since| at >= since + wait);
+            // What counts goes on to count, even if the phone's player stops and a game goes on.
+            let plays = plays || seat.in_group && seat.playing.is_playing;
             let plays = plays && !turns.is_leaving(i);
             if plays == seat.in_group {
                 continue;
@@ -532,7 +537,7 @@ impl Desk {
                 Step::Silence(i, on) => now.seats[i].sound.set_paused(on),
             }
         }
-        self.tell_group(&mut now, following, at);
+        self.tell_group(&mut now, at);
         self.check_front(&mut now);
     }
 }

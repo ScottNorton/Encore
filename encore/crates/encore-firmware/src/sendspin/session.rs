@@ -576,6 +576,7 @@ impl Session {
         });
         let controls = self.controls.as_ref();
         Playing {
+            may_be_brief: false,
             is_playing,
             position_ms: metadata.map_or(0, |m| self.position_ms(m)),
             shuffle: controls.is_some_and(|c| c.shuffle),

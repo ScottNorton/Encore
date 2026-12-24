@@ -592,26 +592,42 @@ fn a_phone_that_had_to_make_way_no_longer_leads_the_group() {
 
 #[test]
 fn a_notification_does_not_stop_the_music_in_other_rooms() {
-    let mut room = Room::new("group-ding");
-    let phone = room.desk.join(&PHONE, MixerSlot::new());
-    let look = |room: &mut Room, ms| {
-        room.desk.look(false, Duration::from_millis(ms));
-        told(room)
-    };
-    room.following.send(true).unwrap();
-    phone.show.playing(plays("Ding"));
-    assert_eq!(look(&mut room, 0), []);
-    assert_eq!(look(&mut room, 4_500), []);
-    phone.show.playing(paused("Ding"));
-    assert_eq!(look(&mut room, 4_600), []);
-    phone.show.playing(plays("Song"));
-    assert_eq!(look(&mut room, 5_000), []);
-    let starts = [("phone".into(), true)];
-    assert_eq!(look(&mut room, 10_000), starts);
-    // From now on, this speaker leads, and nothing changes.
-    room.following.send(false).unwrap();
-    assert_eq!(look(&mut room, 10_100), []);
-    assert_eq!(look(&mut room, 16_000), []);
+    // While another speaker leads, and while nobody does because each one plays for itself.
+    for following in [true, false] {
+        let mut room = Room::new(if following {
+            "group-ding"
+        } else {
+            "group-ding-alone"
+        });
+        let phone = room.desk.join(&PHONE, MixerSlot::new());
+        let look = |room: &mut Room, ms| {
+            room.desk.look(false, Duration::from_millis(ms));
+            told(room)
+        };
+        let brief = |title| Playing {
+            may_be_brief: true,
+            ..plays(title)
+        };
+        let starts = [("phone".to_string(), true)];
+        let stops = [("phone".to_string(), false)];
+        room.following.send(following).unwrap();
+        phone.show.playing(brief("Ding"));
+        assert_eq!(look(&mut room, 0), []);
+        assert_eq!(look(&mut room, 4_900), []);
+        phone.show.playing(paused("Ding"));
+        assert_eq!(look(&mut room, 5_000), []);
+        // It says that it plays, so nobody has to wait.
+        phone.show.playing(plays("Song"));
+        assert_eq!(look(&mut room, 5_100), starts);
+        phone.show.playing(brief("Game"));
+        assert_eq!(look(&mut room, 5_200), [], "it goes on");
+        phone.show.playing(paused("Game"));
+        assert_eq!(look(&mut room, 5_300), stops);
+        // It says nothing, but it goes on for longer than any notification.
+        phone.show.playing(brief("Film"));
+        assert_eq!(look(&mut room, 6_000), []);
+        assert_eq!(look(&mut room, 11_000), starts);
+    }
 }
 
 #[test]

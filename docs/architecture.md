@@ -44,8 +44,9 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `network/` | wpa_supplicant control, firewall, AP mode, mDNS (`encore.local`), NTP, DNS management, RPS | yes |
 | `web/` | Axum HTTPS server, REST API, WebSocket, embedded WASM dashboard | yes |
 | `watchdog.rs` | SoC `/dev/watchdog` (10s pet) — MCU has no watchdog | yes |
-| `spotify.rs` | librespot-core integration, mDNS discovery | no |
-| `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ) | no |
+| `plugin/` | The socket every music service plugs into: whose turn it is, orders, what the dashboard shows ([details](plugins.md)) | yes |
+| `spotify/` | Plugin: downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
+| `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ). Uses the same socket | no |
 | `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
 | `vpn/` | WireGuard via boringtun (userspace TUN) | no |
@@ -94,7 +95,8 @@ The AP is kept active for remote access.
 |-------------|-----------|---------|
 | `/factory_setting` | yaffs2 | Factory calibration data (read-only in practice) |
 | `/lsync` | yaffs2 | User data: config, logs, WiFi credentials, Encore binary |
-| `/data` | tmpfs | Runtime data: Spotify cache, WiFi state |
+| `/data` | tmpfs | Runtime data: WiFi state |
+| `/run/encore-spotify` | tmpfs | Spotify's player with its libraries, data and cache |
 
 Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at startup).
 
@@ -134,6 +136,8 @@ rejected, and CORS is limited to that same allowlist.
 | `/api/factory-reset` | POST | Delete the settings and the saved WiFi network, then reboot into setup mode |
 | `/api/setup` | GET | Check setup mode status |
 | `/api/setup/complete` | POST | Finalize first-boot setup |
+| `/api/services/{id}` | POST | Change a setting of a service, or switch it on or off. See [plugins.md](plugins.md) |
+| `/api/spotify` | POST, DELETE | Set Spotify up with a key, or remove it. See [spotify.md](spotify.md) |
 | `/ca.crt` | GET | Download TLS CA certificate |
 | `/ws` | GET | WebSocket upgrade for real-time telemetry |
 
@@ -144,10 +148,10 @@ Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](t
 The WebSocket at `/ws` carries bidirectional messages:
 
 - **ServerMsg** (firmware → dashboard): system status, subsystem health, audio levels,
-  spectrum/waveform data, track changes, Bluetooth events, LED state, crash reports,
+  spectrum/waveform data, music services and what they play, Bluetooth events, LED state, crash reports,
   EQ/DRC state, DSP info, group sync status, boot mode, WiFi connect results,
   time sync status, network info with signal quality
-- **ClientMsg** (dashboard → firmware): volume control, Spotify playback, Bluetooth
+- **ClientMsg** (dashboard → firmware): volume control, orders for whatever plays, Bluetooth
   management, LED animations, WiFi config, EQ/DRC parameters, DSP register access,
   speaker group settings, group channel assignment, debug mode, subsystem restart
 
@@ -159,7 +163,7 @@ type definitions.
 The web dashboard is a single-page WASM application (`encore-wasm` crate) embedded in the Encore binary via `rust-embed`. It provides:
 
 - 5 pages: Stage, Sound, Lights, Groups, Settings. Setup is a separate full-screen mode (hides the navigation) shown on first boot.
-- Settings holds Network, Devices (Bluetooth), Integrations (Home Assistant and voice), and System. System holds Status, Health, Logs, Crash log, Firmware update, Reboot, About, Appearance, and Advanced (the full configuration editor).
+- Settings holds Network, Devices (Bluetooth), Services (the music services, voice, and Home Assistant), and System. System holds Status, Health, Logs, Crash log, Firmware update, Reboot, About, Appearance, and Advanced (the full configuration editor).
 - Canvas 2D graphics: LED ring visualization, VU meter, EQ curve, sparkline, knob
 - Real-time telemetry via WebSocket (`/ws`)
 - PWA with offline support
@@ -214,7 +218,7 @@ For cross-subnet discovery (where mDNS doesn't reach), static bootstrap peers ca
 
 ### Leader Election
 
-When audio starts playing on a speaker, it triggers a leader election. A speaker that is playing something always beats one that isn't. Between speakers that are both playing, the one with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Only Spotify and Bluetooth audio sources trigger elections; Wyoming TTS playback does not.
+When audio starts playing on a speaker, it triggers a leader election. A speaker that is playing something always beats one that isn't. Between speakers that are both playing, the one with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Every music service triggers elections. The assistant's voice does not.
 
 ### Audio Streaming
 

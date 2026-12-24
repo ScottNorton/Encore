@@ -78,8 +78,8 @@ paths or hardware timing should be confirmed on the speaker.
   (`encore_common::avrcp`, socket layer in `bluetooth/avrcp.rs`) answers the Unit/Subunit
   handshake, absolute-volume set/notify (both directions), `GetElementAttributes`
   (title/artist/album), `GetPlayStatus`/position notifications, and passthrough
-  play/pause/next/prev. The dashboard shows a Now Playing card with transport buttons and
-  a progress bar on both the Stage and Devices pages.
+  play/pause/next/prev. The dashboard shows it in the player on the Stage, like any other
+  service.
 
 Not implemented here, with reason:
 
@@ -283,8 +283,7 @@ answers the Unit/Subunit Info handshake, `GetCapabilities`, absolute-volume
 speaker, and the speaker's own volume changes notify a registered phone), and — as
 Controller — queries `GetElementAttributes` (title/artist/album), `GetPlayStatus` and
 live position notifications, and sends passthrough play/pause/next/prev. The dashboard
-renders a Now Playing card (title/artist, transport buttons, progress bar) on both the
-Stage and Devices pages. All the pure wire-codec logic is host-tested (25 unit tests:
+shows it in the player on the Stage. All the pure wire-codec logic is host-tested (25 unit tests:
 17 in `encore_common::avrcp`, 8 in `encore_common::sdp`).
 
 ---

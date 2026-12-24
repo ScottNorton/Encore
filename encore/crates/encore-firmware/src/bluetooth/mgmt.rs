@@ -14,11 +14,10 @@ use tracing::{debug, info, warn};
 
 const MGMT_OP_READ_INFO: u16 = 0x0004;
 const MGMT_OP_SET_POWERED: u16 = 0x0005;
-const MGMT_OP_SET_DISCOVERABLE: u16 = 0x0006;
+pub const MGMT_OP_SET_DISCOVERABLE: u16 = 0x0006;
 const MGMT_OP_SET_CONNECTABLE: u16 = 0x0007;
-const MGMT_OP_SET_PAIRABLE: u16 = 0x0009;
+pub const MGMT_OP_SET_PAIRABLE: u16 = 0x0009;
 const MGMT_OP_SET_SSP: u16 = 0x000B;
-const MGMT_OP_SET_DEV_CLASS: u16 = 0x000D;
 pub const MGMT_OP_SET_LOCAL_NAME: u16 = 0x000F;
 const MGMT_OP_LOAD_LINK_KEYS: u16 = 0x0012;
 const MGMT_OP_DISCONNECT: u16 = 0x0014;
@@ -26,6 +25,7 @@ const MGMT_OP_SET_IO_CAPABILITY: u16 = 0x0018;
 const MGMT_OP_PAIR_DEVICE: u16 = 0x0019;
 const MGMT_OP_UNPAIR_DEVICE: u16 = 0x001B;
 const MGMT_OP_USER_CONFIRM_REPLY: u16 = 0x001C;
+const MGMT_OP_USER_CONFIRM_NEG_REPLY: u16 = 0x001D;
 const MGMT_OP_START_DISCOVERY: u16 = 0x0023;
 const MGMT_OP_STOP_DISCOVERY: u16 = 0x0024;
 
@@ -40,10 +40,13 @@ const MGMT_EV_USER_CONFIRM_REQUEST: u16 = 0x000F;
 const MGMT_EV_DEVICE_FOUND: u16 = 0x0012;
 
 /// Link key file path.
-const BT_KEYS_PATH: &str = "/lsync/encore/bt_keys";
+pub const BT_KEYS_PATH: &str = "/lsync/encore/bt_keys";
 
 /// Size of one link key entry: bdaddr(6) + addr_type(1) + key_type(1) + val(16) + pin_len(1).
 const LINK_KEY_SIZE: usize = 25;
+
+/// The kernel takes messages of up to 1028 bytes, and all keys have to fit into one.
+const MOST_KEYS: usize = 40;
 
 /// Events parsed from the management socket.
 #[derive(Debug)]
@@ -91,8 +94,14 @@ pub enum MgmtEvent {
 /// Wrapper around the Bluetooth management socket.
 pub struct MgmtSocket {
     fd: AsyncFd<OwnedFd>,
+    /// Only asks to end connections. Whoever does that is the only one that the kernel doesn't tell
+    /// when the device has left, and the other socket has to know.
+    goodbye: OwnedFd,
     /// In-memory link keys, loaded from file at startup.
     link_keys: Vec<LinkKey>,
+    /// Nobody has ever paired: there is no file with keys. An empty one means that the last device
+    /// was forgotten.
+    is_new: bool,
 }
 
 /// A stored link key.
@@ -108,12 +117,24 @@ struct LinkKey {
 impl MgmtSocket {
     /// Open the management socket and bind to HCI_CHANNEL_CONTROL.
     pub fn open() -> Result<Self> {
-        let fd = l2cap::mgmt_socket().context("failed to create mgmt socket")?;
-        l2cap::mgmt_bind(fd.as_raw_fd()).context("failed to bind mgmt socket")?;
-        l2cap::set_nonblocking(fd.as_raw_fd()).context("failed to set mgmt nonblocking")?;
+        let open = || -> Result<OwnedFd> {
+            let fd = l2cap::mgmt_socket().context("failed to create mgmt socket")?;
+            l2cap::mgmt_bind(fd.as_raw_fd()).context("failed to bind mgmt socket")?;
+            l2cap::set_nonblocking(fd.as_raw_fd()).context("failed to set mgmt nonblocking")?;
+            Ok(fd)
+        };
+        let (fd, goodbye) = (open()?, open()?);
+        // A lost message could be the one about a key that somebody wasn't allowed to make.
+        l2cap::set_receive_buffer(fd.as_raw_fd(), 1 << 20).context("mgmt receive buffer")?;
         let async_fd = AsyncFd::new(fd).context("failed to create AsyncFd for mgmt")?;
 
-        let link_keys = load_link_keys_from_file().unwrap_or_default();
+        let stored = load_link_keys_from_file();
+        if let Err(e) = &stored {
+            warn!("Bluetooth mgmt: the list of paired devices can't be read: {e:#}");
+        }
+        let is_new = stored.as_ref().is_ok_and(Option::is_none);
+        let mut link_keys = stored.ok().flatten().unwrap_or_default();
+        link_keys.drain(..link_keys.len().saturating_sub(MOST_KEYS));
         info!(
             "Bluetooth mgmt: loaded {} stored link keys",
             link_keys.len()
@@ -121,7 +142,9 @@ impl MgmtSocket {
 
         Ok(Self {
             fd: async_fd,
+            goodbye,
             link_keys,
+            is_new,
         })
     }
 
@@ -169,15 +192,8 @@ impl MgmtSocket {
             ),
         }
 
-        // 5. SET_DEV_CLASS — Audio (0x04), Loudspeaker (0x14)
-        // Non-fatal: device class is cosmetic (affects phone icon) not functional.
-        match self
-            .send_and_wait(MGMT_OP_SET_DEV_CLASS, 0, &[0x14, 0x04])
-            .await
-        {
-            Ok(_) => info!("Bluetooth mgmt: device class set (Audio/Loudspeaker)"),
-            Err(e) => warn!("Bluetooth mgmt: SET_DEV_CLASS: {} (continuing)", e),
-        }
+        // 5. The device class is set over HCI. The command for it here would drop the part that says
+        // "audio", because it only takes the rest.
 
         // 6. SET_LOCAL_NAME — device name (249 bytes max, zero-padded)
         let mut name_buf = [0u8; 260]; // 249 name + 11 short_name
@@ -191,18 +207,16 @@ impl MgmtSocket {
         // 7. LOAD_LINK_KEYS — restore paired devices
         self.load_link_keys().await?;
 
-        // 8-10. Enable adapter features
+        // 8-10. Enable adapter features. Nobody can see the speaker or pair with it until the
+        // subsystem says so.
+        self.send_and_wait(MGMT_OP_SET_PAIRABLE, 0, &[0x00])
+            .await
+            .context("SET_PAIRABLE failed")?;
+        // This is the last one. While it waits for an answer, it overlooks whoever makes a key.
+        // SET_DISCOVERABLE only works after it.
         self.send_and_wait(MGMT_OP_SET_CONNECTABLE, 0, &[0x01])
             .await
             .context("SET_CONNECTABLE failed")?;
-        self.send_and_wait(MGMT_OP_SET_PAIRABLE, 0, &[0x01])
-            .await
-            .context("SET_PAIRABLE failed")?;
-
-        // SET_DISCOVERABLE with timeout=0 (forever): [val: u8, timeout: u16 LE]
-        self.send_and_wait(MGMT_OP_SET_DISCOVERABLE, 0, &[0x01, 0x00, 0x00])
-            .await
-            .context("SET_DISCOVERABLE failed")?;
 
         info!("Bluetooth mgmt: adapter configured as '{}'", name);
         Ok(bdaddr)
@@ -224,14 +238,24 @@ impl MgmtSocket {
         }
     }
 
+    /// The next event that is already there, if any.
+    pub fn try_event(&self) -> Result<Option<MgmtEvent>> {
+        let mut buf = [0u8; 1024];
+        loop {
+            match l2cap::raw_read(self.fd.as_raw_fd(), &mut buf) {
+                Ok(n) if n >= 6 => return Ok(Some(parse_mgmt_event(&buf[..n]))),
+                Ok(0) => anyhow::bail!("the management socket is closed"),
+                Ok(_) => {} // runt packet
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// Send a management command (fire-and-forget).
     pub async fn send_cmd(&self, opcode: u16, index: u16, params: &[u8]) -> Result<()> {
-        let mut msg = Vec::with_capacity(6 + params.len());
-        msg.extend_from_slice(&opcode.to_le_bytes());
-        msg.extend_from_slice(&index.to_le_bytes());
-        msg.extend_from_slice(&(params.len() as u16).to_le_bytes());
-        msg.extend_from_slice(params);
-
+        let msg = message(opcode, index, params);
         loop {
             let mut guard = self.fd.writable().await?;
             match guard.try_io(|inner| {
@@ -333,6 +357,58 @@ impl MgmtSocket {
 
     /// Load stored link keys from file and send LOAD_LINK_KEYS command.
     async fn load_link_keys(&self) -> Result<()> {
+        self.send_and_wait(MGMT_OP_LOAD_LINK_KEYS, 0, &self.keys_for_kernel())
+            .await
+            .context("LOAD_LINK_KEYS failed")?;
+
+        info!("Bluetooth mgmt: loaded {} link keys", self.link_keys.len());
+        Ok(())
+    }
+
+    /// Cuts a device off that has made a key without being allowed to. The kernel took that key, in
+    /// place of the one that belongs to the address. Once the device has left, it needs
+    /// [the right ones](Self::restore_keys) again.
+    pub async fn refuse_key(&self, addr: &[u8; 6]) {
+        // This also ends the connection, and unlike DISCONNECT, works while another one is ending.
+        let mut params = [0u8; 8]; // address, type (BR/EDR), and whether to disconnect
+        params[..6].copy_from_slice(addr);
+        params[7] = 0x01;
+        if let Err(e) = self.send_cmd(MGMT_OP_UNPAIR_DEVICE, 0, &params).await {
+            warn!("Bluetooth mgmt: UNPAIR_DEVICE failed: {}", e);
+        }
+        // That does nothing for somebody without any key.
+        self.disconnect(addr);
+        self.restore_keys().await;
+    }
+
+    /// Gives the kernel all keys again. It throws the one of a refused device away when that has
+    /// left, by its address, which can be that of a paired phone.
+    pub async fn restore_keys(&self) {
+        let keys = self.keys_for_kernel();
+        if let Err(e) = self.send_cmd(MGMT_OP_LOAD_LINK_KEYS, 0, &keys).await {
+            warn!("Bluetooth mgmt: LOAD_LINK_KEYS failed: {}", e);
+        }
+    }
+
+    /// Asks the kernel to end a connection. It may be busy with another one, so ask again until
+    /// there is a [`MgmtEvent::DeviceDisconnected`].
+    pub fn disconnect(&self, addr: &[u8; 6]) {
+        let mut params = [0u8; 7]; // the last one is the type, BR/EDR
+        params[..6].copy_from_slice(addr);
+        self.say_goodbye(MGMT_OP_DISCONNECT, &params);
+    }
+
+    fn say_goodbye(&self, opcode: u16, params: &[u8]) {
+        let fd = self.goodbye.as_raw_fd();
+        // The answers and events that come here are of no use, but must not pile up.
+        let mut buf = [0u8; 1024];
+        while l2cap::raw_read(fd, &mut buf).is_ok_and(|n| n > 0) {}
+        if let Err(e) = l2cap::raw_write(fd, &message(opcode, 0, params)) {
+            warn!("Bluetooth mgmt: 0x{opcode:04x} failed: {e}");
+        }
+    }
+
+    fn keys_for_kernel(&self) -> Vec<u8> {
         let key_count = self.link_keys.len() as u16;
         let mut params = Vec::with_capacity(3 + self.link_keys.len() * LINK_KEY_SIZE);
         params.push(0x00); // debug_keys = false
@@ -346,80 +422,84 @@ impl MgmtSocket {
             params.push(key.pin_len);
         }
 
-        self.send_and_wait(MGMT_OP_LOAD_LINK_KEYS, 0, &params)
-            .await
-            .context("LOAD_LINK_KEYS failed")?;
-
-        info!("Bluetooth mgmt: loaded {} link keys", key_count);
-        Ok(())
+        params
     }
 
-    /// Handle a NEW_LINK_KEY event: store the key and persist to file.
-    pub fn handle_new_link_key(&mut self, event: &MgmtEvent) {
-        if let MgmtEvent::NewLinkKey {
-            store_hint,
+    /// Stores the key of a [`MgmtEvent::NewLinkKey`]. If that fails, it doesn't count either: after a
+    /// restart, nobody would know of it.
+    pub async fn store_key(&mut self, event: &MgmtEvent) -> Result<()> {
+        let MgmtEvent::NewLinkKey {
             addr,
             addr_type,
             key_type,
             key_val,
             pin_len,
+            ..
         } = event
-        {
-            if *store_hint == 0 {
-                debug!("mgmt: new link key with store_hint=0, not storing");
-                return;
+        else {
+            return Ok(());
+        };
+        let mut keys = self.link_keys.clone();
+        let is_same = |k: &LinkKey| k.addr == *addr && k.addr_type == *addr_type;
+        if let Some(k) = keys.iter_mut().find(|k| is_same(k)) {
+            k.key_type = *key_type;
+            k.key_val = *key_val;
+            k.pin_len = *pin_len;
+        } else {
+            if keys.len() >= MOST_KEYS {
+                keys.remove(0); // the oldest
             }
-
-            // Replace existing key for this address or add new
-            let existing = self
-                .link_keys
-                .iter_mut()
-                .find(|k| k.addr == *addr && k.addr_type == *addr_type);
-
-            if let Some(k) = existing {
-                k.key_type = *key_type;
-                k.key_val = *key_val;
-                k.pin_len = *pin_len;
-            } else {
-                self.link_keys.push(LinkKey {
-                    addr: *addr,
-                    addr_type: *addr_type,
-                    key_type: *key_type,
-                    key_val: *key_val,
-                    pin_len: *pin_len,
-                });
-            }
-
-            if let Err(e) = save_link_keys_to_file(&self.link_keys) {
-                warn!("mgmt: failed to save link keys: {}", e);
-            } else {
-                info!(
-                    "mgmt: stored link key for {}",
-                    l2cap::bdaddr_to_string(addr)
-                );
-            }
+            keys.push(LinkKey {
+                addr: *addr,
+                addr_type: *addr_type,
+                key_type: *key_type,
+                key_val: *key_val,
+                pin_len: *pin_len,
+            });
         }
+        save_link_keys_to_file(&keys)?;
+        self.link_keys = keys;
+        self.is_new = false;
+        info!(
+            "mgmt: stored link key for {}",
+            l2cap::bdaddr_to_string(addr)
+        );
+        // The kernel may have got the list without it since it made this key.
+        self.restore_keys().await;
+        Ok(())
     }
 
-    /// Remove a stored link key for the given address.
+    /// Whether nobody has ever paired with this speaker.
+    pub fn is_new(&self) -> bool {
+        self.is_new
+    }
+
     /// Addresses of all bonded devices, for the dashboard's paired list.
     pub fn paired_addrs(&self) -> Vec<[u8; 6]> {
         self.link_keys.iter().map(|k| k.addr).collect()
     }
 
-    pub fn remove_link_key(&mut self, addr: &[u8; 6]) {
-        self.link_keys.retain(|k| k.addr != *addr);
-        if let Err(e) = save_link_keys_to_file(&self.link_keys) {
-            warn!("mgmt: failed to save link keys after removal: {}", e);
-        }
+    /// Forgets a device. If that can't be saved, it stays paired, or it would be back after a restart.
+    pub fn remove_link_key(&mut self, addr: &[u8; 6]) -> Result<()> {
+        let mut keys = self.link_keys.clone();
+        keys.retain(|k| k.addr != *addr);
+        save_link_keys_to_file(&keys)?;
+        self.link_keys = keys;
+        Ok(())
     }
 
-    /// Auto-reply to a USER_CONFIRM_REQUEST (Just Works pairing).
-    pub async fn auto_confirm(&self, addr: &[u8; 6], addr_type: u8) -> Result<()> {
+    /// Answers a USER_CONFIRM_REQUEST. There is no number to compare (Just Works pairing), so it is
+    /// up to the [`Door`](encore_common::door::Door).
+    pub async fn confirm(&self, addr: &[u8; 6], addr_type: u8, yes: bool) -> Result<()> {
         let mut params = [0u8; 7];
         params[..6].copy_from_slice(addr);
         params[6] = addr_type;
-        self.send_cmd(MGMT_OP_USER_CONFIRM_REPLY, 0, &params).await
+        let answer = if yes {
+            MGMT_OP_USER_CONFIRM_REPLY
+        } else {
+            MGMT_OP_USER_CONFIRM_NEG_REPLY
+        };
+        self.send_cmd(answer, 0, &params).await
     }
 
     /// Handle a BtAction from the dashboard.
@@ -445,6 +525,14 @@ impl MgmtSocket {
             .await
         {
             warn!("Bluetooth mgmt: SET_DISCOVERABLE({}) failed: {}", on, e);
+        }
+    }
+
+    /// Whether the kernel lets new devices pair. It makes an exception for those that don't want
+    /// to be paired for good, so every key is checked as well.
+    pub async fn set_pairable(&self, on: bool) {
+        if let Err(e) = self.send_cmd(MGMT_OP_SET_PAIRABLE, 0, &[on.into()]).await {
+            warn!("Bluetooth mgmt: SET_PAIRABLE({}) failed: {}", on, e);
         }
     }
 
@@ -480,12 +568,7 @@ impl MgmtSocket {
             BtAction::Disconnect { addr } => {
                 if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr) {
                     info!("Bluetooth mgmt: disconnecting {}", addr);
-                    let mut params = [0u8; 7];
-                    params[..6].copy_from_slice(&bdaddr);
-                    params[6] = 0x00; // BR/EDR
-                    if let Err(e) = self.send_cmd(MGMT_OP_DISCONNECT, 0, &params).await {
-                        warn!("Bluetooth mgmt: DISCONNECT failed: {}", e);
-                    }
+                    self.disconnect(&bdaddr);
                 }
             }
             BtAction::Forget { addr } => {
@@ -499,17 +582,13 @@ impl MgmtSocket {
                     if let Err(e) = self.send_cmd(MGMT_OP_UNPAIR_DEVICE, 0, &params).await {
                         warn!("Bluetooth mgmt: UNPAIR_DEVICE failed: {}", e);
                     }
-                    self.remove_link_key_by_ref(&bdaddr);
                 }
             }
             BtAction::SetName { .. } => {
                 // Handled in the subsystem loop (needs to persist + broadcast).
             }
-            BtAction::Transport { .. } => {
-                // Handled in the subsystem loop (needs the AVCTP socket).
-            }
-            BtAction::RequestStatus => {
-                // Handled in the subsystem loop (it owns broadcast_bt_status).
+            BtAction::RequestStatus | BtAction::TogglePairing => {
+                // Handled in the subsystem loop (it knows the state).
             }
             BtAction::Connect { addr } => {
                 // An A2DP sink doesn't open the media stream itself, but it can
@@ -530,13 +609,23 @@ impl MgmtSocket {
             }
         }
     }
+}
 
-    // Interior-mutable version for use in async contexts where we don't have &mut self
-    fn remove_link_key_by_ref(&self, _addr: &[u8; 6]) {
-        // Link key removal happens via handle_new_link_key / remove_link_key
-        // which require &mut self. For the fire-and-forget action handler,
-        // the main loop should call remove_link_key() after the command completes.
+/// Without this, nobody watches the door any more, even if there was a crash.
+impl Drop for MgmtSocket {
+    fn drop(&mut self) {
+        self.say_goodbye(MGMT_OP_SET_PAIRABLE, &[0x00]);
+        self.say_goodbye(MGMT_OP_SET_DISCOVERABLE, &[0x00, 0x00, 0x00]);
     }
+}
+
+fn message(opcode: u16, index: u16, params: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(6 + params.len());
+    msg.extend_from_slice(&opcode.to_le_bytes());
+    msg.extend_from_slice(&index.to_le_bytes());
+    msg.extend_from_slice(&(params.len() as u16).to_le_bytes());
+    msg.extend_from_slice(params);
+    msg
 }
 
 // ── Event parsing ──
@@ -554,6 +643,12 @@ fn parse_mgmt_event(buf: &[u8]) -> MgmtEvent {
             opcode: u16::from_le_bytes([params[0], params[1]]),
             status: params[2],
             data: params[3..].to_vec(),
+        },
+        // A command that was refused. There is nothing else in it.
+        MGMT_EV_CMD_STATUS if params.len() >= 3 && params[2] != 0 => MgmtEvent::CmdComplete {
+            opcode: u16::from_le_bytes([params[0], params[1]]),
+            status: params[2],
+            data: Vec::new(),
         },
         MGMT_EV_DEVICE_CONNECTED if params.len() >= 11 => {
             let mut addr = [0u8; 6];
@@ -667,20 +762,24 @@ fn parse_eir_name(eir: &[u8]) -> Option<String> {
 
 // ── Link key file I/O ──
 
-fn load_link_keys_from_file() -> Result<Vec<LinkKey>> {
-    let data = std::fs::read(BT_KEYS_PATH)?;
-    if data.len() < 3 {
-        return Ok(Vec::new());
+/// Fails if the file can't be trusted. Only a speaker without one is new.
+fn load_link_keys_from_file() -> Result<Option<Vec<LinkKey>>> {
+    match std::fs::read(BT_KEYS_PATH) {
+        Ok(data) => parse_link_keys(&data).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
+}
+
+fn parse_link_keys(data: &[u8]) -> Result<Vec<LinkKey>> {
+    anyhow::ensure!(data.len() >= 3, "it is too short");
     let _debug_keys = data[0];
     let key_count = u16::from_le_bytes([data[1], data[2]]) as usize;
 
+    anyhow::ensure!(data.len() == 3 + key_count * LINK_KEY_SIZE, "it is cut off");
     let mut keys = Vec::with_capacity(key_count);
     let mut pos = 3;
     for _ in 0..key_count {
-        if pos + LINK_KEY_SIZE > data.len() {
-            break;
-        }
         let mut addr = [0u8; 6];
         addr.copy_from_slice(&data[pos..pos + 6]);
         let mut key_val = [0u8; 16];
@@ -699,7 +798,7 @@ fn load_link_keys_from_file() -> Result<Vec<LinkKey>> {
     Ok(keys)
 }
 
-fn save_link_keys_to_file(keys: &[LinkKey]) -> Result<()> {
+fn link_keys_to_bytes(keys: &[LinkKey]) -> Vec<u8> {
     let key_count = keys.len() as u16;
     let mut data = Vec::with_capacity(3 + keys.len() * LINK_KEY_SIZE);
     data.push(0x00); // debug_keys
@@ -712,7 +811,11 @@ fn save_link_keys_to_file(keys: &[LinkKey]) -> Result<()> {
         data.extend_from_slice(&key.key_val);
         data.push(key.pin_len);
     }
+    data
+}
 
+fn save_link_keys_to_file(keys: &[LinkKey]) -> Result<()> {
+    let data = link_keys_to_bytes(keys);
     // Ensure parent directory exists
     if let Some(parent) = std::path::Path::new(BT_KEYS_PATH).parent() {
         std::fs::create_dir_all(parent).ok();
@@ -720,8 +823,13 @@ fn save_link_keys_to_file(keys: &[LinkKey]) -> Result<()> {
     // Atomic write: a reboot/crash mid-write must not truncate bt_keys (that
     // would "load 0" next boot and the next pairing would clobber every key).
     let tmp = format!("{}.tmp", BT_KEYS_PATH);
-    std::fs::write(&tmp, &data)?;
-    std::fs::rename(&tmp, BT_KEYS_PATH)?;
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, &data)?;
+        file.sync_all()?; // some file systems only say here that they are full
+        std::fs::rename(&tmp, BT_KEYS_PATH)
+    };
+    write().inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
     Ok(())
 }
 
@@ -792,22 +900,15 @@ mod tests {
             pin_len: 0,
         }];
 
-        // Serialize
-        let mut data = Vec::new();
-        data.push(0x00);
-        data.extend_from_slice(&1u16.to_le_bytes());
-        for key in &keys {
-            data.extend_from_slice(&key.addr);
-            data.push(key.addr_type);
-            data.push(key.key_type);
-            data.extend_from_slice(&key.key_val);
-            data.push(key.pin_len);
+        let data = link_keys_to_bytes(&keys);
+        let read = parse_link_keys(&data).unwrap();
+        assert_eq!(link_keys_to_bytes(&read), data);
+        assert!(parse_link_keys(&link_keys_to_bytes(&[]))
+            .unwrap()
+            .is_empty());
+        // A damaged list must not pass for that of a new speaker.
+        for end in 0..data.len() {
+            assert!(parse_link_keys(&data[..end]).is_err(), "{end}");
         }
-
-        // Deserialize
-        assert!(data.len() >= 3);
-        let count = u16::from_le_bytes([data[1], data[2]]);
-        assert_eq!(count, 1);
-        assert!(data.len() >= 3 + LINK_KEY_SIZE);
     }
 }

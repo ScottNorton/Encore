@@ -126,7 +126,7 @@ remove_harman_binaries() {
     rm -f "$HYBRID/usr/lib/libboost_filesystem.so"*
     rm -f "$HYBRID/usr/lib/libboost_program_options.so"*
 
-    # Spotify embedded SDK (replaced by open-source librespot in Encore)
+    # Spotify embedded SDK (Encore fetches Spotify's current player instead)
     rm -f "$HYBRID/usr/lib/libspotify_embedded_shared.so"
 
     # Crash uploaders and factory scripts
@@ -163,7 +163,8 @@ apply_overlay() {
 
     # Set permissions — boot scripts
     chmod 755 "$HYBRID/sbin/mount_partition.sh" "$HYBRID/sbin/auto_wifi_firewall.sh" \
-              "$HYBRID/sbin/start_ap.sh" "$HYBRID/sbin/encore_supervisor.sh"
+              "$HYBRID/sbin/start_ap.sh" "$HYBRID/sbin/encore_supervisor.sh" \
+              "$HYBRID/sbin/wpa_supplicant_setup.sh"
 
     # USB RNDIS gadget scripts (modules ship in usr/lib/usbgadget/)
     chmod 755 "$HYBRID/sbin/usb_gadget.sh" "$HYBRID/sbin/usb_gadget_monitor.sh" 2>/dev/null || true

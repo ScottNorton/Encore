@@ -147,7 +147,8 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 > **Do not `kill` the Encore process.** A dirty kill leaves WiFi, the DSP, Bluetooth, and
 > the watchdog in undefined states and can require a USB reflash to recover. To restart,
 > reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH).
-> The **Restart** buttons on the Health page don't do anything yet.
+> Bluetooth, Spotify, voice, Home Assistant, and the room sensor can also start again by themselves:
+> press **Restart** on the Health page. The other parts only start together with the speaker.
 
 ### LED ring not responding
 
@@ -155,12 +156,33 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 2. The MCU communicates over I2C at address 0x36
 3. Reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH)
 
+### A phone doesn't find the speaker over Bluetooth
+
+New phones can only see the speaker for two minutes after somebody has pressed its Bluetooth button,
+or **Pair a new phone** on the Bluetooth page. The light at the button blinks slowly meanwhile. Only a
+speaker that no phone has ever been paired with is always visible. After you forget the last phone,
+it takes the button, too.
+
+- **The phone was paired before, but has forgotten the speaker.** Then it counts as a new one. Press
+  the button and pair it again.
+- **The speaker has forgotten the phone**, for example after a factory reset. Remove the speaker from
+  the phone's list, press the button, and pair it again.
+- **Another phone is connected.** Pressing the button sends it away for these two minutes.
+- **The speaker is part of a group that shows up as one device.** Only one speaker of it takes new
+  phones. It blinks, whichever button you have pressed. The Bluetooth page says which one it is, and
+  Bluetooth has to be on there.
+
+This is on purpose. A speaker has no screen to compare a number on, so without the button, anyone in
+range could pair and play.
+
+**Look through your paired devices once.** Before this rule, anyone in range could pair at any time,
+and whoever did still can connect. The list is on the Bluetooth page. **Forget** every device that you
+don't know.
+
 ### Spotify Connect not appearing
 
-1. Check Encore log: `grep -i spotify /lsync/encore/encore.log`
-2. Verify WiFi is connected (Spotify needs network access for mDNS discovery)
-3. Check config: Spotify must be enabled in the web dashboard settings
-4. Restart the Spotify subsystem from the dashboard, or reboot the device
+The Stage in the dashboard says how far Spotify is, and what to do if something is wrong.
+[Spotify](spotify.md#when-it-doesnt-work) explains each message.
 
 ### Web dashboard not loading
 
@@ -250,8 +272,8 @@ mode and present the setup wizard when you connect to the `Invoke-XXXX` access p
 ```bash
 ssh root@encore.local
 
-# Clear Encore config
-rm -f /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+# Clear Encore config, and forget all paired phones
+rm -f /lsync/encore/bt_keys /lsync/encore/bt_names /lsync/encore/bt_last /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
 rm -rf /lsync/encore/crashes
 
 # Clear saved WiFi networks from wpa_supplicant
@@ -356,8 +378,8 @@ You can choose per subsystem what happens after a crash:
 | `trace` | Accepted, but has no function yet. |
 
 Set it in the dashboard under **Settings > Network > Developer**, or with the WebSocket command
-`SetDebugMode`. The choice lasts until the next restart. The `[debug]` section in `config.toml`
-is saved, but has no effect at the moment.
+`SetDebugMode`. The choice lasts until the next restart. **Restart** on the Health page starts a held
+subsystem again, if there is that button for it.
 
 ### Hardware Debug API
 

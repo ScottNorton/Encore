@@ -4,7 +4,7 @@
 set -x
 
 echo "=== PROCESSES ==="
-ps | grep -E 'encore|hostapd|dnsmasq|python|librespot'
+ps | grep -E 'encore|hostapd|dnsmasq|python|soloist'
 
 echo "=== INTERFACES ==="
 ifconfig p2p0 2>&1 | head -3

@@ -64,7 +64,6 @@ const CSS: &str = r#"
     --success: #7fb86a;
     --warning: #e6a23c;
     --danger: #f0584d;
-    --spotify: #1ed760;
     --focus-ring-inner: #14110d;
     --focus-ring-outer: var(--accent);
     /* Legacy aliases — let call sites migrate incrementally. */
@@ -114,7 +113,7 @@ const CSS: &str = r#"
     --text-secondary: #5c5036;
     --text-tertiary: #7a6c4c;
     --text-muted: #7a6c4c;
-    --text-on-accent: #1c1509;
+    --text-on-accent: #fffaf0;
     --accent-active: #7d5d1e;
     --accent-glow: #c79a3a;
     --accent-soft: rgba(168,134,47,0.12);
@@ -124,7 +123,6 @@ const CSS: &str = r#"
     --success: #33682f;
     --warning: #b07d1c;
     --danger: #b32d24;
-    --spotify: #1db954;
     --focus-ring-inner: #fffaf0;
     --focus-ring-outer: var(--accent);
     --bg: var(--stage);
@@ -156,7 +154,7 @@ const CSS: &str = r#"
         --text-secondary: #5c5036;
         --text-tertiary: #7a6c4c;
         --text-muted: #7a6c4c;
-        --text-on-accent: #1c1509;
+        --text-on-accent: #fffaf0;
         --accent-active: #7d5d1e;
         --accent-glow: #c79a3a;
         --accent-soft: rgba(168,134,47,0.12);
@@ -166,7 +164,6 @@ const CSS: &str = r#"
         --success: #33682f;
         --warning: #b07d1c;
         --danger: #b32d24;
-        --spotify: #1db954;
         --focus-ring-inner: #fffaf0;
         --focus-ring-outer: var(--accent);
         --bg: var(--stage);
@@ -475,7 +472,7 @@ html, body {
     .card-grid .card-wide { grid-column: span 2; }
 }
 
-/* ── Volume Row (master knob + source sliders side by side) ── */
+/* ── Volume Row (knob and details side by side) ── */
 .vol-row {
     display: grid;
     gap: 12px;
@@ -780,33 +777,16 @@ label {
     margin: 4px 0;
 }
 
-/* ── Spotify Glass Card ── */
-.glass-card {
-    /* Flat scrim by default — cheap on the device, and blur near the bloom would
-       force a compositor reblur every paint. Opt into blur only where supported
-       and cheap. Center Stage: a warm surface, not the old Spotify-green wash. */
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 20px;
-}
-@supports (backdrop-filter: blur(8px)) {
-    .glass-card {
-        background: var(--surface);
-        backdrop-filter: blur(8px);
-        -webkit-backdrop-filter: blur(8px);
-    }
-}
-
-/* ── Spotify Transport Controls ── */
-.sp-transport {
+/* ── Player: transport ── */
+.player-transport {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 16px;
+    margin-top: 12px;
     padding: 8px 0;
 }
-.sp-btn {
+.player-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -824,16 +804,38 @@ label {
     outline: none;
     -webkit-tap-highlight-color: transparent;
 }
-.sp-btn:hover { opacity: 0.8; color: var(--accent); }
-.sp-btn:active { transform: scale(0.92); }
-/* Active ghost button (shuffle/repeat) goes gold, not Spotify green. */
-.sp-btn.active {
+.player-btn:hover { opacity: 0.8; color: var(--accent); }
+.player-btn:active { transform: scale(0.92); }
+/* What the service doesn't allow right now must not look as if it worked. */
+.player-btn:disabled, .player-skip:disabled, .player-play:disabled {
+    opacity: 0.2;
+    pointer-events: none;
+    box-shadow: none;
+}
+/* Jumps in podcasts: the number of seconds inside the arrow. */
+.player-jump { position: relative; opacity: 0.8; }
+.player-jump svg { width: 30px; height: 30px; }
+.player-jump::after {
+    content: attr(data-step);
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -36%);
+    font-size: 9px;
+    font-weight: 700;
+}
+.player-transport button:focus-visible, .player-range:focus-visible, .ovation-art:focus-visible,
+.player-words a:focus-visible, .player-credit a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+}
+/* Active ghost button (shuffle/repeat) goes gold. */
+.player-btn.active {
     opacity: 1.0;
     color: var(--accent);
     background: var(--accent-soft);
 }
 /* Play/pause: the gold spotlight button with a small glow. */
-.sp-btn-play {
+.player-play {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -850,13 +852,13 @@ label {
     outline: none;
     -webkit-tap-highlight-color: transparent;
 }
-.sp-btn-play:hover {
+.player-play:hover {
     background: var(--accent-hover);
     transform: scale(1.05);
     box-shadow: var(--glow-md);
 }
-.sp-btn-play:active { transform: scale(0.95); }
-.sp-btn-skip {
+.player-play:active { transform: scale(0.95); }
+.player-skip {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -873,57 +875,19 @@ label {
     outline: none;
     -webkit-tap-highlight-color: transparent;
 }
-.sp-btn-skip:hover { color: var(--accent); }
-.sp-btn-skip:active { transform: scale(0.92); }
-/* Spotify settings */
-.sp-settings-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    width: 100%;
-    padding: 8px 16px;
-    margin-top: 16px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all .15s;
-}
-.sp-settings-btn:hover { color: var(--accent); background: var(--surface-hover); }
-.sp-save-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 100%;
-    padding: 10px 16px;
-    border-radius: var(--radius-sm);
-    border: none;
-    background: var(--accent);
-    color: var(--text-on-accent);
-    font-size: 14px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background .15s, transform .1s;
-}
-.sp-save-btn:hover { background: var(--accent-hover); }
-.sp-save-btn:active { transform: scale(0.97); }
-/* Stage player volume — the single horizontal slider (the now-playing volume,
-   matching the preview): speaker icon + gold-filled track + % readout. The gold
-   fill is a left→right gradient driven inline by --sp-vol-fill (0..100). */
-.sp-vol-row {
+.player-skip:hover { color: var(--accent); }
+.player-skip:active { transform: scale(0.92); }
+/* The volume of the speaker: icon, slider, and percent. */
+.player-volume {
     display: flex;
     align-items: center;
     gap: 10px;
     padding: 4px 0;
     max-width: 320px;
-    margin-left: auto;
-    margin-right: auto;
+    margin: 12px auto 0;
 }
-.sp-vol-icon {
+.flex > .player-volume { flex: 0 1 320px; margin: 0; }
+.player-volume-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -932,37 +896,47 @@ label {
     height: 20px;
     color: var(--text-secondary);
 }
-.sp-vol-icon svg { width: 20px; height: 20px; }
-.sp-vol-row input[type="range"] {
+.player-volume-icon svg { width: 20px; height: 20px; }
+.player-volume-label { min-width: 36px; text-align: right; }
+/* Position and volume. --fill says how far the gold goes. */
+.player-range[type="range"] {
     -webkit-appearance: none;
+    appearance: none;
     flex: 1;
+    min-width: 0;
     height: 5px;
-    /* Gold fill up to the current value, sunken track after it. */
     background: linear-gradient(
         to right,
-        var(--accent) 0%,
-        var(--accent) var(--sp-vol-fill, 50%),
-        var(--sunken) var(--sp-vol-fill, 50%),
-        var(--sunken) 100%
+        var(--accent) var(--fill, 0%),
+        var(--sunken) var(--fill, 0%)
     );
     border-radius: 3px;
     outline: none;
+    cursor: pointer;
 }
-.sp-vol-row input[type="range"]::-webkit-slider-thumb {
+.player-range[type="range"]::-webkit-slider-thumb {
     -webkit-appearance: none;
     width: 16px; height: 16px;
     border-radius: 50%;
     background: var(--accent);
     border: 2px solid var(--text-on-accent);
-    cursor: pointer;
     box-shadow: 0 1px 4px rgba(0,0,0,0.3);
     transition: transform .1s ease, box-shadow .15s;
 }
-.sp-vol-row input[type="range"]:hover::-webkit-slider-thumb,
-.sp-vol-row input[type="range"]:active::-webkit-slider-thumb {
+.player-range[type="range"]::-moz-range-thumb {
+    width: 12px; height: 12px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--text-on-accent);
+}
+.player-range[type="range"]:hover::-webkit-slider-thumb, .player-range[type="range"]:active::-webkit-slider-thumb {
     transform: scale(1.18);
     box-shadow: var(--glow-sm);
 }
+/* Only for information: a bar without a handle. */
+.player-range[type="range"]:disabled { cursor: default; opacity: 1; }
+.player-range[type="range"]:disabled::-webkit-slider-thumb { visibility: hidden; }
+.player-range[type="range"]:disabled::-moz-range-thumb { visibility: hidden; }
 
 /* ── Canvas ── */
 canvas {
@@ -1340,7 +1314,6 @@ canvas {
 }
 .settings-row:hover { background: var(--bg-card-hover); }
 .settings-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.settings-row-topline { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .settings-row-label { font-size: 15px; }
 .settings-row-desc { font-size: 12px; color: var(--text-secondary); }
 .settings-row-chev { color: var(--text-muted); font-size: 20px; }
@@ -1433,11 +1406,11 @@ canvas {
     box-shadow: var(--shadow);
 }
 .mini-art {
-    width: 40px; height: 40px; border-radius: 8px;
-    object-fit: cover; flex-shrink: 0; background: var(--surface-2);
+    width: 40px; height: 40px; border-radius: 4px;
+    object-fit: contain; flex-shrink: 0; background: var(--surface-2);
 }
 .mini-meta { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
-.mini-source { color: var(--accent); font-size: 16px; flex-shrink: 0; }
+.mini-source { font-size: 11px; flex-shrink: 0; }
 .mini-text { min-width: 0; }
 .mini-title {
     font-size: 13px; font-weight: 500; color: var(--text);
@@ -1454,6 +1427,7 @@ canvas {
     font-size: 15px; display: flex; align-items: center; justify-content: center;
 }
 .mini-playpause:hover { background: var(--accent-hover); }
+.mini-playpause:disabled { opacity: 0.2; pointer-events: none; }
 @media (max-width: 640px) {
     .mini-nowplaying {
         position: fixed; left: 8px; right: 8px; z-index: 49;
@@ -1517,24 +1491,30 @@ canvas {
     gap: var(--space-2);
 }
 
-/* Source-icon row: three small icons mirroring the stations, active one gold. */
+/* A small symbol above each station: it plays, waits, or is off. The active one is gold. */
 .tuner-icons {
     display: flex;
     justify-content: space-around;
-    padding: 0 12px;
 }
+.tuner-icon svg { width: 17px; height: 17px; }
 .tuner-icon {
-    font-size: 15px;
-    line-height: 1;
+    display: flex;
+    justify-content: center;
+    flex: 1;
     color: var(--text-muted);
     opacity: 0.55;
-    transition: color .2s, opacity .2s, text-shadow .2s;
+    transition: color .2s, opacity .2s, filter .2s;
 }
 .tuner-icon.active {
     color: var(--accent);
     opacity: 1;
-    text-shadow: var(--glow-sm);
+    filter: drop-shadow(var(--glow-sm));
 }
+/* Three bars that dance while something plays. */
+.tuner-plays rect { transform-box: fill-box; transform-origin: bottom; animation: tuner-dance 1.1s ease-in-out infinite; }
+.tuner-plays rect:nth-child(2) { animation-delay: -.7s; }
+.tuner-plays rect:nth-child(3) { animation-delay: -.35s; }
+@keyframes tuner-dance { 0%, 100% { transform: scaleY(.35); } 50% { transform: scaleY(1); } }
 
 /* The dial bar itself: a backlit rounded-rect with an inset warm gradient. */
 .tuner-bar {
@@ -1563,7 +1543,7 @@ canvas {
     mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
 }
 /* The glowing gold needle, centered over the active station band. The left
-   position is set inline by tuner::render; the transition does the glide. */
+   position is set inline by tuner::update; the transition does the glide. */
 .tuner-needle {
     position: absolute;
     top: 4px;
@@ -1588,6 +1568,10 @@ canvas {
 }
 .tuner-station {
     flex: 1;
+    min-width: 0;
+    padding: 0 4px;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
     background: none;
     border: none;
     height: 100%;
@@ -1605,7 +1589,7 @@ canvas {
 /* Active station: gold + brighter + a soft glow, so the active source is
    signalled by more than position (WCAG 1.4.1). */
 .tuner-station.active {
-    color: var(--accent-glow);
+    color: var(--accent);
     text-shadow: var(--glow-sm);
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1613,26 +1597,27 @@ canvas {
 }
 
 /* ── Ovation bloom (the now-playing hero) ── */
-/* ovation::render fixes the stack at 280x280 inline; this centers and lifts it
-   and styles the layered children (album img, explicit badge, progress fallback
-   ring). The canvas + seek overlay are positioned inline by the renderer. */
+/* From back to front: the canvas with arc and rays, the area for taps on the arc, a note while
+   there is no cover, and the cover, which nothing may cover, crop or animate. */
 .ovation {
-    margin: var(--space-2) auto var(--space-4) !important;
+    position: relative;
+    width: 280px;
+    height: 280px;
+    margin: var(--space-2) auto var(--space-4);
 }
-.ovation-art {
-    background: var(--surface-2);
-    box-shadow: var(--shadow);
-}
-/* Circular album disc behind the <img>: shows a music-note fallback glyph when
-   there is no cover art (idle hero). The img on top covers it when art loads. */
-.ovation-disc {
+.ovation canvas { position: absolute; inset: 0; pointer-events: none; }
+.ovation-ring { position: absolute; inset: 0; border-radius: 50%; }
+.ovation-ring.can-seek { cursor: pointer; }
+.ovation-disc, .ovation-art {
     position: absolute;
-    left: 50%;
-    top: 50%;
+    left: 65px;
+    top: 65px;
     width: 150px;
     height: 150px;
-    transform: translate(-50%,-50%);
-    border-radius: 50%;
+    border-radius: 4px;
+    box-shadow: var(--shadow);
+}
+.ovation-disc {
     background: radial-gradient(circle at 50% 42%, var(--surface-hover) 0%, var(--sunken) 100%);
     box-shadow: var(--shadow), inset 0 0 0 1px var(--border-strong);
     display: flex;
@@ -1640,84 +1625,220 @@ canvas {
     justify-content: center;
 }
 .ovation-disc::after {
-    content: "\266B"; /* ♫ music-note fallback glyph */
+    content: "\266B"; /* ♫ */
     font-size: 46px;
     line-height: 1;
     color: var(--accent);
     opacity: 0.5;
 }
-/* Conic-gradient progress fallback ring (only paints when the 2D canvas is
-   unavailable; the canvas arc is the primary). Sits behind the canvas. */
-#sp-progress {
-    position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    pointer-events: none;
-}
-/* Explicit badge pinned to the album center. */
-.sp-explicit {
-    position: absolute;
-    left: 50%;
-    bottom: 18%;
-    transform: translateX(-50%);
-    z-index: 2;
-    padding: 1px 5px;
-    border-radius: var(--radius-sm);
-    background: var(--text-muted);
-    color: var(--text-on-accent);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
+.ovation-art { display: block; background: var(--surface-2); overflow: hidden; }
+.ovation-art img { display: block; width: 100%; height: 100%; object-fit: contain; }
+@media (min-width: 1024px) {
+    .ovation-disc, .ovation-art { border-radius: 8px; }
 }
 
-/* ── Now-playing card on the Stage (the Ovation column) ── */
-/* spotify::render builds a `.card.glass-card.sp-card`; on the Stage it should be
-   transparent so the theatre reads as one column, not a boxed card. */
-.sp-card {
-    background: transparent;
-    border: none;
-    box-shadow: none;
-    padding: 0;
-}
-.sp-card:hover { background: transparent; box-shadow: none; }
-@supports (backdrop-filter: blur(8px)) {
-    .sp-card { backdrop-filter: none; -webkit-backdrop-filter: none; }
-}
-/* Idle hero (no track): the full composition still renders, but the transport
-   and player volume read as dimmed/disabled. The Ovation bloom, meta prompt,
-   and time row stay at full strength so the Stage matches the preview. */
-.sp-card.sp-idle .sp-transport,
-.sp-card.sp-idle .sp-vol-row {
-    opacity: 0.4;
-    pointer-events: none;
-}
-.sp-card.sp-idle .sp-time-row { opacity: 0.6; }
+/* ── Player: what plays, and where it comes from ── */
+.player { margin-bottom: 12px; animation: fadeInCard 0.25s ease both; }
 
-/* Centered track meta. */
-.sp-meta { margin-top: var(--space-3); }
-.sp-title {
+/* Title, artist and album, always in full: they wrap instead of being cut off. */
+.player-words { margin: var(--space-3) auto 0; max-width: 420px; overflow-wrap: anywhere; }
+.player-title {
+    display: block;
     font-size: 18px;
     font-weight: 600;
     color: var(--text);
     line-height: 1.3;
+    text-decoration: none;
 }
-.sp-artist {
-    font-size: 14px;
-    color: var(--text-secondary);
-    margin-top: 2px;
+.player-title[href]:hover { text-decoration: underline; }
+.player-artist-line {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin-top: 4px;
 }
-.sp-album {
-    font-size: 12px;
-    color: var(--text-tertiary);
+.player-artist { font-size: 14px; color: var(--text-secondary); line-height: 1.45; }
+.player-album { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
+.player-explicit {
+    flex-shrink: 0;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--text-muted);
+    color: var(--text-on-accent);
+    font-size: 10px;
+    font-weight: 600;
 }
+.player-prompt-buttons { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.player-prompt-buttons:not(:empty) { margin-top: var(--space-4); }
+.player-prompt-buttons .btn { min-height: 44px; padding: 10px 24px; font-size: 14px; }
+.player-quiet-btn { background: transparent; border-color: transparent; color: var(--text-secondary); }
 
-/* Time row — mono tabular readouts flanking the transport. */
-.sp-time-row {
-    margin-top: var(--space-3);
+/* Time on both sides of the position. */
+.player-time {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    max-width: 420px;
+    margin: var(--space-4) auto 0;
     font-family: var(--font-mono, ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, monospace);
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
     color: var(--text-tertiary);
 }
+
+/* The service, and a way to what it plays. A logo keeps its shape, its colour and some air around
+   it. Spotify's is never narrower than 70px (the icon: 21px). */
+.player-credit {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    margin-top: 20px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+.player-note:empty { display: none; }
+.player-open { color: var(--text); font-weight: 600; letter-spacing: 0.04em; text-decoration: none; }
+.player-open:not([href]) { display: none; }
+.player-open:hover { color: var(--accent); }
+.player-settings {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    margin: 0 auto;
+    padding: 0 16px;
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 12px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+}
+.player-settings:hover { color: var(--accent); }
+.service-logo { display: inline-flex; flex-shrink: 0; }
+.service-logo.full img { width: 84px; height: auto; margin: 8px 0; }
+/* Spotify wants half the icon's height kept free on every side. */
+.service-logo.icon img { width: 24px; height: 24px; margin: 0 2px; }
+.service-logo .on-light { display: none; }
+[data-theme='light'] .service-logo .on-light { display: block; }
+[data-theme='light'] .service-logo .on-dark { display: none; }
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme]) .service-logo .on-light { display: block; }
+    :root:not([data-theme]) .service-logo .on-dark { display: none; }
+}
+.service-name { font-weight: 600; color: var(--text); }
+
+/* ── Services page ── */
+.service { scroll-margin-top: 72px; }
+.service p { font-size: 13px; line-height: 1.5; margin: 6px 0 0; }
+.service-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
+.service-head .service-name { font-size: 17px; }
+.service .service-status { color: var(--text); overflow-wrap: anywhere; }
+.service-status::before {
+    content: "";
+    display: inline-block;
+    width: 7px; height: 7px;
+    margin-right: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    vertical-align: 1px;
+}
+.service-status:empty { display: none; }
+.service .service-restart {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--warning-soft);
+}
+.service-restart a { display: inline-block; color: var(--accent); font-weight: 600; }
+.service-setting {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 16px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    font-size: 14px;
+}
+.service-setting .input { width: 130px; min-height: 44px; flex-shrink: 0; }
+.service-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 16px; }
+.service-foot .btn { min-height: 44px; }
+/* A switch that keyboards and screen readers know as one. It looks like `.toggle`, with room
+   around it for a finger. */
+.switch {
+    position: relative;
+    flex-shrink: 0;
+    width: 52px; height: 44px;
+    border: none;
+    background: none;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+}
+.switch::before {
+    content: "";
+    position: absolute;
+    inset: 10px 4px;
+    border-radius: 12px;
+    background: var(--border-strong);
+    transition: background .2s;
+}
+.switch::after {
+    content: "";
+    position: absolute;
+    top: 12px; left: 6px;
+    width: 20px; height: 20px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+    transition: transform .2s;
+}
+.switch[aria-checked="true"]::before { background: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(20px); }
+
+/* ── Setting Spotify up ── */
+.sp-form { max-width: 480px; margin: 0 auto; }
+.sp-form-head { text-align: center; margin: var(--space-4) 0 var(--space-5); }
+.sp-form h2 { font-size: 22px; font-weight: 600; margin: 12px 0 6px; }
+.sp-form h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+.sp-form p { font-size: 14px; line-height: 1.5; color: var(--text-secondary); margin: 0; }
+.sp-step { display: flex; gap: 14px; margin-bottom: var(--space-5); }
+.sp-step-number {
+    flex-shrink: 0;
+    width: 28px; height: 28px;
+    border-radius: 50%;
+    border: 1.5px solid var(--accent);
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.sp-step-body { flex: 1; min-width: 0; }
+.sp-step-body .btn { margin-top: 12px; min-height: 44px; text-decoration: none; }
+.sp-key-row { display: flex; gap: 8px; margin-top: 12px; }
+.sp-key-row .input { flex: 1; min-width: 0; min-height: 44px; font-size: 16px; }
+.sp-key-row .btn { margin-top: 0; }
+.sp-agree { display: flex; gap: 12px; align-items: flex-start; font-size: 14px; line-height: 1.45; cursor: pointer; }
+.sp-agree input { width: 20px; height: 20px; margin: 0; flex-shrink: 0; accent-color: var(--accent); }
+.sp-terms { margin-top: 12px; font-size: 13px; color: var(--text-secondary); }
+.sp-terms summary { cursor: pointer; padding: 8px 0; color: var(--accent); }
+.sp-terms h4 { font-size: 13px; font-weight: 600; margin: 12px 0 6px; color: var(--text); }
+.sp-terms ul { margin: 0; padding-left: 18px; line-height: 1.5; }
+.sp-terms li { margin-bottom: 6px; }
+.sp-terms-links { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.sp-terms-links a { color: var(--accent); }
+.sp-problem { color: var(--danger); font-size: 14px; line-height: 1.45; margin-top: 12px; }
+.sp-problem:empty { display: none; }
+.sp-form-buttons { display: flex; justify-content: space-between; gap: 12px; margin: var(--space-4) 0; }
+.sp-form-buttons .btn { min-height: 44px; padding: 10px 20px; font-size: 14px; }
+
+.sp-removal { max-width: 480px; margin: var(--space-6) auto var(--space-4); padding-top: var(--space-5); border-top: 1px solid var(--border); }
+.sp-removal p { font-size: 13px; color: var(--text-secondary); margin: 0 0 12px; }
+.sp-removal .btn { min-height: 44px; }
 
 /* ── Status / quick strip ── */
 .stage-strip {
@@ -1747,6 +1868,7 @@ canvas {
     border-color: var(--accent);
     background: var(--surface-hover);
 }
+.stage-master-chip:disabled { opacity: 0.5; pointer-events: none; }
 .stage-master-chip:active { transform: scale(0.97); }
 
 /* ── Inline help marker ── */
@@ -1772,7 +1894,7 @@ canvas {
     box-shadow: inset 0 0 0 2px var(--focus-ring-inner) !important;
 }
 /* Let the ring escape containers that own the active controls. */
-.seg-control, .sp-transport { overflow: visible; }
+.seg-control, .player-transport { overflow: visible; }
 /* Tactile press feedback (disabled under reduced-motion below). */
 .btn:active, .seg-btn:active, .settings-row:active, .nav-item:active, .home-glance-link:active {
     transform: scale(0.97);
@@ -1786,7 +1908,7 @@ canvas {
     font-weight: 600;
     letter-spacing: 0.02em;
     background: var(--orange);
-    color: var(--text-on-accent);
+    color: #14110d; /* dark in both themes, because the orange is light in both */
     animation: reconnect-pulse 1.6s ease-in-out infinite;
 }
 @keyframes reconnect-pulse {
@@ -1802,3 +1924,51 @@ canvas {
     }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::CSS;
+    use crate::brand::palette;
+
+    /// How much lighter one colour is than another, as the accessibility guidelines (WCAG)
+    /// measure it. They ask for 4.5 for text.
+    fn contrast(a: &str, b: &str) -> f64 {
+        let brightness = |hex: &str| {
+            let part = |i| {
+                let v = u8::from_str_radix(&hex[i..i + 2], 16).unwrap() as f64 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(1) + 0.7152 * part(3) + 0.0722 * part(5)
+        };
+        let (a, b) = (brightness(a), brightness(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// The values of a token, in the order in which the stylesheet sets them: for the dark theme,
+    /// for the light one, and for the light one if it comes from the system's settings.
+    fn token(name: &str) -> Vec<&'static str> {
+        let value = |line: &'static str| line.trim().strip_prefix(name)?.strip_prefix(':');
+        let all = CSS.lines().filter_map(value);
+        all.map(|v| v.trim().trim_end_matches(';')).collect()
+    }
+
+    #[test]
+    fn buttons_can_be_read_in_both_themes() {
+        assert_eq!(contrast("#000000", "#ffffff").round(), 21.0);
+        let texts = token("--text-on-accent");
+        let gold = [
+            palette::ACCENT,
+            palette::ACCENT_LIGHT,
+            palette::ACCENT_LIGHT,
+        ];
+        assert_eq!(texts.len(), gold.len(), "{texts:?}");
+        for (text, gold) in texts.iter().zip(gold) {
+            let found = contrast(text, gold);
+            assert!(found >= 4.5, "{text} on {gold} is only {found:.1}");
+        }
+    }
+}

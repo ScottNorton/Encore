@@ -155,11 +155,8 @@ fn dispatch(msg: ServerMsg) {
     let msg_tag = match &msg {
         ServerMsg::SystemStatus(_) => "SystemStatus",
         ServerMsg::SubsystemStatus(_) => "SubsystemStatus",
-        ServerMsg::TrackChanged(_) => "TrackChanged",
         ServerMsg::BluetoothEvent(_) => "BluetoothEvent",
         ServerMsg::BluetoothStatus(_) => "BluetoothStatus",
-        ServerMsg::BluetoothTrack(_) => "BluetoothTrack",
-        ServerMsg::BluetoothPlayStatus(_) => "BluetoothPlayStatus",
         ServerMsg::VolumeChanged { .. } => "VolumeChanged",
         ServerMsg::NetworkChanged(_) => "NetworkChanged",
         ServerMsg::LedStateChanged(_) => "LedStateChanged",
@@ -167,7 +164,9 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::ConfigLoaded(_) => "ConfigLoaded",
         ServerMsg::LogEntries(_) => "LogEntries",
         ServerMsg::AudioLevels { .. } => "AudioLevels",
-        ServerMsg::SpotifyStatus(_) => "SpotifyStatus",
+        ServerMsg::Services(_) => "Services",
+        ServerMsg::Playing { .. } => "Playing",
+        ServerMsg::InFront(_) => "InFront",
         ServerMsg::EqState(_) => "EqState",
         ServerMsg::DrcState(_) => "DrcState",
         ServerMsg::DspInfo(_) => "DspInfo",
@@ -254,9 +253,6 @@ fn dispatch(msg: ServerMsg) {
             });
             crate::panels::health::refresh_health(&name);
         }
-        ServerMsg::TrackChanged(track) => {
-            crate::state::with_mut(|s| s.track = Some(track));
-        }
         ServerMsg::BluetoothEvent(event) => {
             crate::state::with_mut(|s| {
                 // Collapse repeated discovery hits for the same address (each scan
@@ -278,25 +274,9 @@ fn dispatch(msg: ServerMsg) {
         ServerMsg::BluetoothStatus(status) => {
             crate::state::with_mut(|s| s.bt_status = Some(status));
         }
-        ServerMsg::BluetoothTrack(track) => {
-            // An all-empty track means "cleared" (disconnect / nothing playing).
+        ServerMsg::VolumeChanged { level } => {
             crate::state::with_mut(|s| {
-                s.bt_track = if track.is_empty() { None } else { Some(track) };
-            });
-        }
-        ServerMsg::BluetoothPlayStatus(ps) => {
-            // All-zero means cleared (disconnect).
-            crate::state::with_mut(|s| {
-                s.bt_playstatus = if ps.position_ms == 0 && ps.duration_ms == 0 {
-                    None
-                } else {
-                    Some(ps)
-                };
-            });
-        }
-        ServerMsg::VolumeChanged { level, .. } => {
-            crate::state::with_mut(|s| {
-                s.master_volume = level;
+                s.master_volume = Some(level);
             });
         }
         ServerMsg::NetworkChanged(state) => {
@@ -315,6 +295,8 @@ fn dispatch(msg: ServerMsg) {
             crate::state::with_mut(|s| {
                 s.config = Some(*config);
                 s.config_dirty = false;
+                // This answers a request, and the services come before that without being asked.
+                s.services.greeted = true;
                 s.boot_config_received = true;
             });
         }
@@ -338,12 +320,15 @@ fn dispatch(msg: ServerMsg) {
             // visible). No heavy page update() runs for level messages.
             crate::graphics::ovation::note_levels(left_rms, right_rms, left_peak, right_peak);
         }
-        ServerMsg::SpotifyStatus(status) => {
-            crate::state::with_mut(|s| {
-                // Also keep track in sync for backward compat
-                s.track = status.track.clone();
-                s.spotify_status = Some(status);
-            });
+        ServerMsg::Services(list) => {
+            crate::state::with_mut(|s| s.services.set_list(list));
+        }
+        ServerMsg::Playing { service, playing } => {
+            let now = crate::dom::time_of_day();
+            crate::state::with_mut(|s| s.services.set_playing(service, *playing, now));
+        }
+        ServerMsg::InFront(service) => {
+            crate::state::with_mut(|s| s.services.set_front(service));
         }
         ServerMsg::EqState(state) => {
             crate::state::with_mut(|s| s.eq_state = Some(state));
@@ -393,18 +378,7 @@ fn dispatch(msg: ServerMsg) {
             crate::state::with_mut(|s| s.audio_waveform = Some(samples));
         }
         ServerMsg::GroupStatus(status) => {
-            crate::state::with_mut(|s| {
-                // Keep the cached config in sync with live group state. SaveConfig
-                // builds its payload from s.config, so without this a stale
-                // group_enabled/name/channel would clobber a runtime toggle (e.g.
-                // silently re-enable a group the user turned off).
-                if let Some(cfg) = s.config.as_mut() {
-                    cfg.group_enabled = status.enabled;
-                    cfg.group_name = status.group_name.clone();
-                    cfg.group_channel = status.channel.clone();
-                }
-                s.group_status = Some(status);
-            });
+            crate::state::with_mut(|s| s.group_status = Some(status));
         }
         ServerMsg::BootMode {
             safe_mode,
@@ -448,49 +422,24 @@ fn dispatch(msg: ServerMsg) {
         }
     }
 
-    // Mini now-playing bar: surgical update independent of the page `cares` gate,
-    // so it stays correct on every tab. Keyed on the two now-playing messages;
-    // the state write already happened in the match above.
-    if matches!(msg_tag, "SpotifyStatus" | "TrackChanged") {
+    // The mini bar is on every page, so it doesn't depend on what the active one cares about.
+    if matches!(msg_tag, "Services" | "Playing" | "InFront") {
         crate::app::mini_update();
     }
 
     // Refresh the active surface only when it cares about this message, to
-    // avoid multi-Hz DOM thrashing (SystemStatus + SpotifyStatus + AudioLevels =
+    // avoid multi-Hz DOM thrashing (SystemStatus + Playing + AudioLevels =
     // several updates/sec) that flickers and resets form inputs.
     let active = crate::state::with(|s| s.active_page.clone());
     let hash = crate::dom::window().location().hash().unwrap_or_default();
     let segments = crate::router::parse_path(&hash);
     let leaf = segments.last().map(|s| s.as_str());
-    // Devices page: ~1Hz now-playing updates (progress / volume / metadata) must
-    // not rebuild the whole page — that would leak a click closure per button
-    // every tick. Update only the now-playing card surgically and stop.
-    if active == "settings"
-        && leaf == Some("devices")
-        && matches!(
-            msg_tag,
-            "BluetoothPlayStatus" | "VolumeChanged" | "BluetoothTrack"
-        )
-    {
-        crate::pages::bluetooth::update_now_playing();
-        return;
-    }
-
     let cares = match (active.as_str(), msg_tag) {
         // Home: now-playing + device glance.
         (
             "home",
-            "SpotifyStatus"
-            | "TrackChanged"
-            | "SystemStatus"
-            | "SubsystemStatus"
-            | "GroupStatus"
-            | "VolumeChanged"
-            | "BootMode"
-            | "BluetoothStatus"
-            | "BluetoothTrack"
-            | "BluetoothPlayStatus"
-            | "BluetoothEvent",
+            "Services" | "Playing" | "InFront" | "SystemStatus" | "GroupStatus" | "VolumeChanged"
+            | "BootMode",
         ) => true,
         // Sound: levels, visualizations, EQ/DRC/DSP, volume.
         (
@@ -500,7 +449,7 @@ fn dispatch(msg: ServerMsg) {
             | "AudioPowerState",
         ) => true,
         ("lights", "LedStateChanged") => true,
-        ("speakers", "GroupStatus") => true,
+        ("speakers", "GroupStatus" | "VolumeChanged") => true,
         // Settings sub-pages, gated by the leaf route segment.
         ("settings", "NetworkChanged" | "WifiConnectResult") if leaf == Some("network") => true,
         ("settings", "BluetoothEvent" | "BluetoothStatus" | "GroupStatus")
@@ -508,6 +457,7 @@ fn dispatch(msg: ServerMsg) {
         {
             true
         }
+        ("settings", "Services" | "Playing") if leaf == Some("services") => true,
         ("settings", "LogEntries") if leaf == Some("logs") => true,
         ("settings", "SystemStatus" | "SubsystemStatus") if leaf == Some("status") => true,
         // Setup wizard cares about WiFi join results.

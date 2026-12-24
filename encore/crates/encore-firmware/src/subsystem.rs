@@ -68,6 +68,18 @@ pub trait Subsystem: Send {
         Ok(()) // default: no cleanup needed
     }
 
+    /// After too many crashes it only runs again once this returns. That is never, unless there is
+    /// a way to ask for it, like a switch.
+    async fn second_chance(&mut self) {
+        std::future::pending().await
+    }
+
+    /// Whether [`Subsystem::run`] can start over at any time. If it can, there is a button for it in
+    /// the dashboard.
+    fn can_restart(&self) -> bool {
+        false
+    }
+
     /// Whether this subsystem is vital (never give up restarting)
     fn is_vital(&self) -> bool {
         encore_common::status::is_vital(self.name())

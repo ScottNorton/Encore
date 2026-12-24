@@ -4,9 +4,10 @@ name: Release
 # end-to-end as a verification gate, but intentionally does NOT upload the
 # resulting 83_IMAGE or rootfs.squashfs. Those outputs contain stock
 # Harman rootfs components and are not ours to redistribute. Only the
-# standalone Encore ARM binary (pure GPL-3.0 project code) is attached
-# to the GitHub release. Users run `make firmware` themselves against
-# their own stock image to produce a flashable image.
+# standalone Encore ARM binary is attached to the GitHub release. It is
+# GPL-3.0 project code plus a few unmodified Debian libraries (LEGAL.md
+# says which, and where their source is). Users run `make firmware`
+# themselves against their own stock image to produce a flashable image.
 
 on:
   push:
@@ -68,8 +69,20 @@ jobs:
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('encore/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-release-
 
+      - name: Cache the packages for Spotify's player
+        uses: actions/cache@v6
+        with:
+          path: build/spotify-runtime/cache
+          key: spotify-runtime-${{ hashFiles('scripts/build/build_spotify_runtime.py') }}
+
+      - name: Cache Spotify's logo
+        uses: actions/cache@v6
+        with:
+          path: encore/web/branding/spotify-*.svg
+          key: spotify-logo-${{ hashFiles('scripts/build/fetch_spotify_logos.py') }}
+
       - name: Build Encore
-        run: BUILD_VERSION="${GITHUB_REF_NAME}" make encore
+        run: RELEASE=1 BUILD_VERSION="${GITHUB_REF_NAME}" make encore
 
       - name: Upload Encore binary
         uses: actions/upload-artifact@v6
@@ -173,6 +186,10 @@ jobs:
             ```
             ${{ steps.assets.outputs.arm_sha }}  encore-${{ needs.build.outputs.version }}-arm
             ```
+
+            ## Libraries inside
+
+            For Spotify, the binary contains unmodified libraries from Debian 13 (glibc, libgcc, libstdc++, libatomic and the certificate list). [LEGAL.md](https://github.com/ScottNorton/Encore/blob/${{ github.ref_name }}/LEGAL.md) lists the exact versions, their licenses, and where to get their source code. Spotify's own player is not included: a speaker fetches it from Spotify once its owner sets it up. Spotify's logo in the dashboard belongs to Spotify and is not covered by Encore's license.
 
             ## Building a full firmware image
 

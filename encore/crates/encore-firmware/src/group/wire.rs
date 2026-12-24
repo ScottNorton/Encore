@@ -109,6 +109,22 @@ impl ChannelAssignment {
             _ => Self::Stereo,
         }
     }
+
+    /// How the settings, the pages, and the announcement on the network call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stereo => "stereo",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        let all = [Self::Left, Self::Right];
+        all.into_iter()
+            .find(|c| c.name() == name)
+            .unwrap_or_default()
+    }
 }
 
 /// Entry in a gossip peer exchange.
@@ -714,6 +730,15 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_channel_is_the_same_after_a_restart() {
+        use ChannelAssignment::*;
+        for channel in [Stereo, Left, Right] {
+            assert_eq!(ChannelAssignment::from_name(channel.name()), channel);
+        }
+        assert_eq!(ChannelAssignment::from_name("centre"), Stereo);
+    }
 
     #[test]
     fn round_trip_clock_sync_req() {

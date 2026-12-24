@@ -10,14 +10,17 @@ use std::sync::Arc;
 
 /// Size of each ring buffer in samples (not frames).
 /// 48000 Hz * 2 channels * 2s = 192000 samples.
-/// Large buffer allows librespot to decode ahead without blocking,
-/// reducing CPU jitter and ensuring smooth playback on slow ARM cores.
+/// Large enough for a source to work ahead and ride out busy moments.
 const RING_SIZE: usize = 192_000;
 
 /// Per-slot gain is a Q16 fixed-point multiplier applied in `read_add`.
 pub const GAIN_SHIFT: u32 = 16;
 /// Unity gain (1.0) — the default, applied exactly with no attenuation.
 pub const GAIN_UNITY: u32 = 1 << GAIN_SHIFT;
+/// Gain change per period while ducking: about 0.25 s for the whole way, so it is click-free.
+const DUCK_STEP: u32 = GAIN_UNITY / 48;
+/// Gain change per period while a source is being silenced or comes back: about 40 ms.
+const HOLD_STEP: u32 = GAIN_UNITY / 8;
 
 /// Lock-free single-producer single-consumer ring buffer for i32 audio samples.
 ///
@@ -27,11 +30,19 @@ pub struct MixerSlot {
     buf: UnsafeCell<Vec<i32>>,
     read_pos: AtomicUsize,
     write_pos: AtomicUsize,
+    /// Everything before this position is skipped. Only ever set to a write position.
+    discard_to: AtomicUsize,
     active: AtomicBool,
     /// Q16 gain applied in `read_add` (GAIN_UNITY = passthrough). Used for ducking.
     gain: AtomicU32,
     /// Marks the voice/TTS slot: it is never ducked, and its activity ducks others.
     is_voice: AtomicBool,
+    /// Paused by its own source: fades out, then keeps what is queued.
+    paused: AtomicBool,
+    /// Never heard together with another source: fades out and waits while one plays.
+    exclusive: AtomicBool,
+    /// Whether it is waiting for another source right now.
+    waiting: AtomicBool,
 }
 
 // Safety: SPSC discipline — producer and consumer access disjoint regions,
@@ -45,10 +56,25 @@ impl MixerSlot {
             buf: UnsafeCell::new(vec![0i32; RING_SIZE]),
             read_pos: AtomicUsize::new(0),
             write_pos: AtomicUsize::new(0),
+            discard_to: AtomicUsize::new(0),
             active: AtomicBool::new(false),
             gain: AtomicU32::new(GAIN_UNITY),
             is_voice: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            exclusive: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
         })
+    }
+
+    /// Where reading goes on: at `r`, or past whatever was discarded.
+    fn next_read(&self, r: usize, w: usize) -> usize {
+        let d = self.discard_to.load(Ordering::Acquire);
+        // An older discard lies behind `r`, which wraps around to a huge distance.
+        if d.wrapping_sub(r) <= w.wrapping_sub(r) {
+            d
+        } else {
+            r
+        }
     }
 
     /// Number of samples available to read.
@@ -56,9 +82,11 @@ impl MixerSlot {
     /// Positions are monotonically increasing — wrapping_sub gives the
     /// correct distance regardless of overflow.
     pub fn available(&self) -> usize {
-        let w = self.write_pos.load(Ordering::Acquire);
+        // The read position first: it can only move towards the write position, so the
+        // distance can't come out negative.
         let r = self.read_pos.load(Ordering::Acquire);
-        w.wrapping_sub(r)
+        let w = self.write_pos.load(Ordering::Acquire);
+        w.wrapping_sub(self.next_read(r, w))
     }
 
     /// Push samples into the ring buffer (producer side).
@@ -70,6 +98,15 @@ impl MixerSlot {
         let r = self.read_pos.load(Ordering::Acquire);
         let free = RING_SIZE - 1 - w.wrapping_sub(r);
         let to_write = samples.len().min(free);
+
+        // An old discard has to stay close behind the reader. On 32 bit, positions start over
+        // after half a day of sound, and one that was left behind would then lie ahead again.
+        let d = self.discard_to.load(Ordering::Relaxed);
+        if (r.wrapping_sub(d) as isize) > 0 {
+            // Unless someone else has just discarded what is queued.
+            let (done, failed) = (Ordering::Release, Ordering::Relaxed);
+            let _ = self.discard_to.compare_exchange(d, r, done, failed);
+        }
 
         let buf = unsafe { &mut *self.buf.get() };
 
@@ -85,8 +122,8 @@ impl MixerSlot {
     /// Adds samples to `out` (for mixing/summing).
     /// Returns number of samples read.
     pub fn read_add(&self, out: &mut [i32]) -> usize {
-        let r = self.read_pos.load(Ordering::Relaxed);
         let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.next_read(self.read_pos.load(Ordering::Relaxed), w);
         let avail = w.wrapping_sub(r);
         let to_read = out.len().min(avail);
 
@@ -113,8 +150,8 @@ impl MixerSlot {
     /// Read samples from the ring buffer (consumer side).
     /// Writes samples directly to `out` (no mixing).
     pub fn read_copy(&self, out: &mut [i32]) -> usize {
-        let r = self.read_pos.load(Ordering::Relaxed);
         let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.next_read(self.read_pos.load(Ordering::Relaxed), w);
         let avail = w.wrapping_sub(r);
         let to_read = out.len().min(avail);
 
@@ -158,11 +195,96 @@ impl MixerSlot {
         self.is_voice.load(Ordering::Relaxed)
     }
 
-    /// Clear the buffer and reset positions.
+    /// Forget everything queued so far. Safe while the mixer is reading: it skips ahead by
+    /// itself, and the read position stays its own.
     pub fn clear(&self) {
-        self.read_pos.store(0, Ordering::Release);
-        self.write_pos.store(0, Ordering::Release);
+        let w = self.write_pos.load(Ordering::Acquire);
+        self.discard_to.store(w, Ordering::Release);
     }
+
+    /// Give discarded room back to the producer (consumer side). Reading does this too, but a
+    /// silent slot isn't read.
+    pub fn settle(&self) {
+        let r = self.read_pos.load(Ordering::Relaxed);
+        let next = self.next_read(r, self.write_pos.load(Ordering::Acquire));
+        if next != r {
+            self.read_pos.store(next, Ordering::Release);
+        }
+    }
+
+    /// Pause or resume without losing what is queued. The mixer fades out and in.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    /// Mark this slot as one that is never heard together with another.
+    pub fn set_exclusive(&self, exclusive: bool) {
+        self.exclusive.store(exclusive, Ordering::Relaxed);
+    }
+
+    /// Whether this slot has sound but has to wait for another source.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Whether this slot is paused and has faded out. It may still have sound for later.
+    fn is_silenced(&self) -> bool {
+        self.paused.load(Ordering::Acquire) && self.gain() == 0
+    }
+
+    /// Moves the gain for the next period (consumer side) and says whether to read at all.
+    /// `duck` is the gain allowed beside the voice, `company` whether another source is playing.
+    fn plan(&self, duck: u32, company: bool) -> bool {
+        let exclusive = self.exclusive.load(Ordering::Relaxed);
+        let waits = exclusive && company;
+        self.waiting.store(waits, Ordering::Relaxed);
+        let quiet = waits || self.paused.load(Ordering::Acquire);
+        let step = if exclusive { HOLD_STEP } else { DUCK_STEP };
+        let gain = ramp_gain(self.gain(), if quiet { 0 } else { duck }, step);
+        self.set_gain(gain);
+        !(quiet && gain == 0)
+    }
+}
+
+/// One step of a gain ramp from `cur` toward `target`.
+fn ramp_gain(cur: u32, target: u32, step: u32) -> u32 {
+    if cur < target {
+        cur.saturating_add(step).min(target)
+    } else {
+        cur.saturating_sub(step).max(target)
+    }
+}
+
+/// Adds one period of every source that has one to `out`. While the voice plays, the others are
+/// turned down to `duck`. Returns whether there was anything to play.
+pub fn mix(sources: &[Arc<MixerSlot>], duck: u32, out: &mut [i32]) -> bool {
+    let period = out.len();
+    let has_sound = |s: &MixerSlot| s.is_active() && s.available() >= period;
+    // Decided once for all of them, as one bit each, because more sound may arrive at any moment.
+    let (mut heard, mut voice) = (0u32, false);
+    for (i, slot) in sources.iter().enumerate() {
+        if has_sound(slot) && !slot.is_silenced() {
+            heard |= 1 << i;
+            voice |= slot.is_voice();
+        }
+    }
+    let mut any = false;
+    for (i, slot) in sources.iter().enumerate() {
+        slot.settle();
+        let has_sound = has_sound(slot);
+        let duck = if slot.is_voice() || !voice {
+            GAIN_UNITY
+        } else {
+            duck
+        };
+        let others = heard & !(1 << i) != 0;
+        let read = slot.plan(duck, others);
+        if has_sound && read {
+            slot.read_add(out);
+            any = true;
+        }
+    }
+    any
 }
 
 /// Delays the leader's local PCM output while it streams to group followers.
@@ -338,6 +460,184 @@ mod tests {
     }
 
     #[test]
+    fn clearing_never_disturbs_the_reader() {
+        let slot = MixerSlot::new();
+        slot.push(&[1i32; 100]);
+        slot.read_copy(&mut [0i32; 30]);
+        slot.clear();
+        assert_eq!(slot.available(), 0);
+        assert_eq!(slot.read_copy(&mut [0i32; 10]), 0);
+        // An old discard doesn't come back.
+        slot.push(&[2i32; 50]);
+        assert_eq!(slot.available(), 50);
+        let mut out = [0i32; 50];
+        assert_eq!(slot.read_copy(&mut out), 50);
+        assert!(out.iter().all(|s| *s == 2));
+        slot.push(&[3i32; 10]);
+        assert_eq!(slot.available(), 10);
+
+        // The discarded room is free again once the mixer has noticed, also for a silent slot.
+        slot.push(&vec![4i32; RING_SIZE]);
+        slot.clear();
+        assert_eq!(
+            slot.push(&[5i32]),
+            0,
+            "the mixer may still be reading there"
+        );
+        slot.settle();
+        assert_eq!(slot.push(&[5i32; 7]), 7);
+        assert_eq!(slot.available(), 7);
+    }
+
+    #[test]
+    fn clearing_while_playing_loses_nothing_that_comes_after() {
+        // A producer that keeps clearing, against a consumer that keeps reading. Whatever is
+        // read must only ever go up, and the last value must arrive.
+        let slot = MixerSlot::new();
+        let producer = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                for i in 1..=20_000i32 {
+                    if i % 7 == 0 {
+                        slot.clear();
+                    }
+                    while slot.push(&[i]) == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            })
+        };
+        let (mut last, mut out) = (0, [0i32; 16]);
+        while last < 20_000 {
+            let n = slot.read_copy(&mut out);
+            for v in &out[..n] {
+                assert!(*v > last, "{v} after {last}");
+                last = *v;
+            }
+        }
+        producer.join().unwrap();
+    }
+
+    // ── playing together ──
+
+    const PERIOD: usize = 4;
+
+    fn playing(value: i32, periods: usize) -> Arc<MixerSlot> {
+        let slot = MixerSlot::new();
+        slot.push(&vec![value; PERIOD * periods]);
+        slot.set_active(true);
+        slot
+    }
+
+    fn period(sources: &[Arc<MixerSlot>]) -> (bool, i32) {
+        let mut out = [0i32; PERIOD];
+        let any = mix(sources, GAIN_UNITY / 5, &mut out);
+        assert!(out.iter().all(|s| *s == out[0]));
+        (any, out[0])
+    }
+
+    #[test]
+    fn ordinary_sources_play_together_and_duck_under_the_voice() {
+        let (music, more) = (playing(1000, 200), playing(10, 200));
+        let all = [music.clone(), more];
+        assert_eq!(period(&all), (true, 1010));
+        let voice = playing(1, 60);
+        voice.set_voice(true);
+        let all = [music.clone(), voice];
+        let first = period(&all).1;
+        assert!(first < 1001 && first > 900, "eases down: {first}");
+        (0..58).for_each(|_| _ = period(&all));
+        assert_eq!(period(&all), (true, 1 + 199), "a fifth, rounded down");
+        assert!(
+            !period(&all).0 || music.gain() > GAIN_UNITY / 5,
+            "and back up"
+        );
+    }
+
+    #[test]
+    fn an_exclusive_source_waits_until_it_is_alone() {
+        let (spotify, other) = (playing(8000, 100), playing(1, 30));
+        spotify.set_exclusive(true);
+        let all = [spotify.clone(), other];
+        assert_eq!(period(&all).1, 7001, "fades");
+        (0..6).for_each(|_| _ = period(&all));
+        assert_eq!(period(&all), (true, 1), "silent within 8 periods");
+        assert!(spotify.is_waiting());
+        let left = spotify.available();
+        (0..22).for_each(|_| _ = period(&all));
+        assert_eq!(spotify.available(), left, "nothing is lost meanwhile");
+        assert_eq!(
+            period(&all),
+            (true, 1000),
+            "comes back as soon as it is alone"
+        );
+        assert!(!spotify.is_waiting());
+        (0..7).for_each(|_| _ = period(&all));
+        assert_eq!(period(&all), (true, 8000));
+    }
+
+    #[test]
+    fn an_old_discard_never_comes_back() {
+        let slot = MixerSlot::new();
+        slot.push(&[1; 8]);
+        slot.clear();
+        slot.push(&[2; 8]);
+        let mut out = [0; 8];
+        assert_eq!((slot.read_copy(&mut out), out), (8, [2; 8]));
+        // As far on as it takes for the old mark to look as if it were ahead.
+        for far in [usize::MAX / 4, usize::MAX / 2, usize::MAX / 4 * 3] {
+            for position in [&slot.read_pos, &slot.write_pos] {
+                position.store(far, Ordering::Relaxed);
+            }
+            slot.push(&[3; 8]);
+            assert_eq!(slot.available(), 8);
+            assert_eq!((slot.read_copy(&mut out), out), (8, [3; 8]));
+        }
+    }
+
+    #[test]
+    fn a_silenced_source_holds_nobody_up() {
+        let (spotify, phone) = (playing(8000, 100), playing(1, 100));
+        spotify.set_exclusive(true);
+        let all = [phone.clone(), spotify.clone()];
+        (0..8).for_each(|_| _ = period(&all));
+        assert!(spotify.is_waiting());
+        phone.set_paused(true);
+        while phone.gain() > 0 {
+            assert!(spotify.is_waiting(), "not before the other has faded out");
+            period(&all);
+        }
+        (0..8).for_each(|_| _ = period(&all));
+        assert_eq!(period(&all), (true, 8000));
+        assert!(!spotify.is_waiting());
+        assert!(phone.available() > 0, "it still has sound for later");
+    }
+
+    #[test]
+    fn a_paused_source_fades_out_and_keeps_its_queue() {
+        let spotify = playing(8000, 50);
+        spotify.set_exclusive(true);
+        let all = [spotify.clone()];
+        assert_eq!(period(&all), (true, 8000));
+        spotify.set_paused(true);
+        (0..7).for_each(|_| assert!(period(&all).0));
+        assert_eq!(period(&all), (false, 0));
+        let left = spotify.available();
+        (0..10).for_each(|_| assert_eq!(period(&all), (false, 0)));
+        assert_eq!(spotify.available(), left);
+        assert!(!spotify.is_waiting(), "waiting is something else");
+        spotify.set_paused(false);
+        assert_eq!(period(&all), (true, 1000));
+    }
+
+    #[test]
+    fn less_than_a_period_is_not_played() {
+        let slot = playing(5, 1);
+        slot.read_copy(&mut [0i32; 1]);
+        assert_eq!(period(&[slot]), (false, 0));
+    }
+
+    #[test]
     fn active_flag_toggles() {
         let slot = MixerSlot::new();
         assert!(!slot.is_active());
@@ -442,41 +742,31 @@ mod tests {
 
     #[test]
     fn concurrent_push_and_read() {
-        // Verify SPSC safety: one producer thread, one consumer thread
+        // One thread fills the ring while another empties it. It goes around several times, so
+        // both also meet a full and an empty ring.
+        const ALL: i32 = RING_SIZE as i32 * 5;
         let slot = MixerSlot::new();
-        let slot2 = slot.clone();
-
+        let from = slot.clone();
         let producer = std::thread::spawn(move || {
-            let mut total = 0usize;
-            for i in 0..1000 {
-                let samples = vec![i % 100; 48];
-                total += slot2.push(&samples);
-                // Small yield to interleave
-                if i % 10 == 0 {
-                    std::thread::yield_now();
-                }
-            }
-            total
-        });
-
-        let consumer = std::thread::spawn(move || {
-            let mut total = 0usize;
-            let mut buf = [0i32; 96];
-            for _ in 0..10000 {
-                total += slot.read_copy(&mut buf);
+            let mut next = 0;
+            while next < ALL {
+                let samples: Vec<i32> = (next..ALL.min(next + 480)).collect();
+                next += slot.push(&samples) as i32;
                 std::thread::yield_now();
             }
-            total
         });
-
-        let pushed = producer.join().unwrap();
-        // Let consumer drain remaining
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let read = consumer.join().unwrap();
-
-        // All pushed samples should eventually be readable
-        // (consumer may not drain all before joining, but no panics/UB)
-        assert!(pushed > 0, "producer should have pushed samples");
-        assert!(read > 0, "consumer should have read samples");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut next = 0;
+        let mut buf = [0i32; 512];
+        while next < ALL {
+            let n = from.read_copy(&mut buf);
+            for sample in &buf[..n] {
+                assert_eq!(*sample, next, "every sample arrives once and in order");
+                next += 1;
+            }
+            assert!(std::time::Instant::now() < limit, "stuck at {next}");
+        }
+        producer.join().unwrap();
+        assert_eq!(from.available(), 0);
     }
 }

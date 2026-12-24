@@ -63,7 +63,7 @@ current leader's score is within 20% of the best candidate.
 |------|----------|
 | **Standalone** | Normal operation |
 | **Leader** | Taps the audio mixer, sends 3ms audio chunks (144 stereo frames at 48 kHz) to all followers with a `play_at` timestamp. |
-| **Follower** | Receives audio chunks, buffers them in a jitter buffer, and feeds them to the local mixer. Its own sources (Spotify, Bluetooth, voice) are paused while it follows, and come back afterwards. |
+| **Follower** | Receives audio chunks, buffers them in a jitter buffer, and feeds them to the local mixer. Its own [music services](plugins.md) and voice are silent while it follows. Starting music on a follower makes that speaker the leader. |
 
 The leader sets each chunk's `play_at` timestamp by adding a playout lead to
 the current clock. This lead gives followers time to receive, buffer, and
@@ -123,9 +123,13 @@ but nothing produces a relay tree yet.
 
 ### Volume Sync
 
-Volume changes (from the volume ring or web UI) are broadcast to all peers
-with an originator ID to prevent feedback loops. Every speaker in the group
-stays at the same volume.
+Volume changes from the volume ring, the web UI, Spotify and Home Assistant's
+group volume are broadcast to all peers with an originator ID to prevent
+feedback loops.
+
+A phone that is connected over Bluetooth only changes its own speaker, and so
+does Home Assistant's normal volume. That is how one speaker can be quieter than
+the others, until someone changes the volume of the whole group.
 
 This is the only setting synced across speakers. In party mode it also reaches the connected speakers of other groups.
 

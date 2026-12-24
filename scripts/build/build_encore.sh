@@ -42,6 +42,20 @@ restore_sw() {
 }
 trap restore_sw EXIT
 
+# ── Pack the libraries for Spotify's player, which become part of the binary ──
+# It fetches a few pinned Debian packages the first time, and Spotify's logo. SKIP_SPOTIFY=1
+# builds without them, and then everything but Spotify works. RELEASE=1 insists on the logo,
+# because Spotify does.
+if [ "${SKIP_SPOTIFY:-0}" = 1 ]; then
+    rm -f "$REPO_DIR/build/spotify-runtime/runtime.tar.gz" "$ENCORE_DIR"/web/branding/spotify-*.svg
+    echo "=== Building without Spotify ==="
+else
+    PYTHON=python3
+    python3 -c '' 2>/dev/null || PYTHON=python # Windows has a python3 that only opens the store
+    "$PYTHON" "$SCRIPT_DIR/build_spotify_runtime.py"
+    "$PYTHON" "$SCRIPT_DIR/fetch_spotify_logos.py" ${RELEASE:+--required}
+fi
+
 # ── Build firmware (embeds web/ via rust-embed) ──
 echo "=== Building firmware binary ==="
 

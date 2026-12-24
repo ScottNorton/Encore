@@ -69,7 +69,7 @@ via its `SubsystemManager`.
 | `dsp-client` | `/usr/bin/dsp-client` | 700 KB | :white_check_mark: | `mcu/dsp.rs` (SPI firmware upload) |
 | `audio-ui` | `/usr/bin/audio-ui` | 1.4 MB | :white_check_mark: | `audio/subsystem.rs` (mixer, PCM, ALSA ctl) |
 | `connection-manager` | `/usr/bin/connection-manager` | 144 KB | :white_check_mark: | `network/` (wpa_supplicant, state) |
-| `spotify` | `/usr/bin/spotify` | 368 KB | :white_check_mark: | `spotify.rs` (librespot in-process) |
+| `spotify` | `/usr/bin/spotify` | 368 KB | :white_check_mark: | `spotify/` (Spotify's own player, in RAM) |
 | `music-source-manager` | `/usr/bin/music-source-manager` | ? | :no_entry: | — (media routing; not needed with single mixer) |
 | `bluetooth` | `/usr/bin/bluetooth` | 728 KB | :white_check_mark: | `bluetooth/` (raw kernel sockets — HCI mgmt + L2CAP, aptX HD + aptX + SBC) |
 | `cortana-harness` | `/usr/bin/cortana-harness` | 99 KB | :no_entry: | Wyoming replaces Cortana |
@@ -196,7 +196,7 @@ only controls volume and mic mute. This means Encore is NOT missing any DSP func
 | ALSA mixer controls (card 1) | `amixer` binary | :white_check_mark: | `audio/alsa_ctl.rs` | 44 WM8904 controls; dump + set |
 | WM8904 codec init | Kernel driver (wm8904.c) | :white_check_mark: | `audio/subsystem.rs` | Master=90, HP=50, OSR=on |
 | Software mixer | GStreamer / audio-ui | :white_check_mark: | `audio/mixer.rs` | Ring buffer SPSC, lock-free |
-| 44.1→48kHz resampler | GStreamer | :white_check_mark: | `spotify.rs` | Linear interpolation |
+| 44.1→48kHz resampler | GStreamer | :white_check_mark: | `audio/polyphase.rs` | Polyphase filter, flat to 19 kHz |
 | Microphone capture | `arecord` binary | :red_circle: | — | Wyoming uses `arecord -D mic` |
 | Microphone array / beamforming | DSP firmware | :red_circle: | — | 7-mic array, DSP handles |
 | AEC (echo cancellation) | DSP firmware | :red_circle: | — | DSP firmware handles |
@@ -293,8 +293,8 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 | `ha_bridge.py` | ~1400 lines | :white_check_mark: | `homeassistant.rs` |
 | `wyoming_satellite.py` | ~1300 lines | :white_check_mark: | `wyoming/` |
 | `bt_audio.py` | ~800 lines | :white_check_mark: | `bluetooth/` (raw kernel sockets — HCI mgmt + L2CAP, aptX HD + aptX + SBC) |
-| `start_librespot.sh` | ~100 lines | :white_check_mark: | `spotify.rs` (librespot in-process) |
-| `spotify_event.sh` | ~20 lines | :white_check_mark: | `spotify.rs` (event handling in-process) |
+| `start_librespot.sh` | ~100 lines | :white_check_mark: | `spotify/life.rs` (Spotify's own player) |
+| `spotify_event.sh` | ~20 lines | :white_check_mark: | `spotify/api.rs` |
 
 ---
 
@@ -307,7 +307,7 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 | WiFi AP mode | `hostapd` + `start_ap.sh` | :red_circle: Shell | Encore relies on boot script |
 | DNS/DHCP (AP mode) | `dnsmasq` | :red_circle: Shell | Boot script handles |
 | Firewall | `iptables` | :red_circle: Missing | `network/firewall.rs` exists but can't run |
-| mDNS (Spotify discovery) | `mdnsd` (stock) + librespot | :white_check_mark: | librespot handles mDNS |
+| mDNS (Spotify discovery) | `mdnsd` (stock) | :white_check_mark: | `network/mdns.rs` announces Spotify's player |
 | DNS resolution fix | `auto_wifi_firewall.sh` | :red_circle: Shell | Writes gateway IP to `/etc/resolv.conf` |
 
 **Correction to the table**: the firewall is not missing. `iptables` comes with the stock rootfs, and Encore's rules have been checked on a real speaker.

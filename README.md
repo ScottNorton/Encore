@@ -67,14 +67,23 @@ now is to be a foundation other people can learn from and build on.
 
 ### Spotify Connect
 
-The Invoke appears as a Spotify Connect device on your network, built on
-[librespot](https://github.com/librespot-org/librespot). Open Spotify on any device, pick
-the speaker, and play.
+Open Spotify on any device, pick the speaker, and play, in up to lossless quality. Encore uses
+[Soloist](https://developer.spotify.com/personal/documentation/soloist), Spotify's own player
+for devices like this. You need Premium and a free key from Spotify, and the dashboard walks you
+through it in about two minutes.
+
+The speaker loads the player into RAM at every start and runs it there, locked away from
+everything else. Nothing but your login is written to the flash, so it doesn't wear out. See
+[Spotify](docs/spotify.md).
 
 ### Bluetooth A2DP
 
 Stream from any Bluetooth device. Encore supports aptX HD, aptX, and SBC. The Bluetooth stack
 talks to the kernel directly over raw HCI/L2CAP sockets, with no BlueZ daemon on the device.
+
+The first phone can pair right away. After that, **press the Bluetooth button** on the speaker, or
+**Pair a new phone** on the Bluetooth page, and new phones can find the speaker for two minutes. At
+all other times they can't see it or connect to it. Paired phones connect whenever you like.
 
 ### Web Dashboard
 
@@ -91,13 +100,13 @@ a PWA on a phone or desktop, and it comes in dark and light themes or follows yo
   <img src="docs/screenshots/stage-phone-dark.png" width="24%" alt="Stage on a phone, dark theme">
   <img src="docs/screenshots/sound-phone-dark.png" width="24%" alt="Sound on a phone, dark theme">
   <img src="docs/screenshots/lights-phone-dark.png" width="24%" alt="Lights on a phone, dark theme">
-  <img src="docs/screenshots/settings-phone-dark.png" width="24%" alt="Settings on a phone, dark theme">
+  <img src="docs/screenshots/services-phone-dark.png" width="24%" alt="Services on a phone, dark theme">
 </p>
 <p align="center">
   <img src="docs/screenshots/stage-phone-light.png" width="24%" alt="Stage on a phone, light theme">
   <img src="docs/screenshots/sound-phone-light.png" width="24%" alt="Sound on a phone, light theme">
   <img src="docs/screenshots/lights-phone-light.png" width="24%" alt="Lights on a phone, light theme">
-  <img src="docs/screenshots/settings-phone-light.png" width="24%" alt="Settings on a phone, light theme">
+  <img src="docs/screenshots/services-phone-light.png" width="24%" alt="Services on a phone, light theme">
 </p>
 
 <sub>Captured from the dashboard's demo mode: add <code>?demo</code> to its URL and it fills in
@@ -133,9 +142,19 @@ native ALSA capture path. Speech-to-text and text-to-speech run on your Home Ass
 
 ### LED Ring
 
-Control of 13 RGB LEDs (12 ring + 1 center) at 30 fps through the MCU, plus the Bluetooth
-indicator LED via a separate MCU command. Built-in animations, a custom frame-sequence editor
-in the dashboard, and Home Assistant access for notification effects.
+Control of 13 RGB LEDs (12 ring + 1 center) at 30 fps through the MCU. Built-in animations, a
+custom frame-sequence editor in the dashboard, and Home Assistant access for notification effects.
+
+The two other lights work as they did in the original firmware:
+
+| Light | Shows | Means |
+|-------|-------|-------|
+| Front | White | Connected and ready |
+| Front | Amber | Starting, or no connection to your WiFi |
+| Front | Amber, blinking fast | The speaker's own WiFi is waiting for you to set it up |
+| Front | White, blinking fast | An update is being installed. Don't unplug the speaker |
+| Bluetooth button | On | A phone is connected |
+| Bluetooth button | Blinks slowly | Waiting for a new phone, for two minutes. Press the button to start, and again to stop |
 
 ### Network
 
@@ -174,8 +193,8 @@ it; you shouldn't either.
 
 Encore is one statically linked ARM binary (musl) that manages a set of async subsystems
 on the Invoke's dual-core Cortex-A7. Measured on the developer's device, idle usage sits
-around 40 MB of RAM and a few percent CPU, and Spotify playback at maximum quality averages
-about 20% across both cores.
+around 40 MB of RAM and a few percent CPU. Spotify's player is a program of its own and comes
+on top of that while Spotify is set up.
 
 | Subsystem | Purpose | Auto-Restart |
 |-----------|---------|:---:|
@@ -184,7 +203,7 @@ about 20% across both cores.
 | Network | WiFi (wpa_supplicant), access point, firewall, mDNS | Yes |
 | Web | HTTPS server, REST API, WebSocket, embedded WASM dashboard | Yes |
 | Watchdog | SoC hardware watchdog, 10 s pet interval (the MCU has no watchdog of its own) | Yes |
-| Spotify | Spotify Connect via librespot | |
+| Spotify | Spotify Connect through Spotify's own player, run from RAM in a sandbox | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
 | Wyoming | Voice satellite (TCP port 10700), mic streaming | |
 | Home Assistant | MQTT bridge with auto-discovery | |
@@ -203,6 +222,8 @@ encore/                   Rust workspace
   crates/
     encore-firmware/      On-device binary (ARM musl)
     encore-common/        Shared types: config schema, WebSocket protocol
+    encore-pulse/         The sound library that Spotify's player finds, leading to Encore
+    encore-audio-link/    What that library and Encore say to each other
     encore-wasm/          WASM dashboard, served from the device or wrapped by the app
     encore-app/           Desktop/mobile app, Tauri v2 wrapper
   web/                    PWA shell: HTML, manifest, service worker, icons
@@ -225,7 +246,7 @@ uboot/                    USB-boot files go here (user-supplied, see flashing gu
 | **DSP** | Analog Devices ADSP-21489 SHARC @ 450 MHz, firmware uploaded over SPI at every boot |
 | **Wireless** | Marvell 88W8887: dual-band WiFi (STA+AP) and Bluetooth 4.1 + BLE |
 | **Controls** | Volume ring (infinite rotation), touch surface (tap/hold), mic mute, Bluetooth and reset buttons |
-| **LEDs** | 15 RGB total: 13 frame-controlled, Bluetooth indicator via MCU command, 1 not yet mapped |
+| **LEDs** | 13 RGB (12 ring + 1 center), front light in amber and white, light at the Bluetooth button |
 | **MCU** | TI MSP430FR5739 (FRAM), I2C slave for LEDs, buttons, and touch input |
 | **Kernel** | Linux 3.8.13, RSA-signature-verified on NAND. Replaceable at runtime via the [kexec module](docs/kexec-method.md) (research in progress) |
 
@@ -297,7 +318,9 @@ Guides for using and building Encore:
 | [Flashing](docs/flashing.md) | USB boot, OTA updates, recovery |
 | [USB Access](docs/usb-access.md) | Reach the speaker over USB at `10.55.55.1` (dashboard, SSH, recovery) |
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
+| [Spotify](docs/spotify.md) | Setup, what to do when it doesn't work, how it works |
 | [Home Assistant](docs/home-assistant.md) | MQTT setup, entities, example automations |
+| [Adding a service](docs/plugins.md) | How music services plug in, and how to add one |
 | [Groups](docs/groups.md) | Multi-speaker playback setup |
 | [Desktop & Mobile App](docs/app.md) | App usage and builds |
 | [Troubleshooting](docs/troubleshooting.md) | Common issues, crash diagnostics, recovery |
@@ -318,11 +341,13 @@ extend the platform:
 
 ## Credits
 
-Built on [librespot](https://github.com/librespot-org/librespot),
-[Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum),
+Built on [Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum),
 [boringtun](https://github.com/cloudflare/boringtun),
 [wasm-pack](https://rustwasm.github.io/wasm-pack/), and [Zig](https://ziglang.org/) for
 cross-compilation.
+
+Thanks to [librespot](https://github.com/librespot-org/librespot), which brought Spotify to the
+Invoke in the first place and carried it until Spotify opened a way of its own.
 
 Thanks to [coggy9](https://github.com/coggy9)'s
 [HKHacking](https://github.com/coggy9/HKHacking) repo and community for the early
@@ -353,8 +378,8 @@ hardware discoveries. See [CONTRIBUTING.md](CONTRIBUTING.md). Areas where help m
 ## Legal
 
 This is an independent community project. It is not affiliated with, endorsed by, or
-associated with Harman International, Samsung, or Microsoft. No proprietary firmware is
-distributed in this repository; the build process requires the user's own copy of the stock
+associated with Harman International, Samsung, Microsoft, or Spotify. No proprietary firmware
+is distributed in this repository; the build process requires the user's own copy of the stock
 firmware image. See [LEGAL.md](LEGAL.md) for trademark notices, reverse engineering
 disclosures, and third-party attribution.
 
@@ -369,6 +394,6 @@ that it will be useful, but without any warranty. The documentation in `docs/` i
 under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 The stock firmware itself (the kernel image, the bootloader, and the vendor's userland) is not
-in this repository. A few pieces from other projects are, each under its own license: the
+in this repository, and neither are Spotify's player and logo. A few pieces from other projects are, each under its own license: the
 Bluetooth codecs, the dashboard font, the USB gadget kernel modules, and some Marvell WLAN
 configuration files. [LEGAL.md](LEGAL.md) lists them and says where their source is.

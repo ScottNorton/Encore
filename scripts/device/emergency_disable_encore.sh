@@ -31,7 +31,7 @@ while true; do
         echo "Verifying..."
         sleep 1
         sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@"$IP" \
-            "ls -la /lsync/encore/disabled; cat /lsync/encore/boot_crashes; ps | grep -E 'encore|python|librespot' | grep -v grep" 2>/dev/null
+            "ls -la /lsync/encore/disabled; cat /lsync/encore/boot_crashes; ps | grep -E 'encore|python|soloist' | grep -v grep" 2>/dev/null
         exit 0
     fi
     # Print dot every 10 attempts (5 seconds) to show progress

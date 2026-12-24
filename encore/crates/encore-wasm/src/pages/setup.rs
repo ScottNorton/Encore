@@ -444,26 +444,6 @@ fn render_success(container: &web_sys::Element) {
     });
     dom::append(&card, &info);
 
-    // AP keep alive toggle
-    let toggle_row = dom::create_div();
-    dom::set_class(&toggle_row, "flex justify-between items-center");
-    dom::set_style(&toggle_row, "margin-bottom", "8px");
-    let toggle_label = dom::el("span", "", Some("Keep Access Point running"));
-    dom::append(&toggle_row, &toggle_label);
-
-    let toggle = dom::create_el("input");
-    toggle.set_id("setup-ap-keep-alive");
-    dom::set_attr(&toggle, "type", "checkbox");
-    dom::set_attr(&toggle, "checked", "true");
-    dom::append(&toggle_row, &toggle);
-    dom::append(&card, &toggle_row);
-
-    let toggle_desc = dom::el("div", "text-muted text-sm", Some(
-        "The AP provides emergency access if WiFi fails. You can change this later in Network settings."
-    ));
-    dom::set_style(&toggle_desc, "margin-bottom", "24px");
-    dom::append(&card, &toggle_desc);
-
     // Finish button
     let btn = dom::el("button", "btn", Some("Finish Setup"));
     dom::set_style(&btn, "font-size", "16px");
@@ -492,7 +472,6 @@ fn finish_setup() {
     } else {
         device_name
     };
-    let ap_keep_alive = get_checkbox("setup-ap-keep-alive");
 
     // POST /api/setup/complete
     wasm_bindgen_futures::spawn_local(async move {
@@ -502,7 +481,6 @@ fn finish_setup() {
 
         let body = serde_json::json!({
             "device_name": device_name,
-            "ap_keep_alive": ap_keep_alive,
         });
 
         let opts = web_sys::RequestInit::new();
@@ -537,13 +515,6 @@ fn get_input_value(id: &str) -> String {
         .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
         .map(|input| input.value())
         .unwrap_or_default()
-}
-
-fn get_checkbox(id: &str) -> bool {
-    dom::get_el(id)
-        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|input| input.checked())
-        .unwrap_or(true)
 }
 
 async fn fetch_json(url: &str) -> Result<String, String> {

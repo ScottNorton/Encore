@@ -60,6 +60,7 @@ mod ffi {
             pcmr: *mut i16,
             pitchr: c_int,
         ) -> c_int;
+        pub fn sbc_get_freq_hz(freq: c_int) -> c_int;
         pub fn sbc_get_frame_size(frame: *const sbc_frame) -> u32;
     }
 }
@@ -79,7 +80,7 @@ impl SbcDecoder {
 
     /// Decode one SBC frame into interleaved stereo PCM S16_LE samples.
     ///
-    /// Returns `Ok((bytes_consumed, samples_written))` where samples_written
+    /// Returns `Ok((bytes_consumed, samples_written, sample_rate))` where samples_written
     /// is the number of i16 samples written to `pcm_out` (stereo interleaved,
     /// so frames = samples / 2).
     ///
@@ -88,7 +89,7 @@ impl SbcDecoder {
         &mut self,
         sbc_data: &[u8],
         pcm_out: &mut [i16],
-    ) -> Result<(usize, usize), SbcError> {
+    ) -> Result<(usize, usize, u32), SbcError> {
         if sbc_data.len() < 4 {
             return Err(SbcError::TooShort);
         }
@@ -131,7 +132,8 @@ impl SbcDecoder {
             pcm_out[i * 2 + 1] = if is_mono { pcm_l[i] } else { pcm_r[i] };
         }
 
-        Ok((frame_size, stereo_samples))
+        let rate = unsafe { ffi::sbc_get_freq_hz(frame.freq) } as u32;
+        Ok((frame_size, stereo_samples, rate))
     }
 }
 
@@ -160,3 +162,56 @@ impl std::fmt::Display for SbcError {
 }
 
 impl std::error::Error for SbcError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::raw::{c_int, c_uint, c_void};
+
+    unsafe extern "C" {
+        fn sbc_encode(
+            sbc: *mut ffi::sbc_t,
+            pcml: *const i16,
+            pitchl: c_int,
+            pcmr: *const i16,
+            pitchr: c_int,
+            frame: *const ffi::sbc_frame,
+            data: *mut c_void,
+            size: c_uint,
+        ) -> c_int;
+    }
+
+    #[test]
+    fn every_frame_says_its_own_rate() {
+        for (freq, rate) in [(0, 16_000), (1, 32_000), (2, 44_100), (3, 48_000)] {
+            let frame = ffi::sbc_frame {
+                msbc: 0,
+                freq,
+                mode: 3, // joint stereo
+                bam: 0,
+                nblocks: 16,
+                nsubbands: 8,
+                bitpool: 35,
+            };
+            let pcm = [1000i16; SBC_MAX_SAMPLES];
+            let mut data = [0u8; 512];
+            let mut encoder = SbcDecoder::new(); // the state is the same for both
+            let ret = unsafe {
+                sbc_encode(
+                    &mut *encoder.state,
+                    pcm.as_ptr(),
+                    1,
+                    pcm.as_ptr(),
+                    1,
+                    &frame,
+                    data.as_mut_ptr().cast(),
+                    data.len() as c_uint,
+                )
+            };
+            assert_eq!(ret, 0, "{rate}");
+            let mut out = [0i16; SBC_MAX_SAMPLES * 2];
+            let decoded = SbcDecoder::new().decode(&data, &mut out).unwrap();
+            assert_eq!((decoded.1, decoded.2), (SBC_MAX_SAMPLES * 2, rate));
+        }
+    }
+}

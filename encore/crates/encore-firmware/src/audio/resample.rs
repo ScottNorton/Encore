@@ -216,6 +216,11 @@ impl LatencyServo {
         }
     }
 
+    /// Forget the past. The next fill is the first one again.
+    pub fn reset(&mut self) {
+        (self.ema, self.skipping) = (-1.0, false);
+    }
+
     /// Feed the current slot fill (interleaved samples); returns what to do
     /// with the chunk about to be pushed.
     pub fn update(&mut self, avail: usize) -> ServoVerdict {
@@ -225,19 +230,21 @@ impl LatencyServo {
         } else {
             self.ema += (avail - self.ema) / 16.0;
         }
-        let over = self.ema - self.target;
         if self.skipping {
-            if over <= SKIP_RELEASE {
+            // By what is really there: the smoothed fill lags behind, and until that is back at the
+            // target, almost nothing would be left.
+            if avail - self.target <= SKIP_RELEASE {
                 self.skipping = false;
+                self.ema = avail;
             }
-        } else if over >= SKIP_ENGAGE {
+        } else if self.ema - self.target >= SKIP_ENGAGE {
             self.skipping = true;
         }
         if self.skipping {
             self.skipped_chunks += 1;
             return ServoVerdict::Skip;
         }
-        let err_us = over * (1000.0 / SAMPLES_PER_MS);
+        let err_us = (self.ema - self.target) * (1000.0 / SAMPLES_PER_MS);
         ServoVerdict::Correct((err_us / TAU_S).clamp(-MAX_PPM, MAX_PPM))
     }
 

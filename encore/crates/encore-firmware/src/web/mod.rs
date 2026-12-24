@@ -17,6 +17,8 @@ pub mod tls;
 pub mod log_layer;
 pub mod ws;
 
+use crate::plugin::desk::Desk;
+use crate::plugin::settings::SettingsFile;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 use axum::http::{header, Uri};
@@ -65,11 +67,17 @@ pub struct AppState {
     pub wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state for reconnecting clients (set by network subsystem).
     pub network_state_cache: crate::network::NetworkStateCache,
-    /// Updated when settings are saved, so voice opens or closes at once.
-    pub voice_access_tx: VoiceAccessTx,
+    pub services: Services,
 }
 
-type VoiceAccessTx = tokio::sync::watch::Sender<Option<std::net::Ipv4Addr>>;
+/// What the web server needs for everything around the services.
+#[derive(Clone)]
+pub struct Services {
+    pub desk: Arc<Desk>,
+    pub settings: Arc<SettingsFile>,
+    /// For the page where Spotify is set up.
+    pub spotify: mpsc::Sender<crate::spotify::SetupRequest>,
+}
 
 /// Web server subsystem.
 pub struct WebSubsystem {
@@ -79,7 +87,8 @@ pub struct WebSubsystem {
     /// Sender end — cloned into AppState for WebSocket handlers.
     client_tx: mpsc::Sender<encore_common::protocol::ClientMsg>,
     /// Subsystem status receiver — taken by run() for broadcasting.
-    status_rx: Option<mpsc::Receiver<SubsystemSnapshot>>,
+    /// Needed again if the server has to start over.
+    status_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<SubsystemSnapshot>>>>,
     /// Pre-created broadcast channel (shared with main for config routing).
     ws_tx_pre: Option<broadcast::Sender<String>>,
     /// Whether the AP is currently active (shared with network subsystem).
@@ -94,12 +103,11 @@ pub struct WebSubsystem {
     wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state (shared with network subsystem).
     network_state_cache: crate::network::NetworkStateCache,
-    /// Who may use the voice satellite (read by the Wyoming subsystem).
-    voice_access_tx: VoiceAccessTx,
+    services: Services,
 }
 
 impl WebSubsystem {
-    pub fn new(port: Option<u16>) -> Self {
+    pub fn new(port: Option<u16>, services: Services) -> Self {
         let (client_tx, client_rx) = mpsc::channel(256);
         Self {
             port: port.unwrap_or(DEFAULT_HTTPS_PORT),
@@ -113,7 +121,7 @@ impl WebSubsystem {
             boot_source: "unknown".to_string(),
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
-            voice_access_tx: tokio::sync::watch::channel(None).0,
+            services,
         }
     }
 
@@ -139,11 +147,6 @@ impl WebSubsystem {
         self.client_rx.take()
     }
 
-    /// Set the channel that tells the Wyoming subsystem who may connect.
-    pub fn set_voice_access_tx(&mut self, tx: VoiceAccessTx) {
-        self.voice_access_tx = tx;
-    }
-
     /// Set safe mode flag (OTA binary crashed, running fallback).
     pub fn set_safe_mode(&mut self, safe_mode: bool) {
         self.safe_mode = safe_mode;
@@ -156,7 +159,7 @@ impl WebSubsystem {
 
     /// Give the subsystem status receiver for broadcasting to dashboard.
     pub fn set_status_rx(&mut self, rx: mpsc::Receiver<SubsystemSnapshot>) {
-        self.status_rx = Some(rx);
+        self.status_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
     }
 
     /// Set the shared WiFi result cache (from network subsystem).
@@ -181,9 +184,9 @@ impl Subsystem for WebSubsystem {
 
         let ws_tx = self
             .ws_tx_pre
-            .take()
+            .clone()
             .unwrap_or_else(|| broadcast::channel::<String>(256).0);
-        let debug_state = self.debug_state.take();
+        let debug_state = self.debug_state.clone();
         let state = Arc::new(AppState {
             ws_tx: ws_tx.clone(),
             client_tx: self.client_tx.clone(),
@@ -193,7 +196,7 @@ impl Subsystem for WebSubsystem {
             boot_source: self.boot_source.clone(),
             wifi_result_cache: self.wifi_result_cache.clone(),
             network_state_cache: self.network_state_cache.clone(),
-            voice_access_tx: self.voice_access_tx.clone(),
+            services: self.services.clone(),
         });
 
         // Spawn 1Hz system status broadcaster
@@ -236,10 +239,11 @@ impl Subsystem for WebSubsystem {
         });
 
         // Spawn subsystem status forwarder (if we have a receiver)
-        if let Some(mut status_rx) = self.status_rx.take() {
+        if let Some(status_rx) = self.status_rx.clone() {
             let ws_tx_sub = ws_tx.clone();
             let mut shutdown_sub = ctx.shutdown.resubscribe();
             tokio::spawn(async move {
+                let mut status_rx = status_rx.lock_owned().await;
                 loop {
                     tokio::select! {
                         snap = status_rx.recv() => {
@@ -285,6 +289,11 @@ impl Subsystem for WebSubsystem {
             .route("/api/wifi/scan", get(api::wifi_scan_handler))
             .route("/api/reboot", post(api::reboot_handler))
             .route("/api/factory-reset", post(api::factory_reset_handler))
+            .route(
+                "/api/spotify",
+                post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
+            )
+            .route("/api/services/{id}", post(api::service_change_handler))
             .route("/ca.crt", get(tls::ca_cert_handler))
             .route("/ws", get(ws::ws_handler))
             .fallback(static_handler)
@@ -588,6 +597,12 @@ impl axum::serve::Listener for TlsListener {
                         continue;
                     }
                 };
+                if !crate::spotify::room::is_welcome(addr) {
+                    if crate::spotify::system::LOG.take() {
+                        tracing::warn!("Web: refused a connection from this speaker itself");
+                    }
+                    continue;
+                }
                 let acceptor = self.acceptor.current();
                 match acceptor.accept(stream).await {
                     Ok(tls) => return (tls, addr),
@@ -647,6 +662,11 @@ async fn run_http_portal(
         .route("/api/wifi/scan", get(api::wifi_scan_handler))
         .route("/api/reboot", post(api::reboot_handler))
         .route("/api/factory-reset", post(api::factory_reset_handler))
+        .route(
+            "/api/spotify",
+            post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
+        )
+        .route("/api/services/{id}", post(api::service_change_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))
         .route("/ws", get(ws::ws_handler))
         .fallback(portal_fallback)
@@ -695,9 +715,8 @@ async fn run_http_portal(
 
 /// Is this peer on a TLS-incapable device link (AP subnet, USB RNDIS, or
 /// loopback)? Classified by the connection's peer address, NOT the Host
-/// header (which any LAN client controls) and NOT the ap_active flag
-/// (ap_keep_alive defaults to true, so the AP being up must not exempt the
-/// whole LAN from the HTTPS upgrade).
+/// header (which any LAN client controls) and NOT the ap_active flag (the AP
+/// being up must not exempt the whole LAN from the HTTPS upgrade).
 fn on_local_link(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -714,11 +733,15 @@ async fn http_local_gate(
     next: axum::middleware::Next,
     https_port: u16,
 ) -> Response {
-    let local = req
+    let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        // No peer info — fail closed, upgrade to HTTPS.
-        .is_some_and(|ci| on_local_link(ci.0.ip()));
+        .map(|ci| ci.0);
+    // No peer info — fail closed, upgrade to HTTPS.
+    let local = peer.is_some_and(|p| on_local_link(p.ip()));
+    if local && !peer.is_some_and(crate::spotify::room::is_welcome) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
     if local || req.uri().path() == "/ca.crt" {
         return next.run(req).await;
     }
@@ -831,7 +854,11 @@ fn cors_layer() -> CorsLayer {
                 .and_then(|v| v.to_str().ok());
             origin.to_str().is_ok_and(|o| origin_allowed(o, host))
         }))
-        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::DELETE,
+        ])
         .allow_headers([header::CONTENT_TYPE])
 }
 
@@ -852,7 +879,7 @@ fn is_captive_portal_probe(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{on_local_link, origin_allowed};
+    use super::*;
 
     #[test]
     fn origin_allowed_same_host_any_scheme_or_port() {
@@ -882,6 +909,39 @@ mod tests {
             "http://127.0.0.1:8765",
             Some("192.168.1.50")
         ));
+    }
+
+    /// What a browser is told when it asks whether a page may use `method`.
+    async fn asked_first(origin: &str, method: &str) -> (Option<String>, Option<String>) {
+        let app = Router::new()
+            .route("/api/spotify", post(|| async {}).delete(|| async {}))
+            .layer(cors_layer());
+        let request = axum::extract::Request::builder()
+            .method("OPTIONS")
+            .uri("/api/spotify")
+            .header(header::HOST, "192.168.1.50")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, method)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let app = hyper_util::service::TowerToHyperService::new(app);
+        let answer = hyper::service::Service::call(&app, request).await.unwrap();
+        let header = |name| Some(answer.headers().get(name)?.to_str().ok()?.to_string());
+        (
+            header(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            header(header::ACCESS_CONTROL_ALLOW_METHODS),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_app_may_set_spotify_up_and_remove_it() {
+        for method in ["POST", "DELETE"] {
+            let (origin, methods) = asked_first("tauri://localhost", method).await;
+            assert_eq!(origin.as_deref(), Some("tauri://localhost"));
+            assert!(methods.is_some_and(|m| m.split(',').any(|m| m == method)));
+        }
+        let (origin, _) = asked_first("https://evil.example", "DELETE").await;
+        assert_eq!(origin, None);
     }
 
     #[test]

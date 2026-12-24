@@ -1,7 +1,9 @@
 //! Bluetooth page — connection status, paired devices, scanner.
 
 use crate::dom;
-use encore_common::protocol::{BtAction, BtConnectedDevice, BtEvent, ClientMsg};
+use encore_common::protocol::{
+    BtAction, BtConnectedDevice, BtEvent, BtStatus, ClientMsg, PeerInfo,
+};
 use wasm_bindgen::JsCast;
 
 /// Friendly label for a group role string.
@@ -42,66 +44,6 @@ pub fn render(container: &web_sys::Element) {
     dom::append(&conn_card, &conn_status);
 
     dom::append(container, &conn_card);
-
-    // Now-playing card (AVRCP metadata). Hidden until a track arrives.
-    let np_card = dom::create_div();
-    np_card.set_id("bt-nowplaying");
-    dom::set_class(&np_card, "card");
-    dom::set_style(&np_card, "display", "none");
-    let np_title = dom::el("div", "card-title", Some("Now Playing"));
-    dom::append(&np_card, &np_title);
-    let np_track = dom::create_div();
-    np_track.set_id("bt-np-title");
-    dom::set_style(&np_track, "font-size", "1.1rem");
-    dom::set_style(&np_track, "font-weight", "600");
-    dom::append(&np_card, &np_track);
-    let np_artist = dom::create_div();
-    np_artist.set_id("bt-np-artist");
-    dom::set_class(&np_artist, "text-muted");
-    dom::append(&np_card, &np_artist);
-    let np_album = dom::create_div();
-    np_album.set_id("bt-np-album");
-    dom::set_class(&np_album, "text-muted text-sm");
-    dom::append(&np_card, &np_album);
-
-    // Playback progress (position / duration).
-    crate::components::nowplaying::render(&np_card, "bt-np");
-
-    // Transport controls (AVRCP passthrough to the source).
-    let np_controls = dom::create_div();
-    dom::set_style(&np_controls, "margin-top", "12px");
-    dom::set_style(&np_controls, "display", "flex");
-    dom::set_style(&np_controls, "gap", "8px");
-    let prev_btn = dom::el("button", "btn", Some("\u{23EE}")); // ⏮
-    dom::set_attr(&prev_btn, "aria-label", "Previous track");
-    dom::on_click(&prev_btn, || {
-        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::Transport {
-            key: "prev".into(),
-        }));
-    });
-    dom::append(&np_controls, &prev_btn);
-    let pp_btn = dom::el("button", "btn", Some("\u{25B6}")); // ▶
-    pp_btn.set_id("bt-np-playpause");
-    dom::set_attr(&pp_btn, "aria-label", "Play or pause");
-    dom::on_click(&pp_btn, || {
-        let playing = crate::state::with(|s| s.bt_status.as_ref().is_some_and(|st| st.playing));
-        let key = if playing { "pause" } else { "play" };
-        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::Transport {
-            key: key.into(),
-        }));
-    });
-    dom::append(&np_controls, &pp_btn);
-    let next_btn = dom::el("button", "btn", Some("\u{23ED}")); // ⏭
-    dom::set_attr(&next_btn, "aria-label", "Next track");
-    dom::on_click(&next_btn, || {
-        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::Transport {
-            key: "next".into(),
-        }));
-    });
-    dom::append(&np_controls, &next_btn);
-    dom::append(&np_card, &np_controls);
-
-    dom::append(container, &np_card);
 
     // Group activity — so the user can see how playback is spread across speakers.
     let group_card = dom::create_div();
@@ -153,6 +95,15 @@ pub fn render(container: &web_sys::Element) {
     dom::set_class(&paired_card, "card");
     let paired_title = dom::el("div", "card-title", Some("Paired Devices"));
     dom::append(&paired_card, &paired_title);
+    let pair_btn = dom::el("button", "btn btn-primary w-full", Some(PAIR));
+    pair_btn.set_id("bt-pair");
+    dom::on_click(&pair_btn, || {
+        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::TogglePairing));
+    });
+    dom::append(&paired_card, &pair_btn);
+    let pair_hint = dom::el("p", "text-muted text-sm mb-12", None);
+    pair_hint.set_id("bt-pair-hint");
+    dom::append(&paired_card, &pair_hint);
     let paired_list = dom::create_div();
     paired_list.set_id("bt-paired");
     dom::append(&paired_card, &paired_list);
@@ -199,47 +150,9 @@ pub fn render(container: &web_sys::Element) {
     update();
 }
 
-/// Update only the now-playing card + the "Visible as" field — the incremental
-/// parts (set_text / set_value, no DOM rebuild, no click closures), safe to run
-/// on every ~1Hz play-status / volume tick without leaking.
-pub fn update_now_playing() {
+/// The "Visible as" field.
+fn update_name() {
     crate::state::with(|s| {
-        // ── Now playing: show whenever a device is connected, so the transport
-        // controls stay reachable even when the source sends no AVRCP metadata.
-        // Title falls back to the device name (mirrors the Stage card). ──
-        if let Some(card) = dom::get_el("bt-nowplaying") {
-            let conn = s.bt_status.as_ref().and_then(|st| st.connected.as_ref());
-            if let Some(dev) = conn {
-                dom::set_style(&card, "display", "");
-                let track = s.bt_track.as_ref();
-                let title = match track {
-                    Some(t) if !t.title.is_empty() => t.title.as_str(),
-                    _ if !dev.name.is_empty() => dev.name.as_str(),
-                    _ => "Bluetooth audio",
-                };
-                let artist = track.map(|t| t.artist.as_str()).unwrap_or("");
-                let album = track.map(|t| t.album.as_str()).unwrap_or("");
-                if let Some(el) = dom::get_el("bt-np-title") {
-                    dom::set_text(&el, title);
-                }
-                if let Some(el) = dom::get_el("bt-np-artist") {
-                    dom::set_text(&el, artist);
-                    dom::set_style(&el, "display", if artist.is_empty() { "none" } else { "" });
-                }
-                if let Some(el) = dom::get_el("bt-np-album") {
-                    dom::set_text(&el, album);
-                    dom::set_style(&el, "display", if album.is_empty() { "none" } else { "" });
-                }
-                if let Some(el) = dom::get_el("bt-np-playpause") {
-                    let playing = s.bt_status.as_ref().is_some_and(|st| st.playing);
-                    dom::set_text(&el, if playing { "\u{23F8}" } else { "\u{25B6}" });
-                }
-                crate::components::nowplaying::update("bt-np", s.bt_playstatus.as_ref());
-            } else {
-                dom::set_style(&card, "display", "none");
-            }
-        }
-
         // Reflect the current "Visible as" name unless the user is editing it
         // (focused), so an external rename shows up without clobbering typing.
         // When meshed, `name` is the shared group name — make the field read-only
@@ -261,25 +174,15 @@ pub fn update_now_playing() {
                         input.set_value(&name);
                     }
                 }
-                if meshed {
-                    dom::set_attr(&el, "disabled", "true");
-                } else {
-                    el.remove_attribute("disabled").ok();
-                }
             }
         }
-        if let Some(save) = dom::get_el("bt-name-save") {
-            if meshed {
-                dom::set_attr(&save, "disabled", "true");
-            } else {
-                save.remove_attribute("disabled").ok();
-            }
-        }
+        dom::enable("bt-name-input", !meshed);
+        dom::enable("bt-name-save", !meshed);
         if let Some(hint) = dom::get_el("bt-name-hint") {
             dom::set_text(
                 &hint,
                 if meshed {
-                    "Showing the group (mesh) name. Turn off Mesh Mode to rename this speaker."
+                    "Showing the name of the group. To rename this speaker, turn off \u{201c}Appear as one with the group\u{201d} on the Services page."
                 } else {
                     "The name this speaker shows on phones when pairing."
                 },
@@ -288,12 +191,61 @@ pub fn update_now_playing() {
     });
 }
 
-/// Full refresh: the now-playing card plus the connection / group / paired /
-/// discovered list sections. The list sections clear+rebuild DOM and register
-/// click closures, so this runs only for list-changing messages — never the
-/// ~1Hz play-status / volume ticks (those route to update_now_playing).
+const PAIR: &str = "Pair a new phone";
+
+/// What the button says, and what the line below it does.
+///
+/// `takes_phones` is the speaker of the group that takes new ones, if it isn't this one.
+fn pairing_text(status: &BtStatus, takes_phones: Option<&str>) -> (String, String) {
+    let (button, hint) = pairing_state(status, takes_phones);
+    let problem = &status.problem;
+    let hint = [problem.as_str(), hint.as_str()].join(" ");
+    (button, hint.trim_start().into())
+}
+
+fn pairing_state(status: &BtStatus, takes_phones: Option<&str>) -> (String, String) {
+    if status.pairs_elsewhere {
+        let other = takes_phones.unwrap_or("another speaker");
+        let hint = format!(
+            "This group shows up as one device, and new phones pair with {other}. This button makes \
+             it wait for one. Bluetooth has to be on there."
+        );
+        return (PAIR.into(), hint);
+    }
+    let name = &status.name;
+    let find = format!("Choose \u{201c}{name}\u{201d} in the Bluetooth settings of the phone now.");
+    if status.waits_for > 0 {
+        let button = format!("Stop waiting ({} s)", status.waits_for);
+        return (button, find);
+    }
+    let hint = if status.is_open {
+        format!("No phone has been paired yet, so any phone nearby can do that. {find}")
+    } else {
+        "New phones can only see this speaker for two minutes after this, or after a press on its \
+         Bluetooth button. A phone that has forgotten the speaker is a new one, too. All others \
+         connect as always."
+            .into()
+    };
+    (PAIR.into(), hint)
+}
+
+/// The lists are built again each time, so this only runs for messages that change them.
 pub fn update() {
-    update_now_playing();
+    update_name();
+    crate::state::with(|s| {
+        if let Some(status) = &s.bt_status {
+            let coordinator = s.group_status.as_ref().and_then(|g| {
+                let is_it = |p: &&PeerInfo| p.peer_id == g.coordinator_id && !p.name.is_empty();
+                g.peers.iter().find(is_it).map(|p| p.name.as_str())
+            });
+            let (button, hint) = pairing_text(status, coordinator);
+            for (id, text) in [("bt-pair", button), ("bt-pair-hint", hint)] {
+                if let Some(el) = dom::get_el(id) {
+                    dom::set_text(&el, &text);
+                }
+            }
+        }
+    });
     crate::state::with(|s| {
         // ── Group activity: show how playback is spread across speakers ──
         if let Some(el) = dom::get_el("bt-group") {
@@ -605,4 +557,41 @@ pub fn update() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_says_when_new_phones_can_come() {
+        let status = |is_open, waits_for| BtStatus {
+            connected: None,
+            playing: false,
+            paired: vec![],
+            name: "Kitchen".into(),
+            reconnecting: None,
+            meshed: false,
+            latency_ms: 0,
+            is_open,
+            waits_for,
+            pairs_elsewhere: false,
+            problem: String::new(),
+        };
+        let (button, hint) = pairing_text(&status(false, 0), None);
+        assert!(button == PAIR && hint.contains("forgotten"));
+        let (button, hint) = pairing_text(&status(true, 90), None);
+        assert!(button.contains("90") && hint.contains("Kitchen"));
+        let (button, hint) = pairing_text(&status(true, 0), None);
+        assert!(button == PAIR && hint.contains("any phone nearby"));
+        let mut member = status(false, 0);
+        member.pairs_elsewhere = true;
+        let (button, hint) = pairing_text(&member, Some("Kitchen"));
+        assert!(button == PAIR && hint.contains("pair with Kitchen"));
+        assert!(pairing_text(&member, None).1.contains("another speaker"));
+        let mut full = status(false, 0);
+        full.problem = "It is full.".into();
+        let (_, hint) = pairing_text(&full, None);
+        assert!(hint.starts_with("It is full. New phones"));
+    }
 }

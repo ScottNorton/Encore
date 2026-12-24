@@ -12,10 +12,8 @@ pub static STREAM: Card = Card {
     about: "Plays from the internet.",
     has_logo: true,
     has_page: false,
-    manners: Manners {
-        never_mixed: true,
-        from_phone: false,
-    },
+    manners: Manners::NeverMixed,
+
     never_spoken: true,
     power: Power {
         get: |c| c.spotify.enabled,
@@ -41,10 +39,8 @@ static PHONE: Card = Card {
     about: "Plays from a phone.",
     has_logo: false,
     has_page: true,
-    manners: Manners {
-        never_mixed: false,
-        from_phone: true,
-    },
+    manners: Manners::Phone,
+
     never_spoken: false,
     power: Power {
         get: |c| c.bluetooth.enabled,
@@ -404,6 +400,72 @@ fn nothing_that_was_spoken_is_passed_on_to_a_leader() {
     );
     room.desk.press(Asker::Person);
     assert!(room.group.try_recv().is_ok());
+}
+
+#[test]
+fn pause_means_silence() {
+    // Whether someone says what to pause or not, the phone must not come back.
+    for (name, service) in [("pause", None), ("pause-front", Some("stream"))] {
+        let room = Room::new(name);
+        let mut stream = room.desk.join(&STREAM, MixerSlot::new());
+        let mut phone = room.desk.join(&PHONE, MixerSlot::new());
+        let look = |ms| room.desk.look(false, Duration::from_millis(ms));
+        phone.show.playing(plays("Song"));
+        look(0);
+        look(2_000);
+        stream.show.playing(plays("Tune"));
+        look(3_000);
+        look(7_900);
+        room.desk.order(service, Order::Pause, Asker::Person);
+        look(8_000); // neither has obeyed yet
+        assert_eq!(orders(&mut phone), [Order::Pause], "asked only once");
+        assert_eq!(orders(&mut stream), [Order::Pause]);
+    }
+}
+
+#[test]
+fn nothing_carries_on_that_should_not() {
+    let interrupted = |name: &str| {
+        let room = Room::new(name);
+        let stream = room.desk.join(&STREAM, MixerSlot::new());
+        stream.show.playing(plays("Tune"));
+        room.desk.look(false, Duration::ZERO);
+        room.desk.look(true, Duration::from_millis(1_000));
+        room.desk.look(true, Duration::from_millis(1_400));
+        (room, stream)
+    };
+    let done = |room: &Room, stream: &mut Plug| {
+        stream.show.playing(paused("Tune"));
+        room.desk.look(true, Duration::from_millis(1_500));
+        room.desk.look(false, Duration::from_millis(1_600));
+        orders(stream)
+    };
+    let (room, mut stream) = interrupted("carries-on");
+    assert_eq!(done(&room, &mut stream), [Order::Pause, Order::Play]);
+
+    let (room, mut stream) = interrupted("follows");
+    room.following.send(true).unwrap();
+    assert_eq!(done(&room, &mut stream), [Order::Pause]);
+
+    let (room, mut stream) = interrupted("switched-off");
+    room.change("stream", Change::POWER, Value::Switch(false))
+        .unwrap();
+    assert_eq!(done(&room, &mut stream), [Order::Pause]);
+
+    let (room, mut stream) = interrupted("stopped");
+    room.desk.press(Asker::Person);
+    assert_eq!(done(&room, &mut stream), [Order::Pause, Order::Pause]);
+}
+
+#[test]
+fn what_runs_until_the_restart_can_still_be_paused() {
+    let room = Room::new("until-restart");
+    let mut phone = room.desk.join(&PHONE, MixerSlot::new());
+    phone.show.playing(plays("Song"));
+    room.change("phone", Change::POWER, Value::Switch(false))
+        .unwrap();
+    room.desk.order(None, Order::Pause, Asker::Person);
+    assert_eq!(orders(&mut phone), [Order::Pause]);
 }
 
 #[test]

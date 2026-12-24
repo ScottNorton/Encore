@@ -42,7 +42,7 @@ pub static CARD: Card = Card {
     about: "Plays stations from the internet.",
     has_logo: false,
     has_page: false,
-    manners: Manners { never_mixed: false, from_phone: false },
+    manners: Manners::Player,
     never_spoken: false,
     power: Power {
         get: |c| c.radio.enabled,
@@ -55,8 +55,7 @@ pub static CARD: Card = Card {
 
 | On the card | Means |
 |---|---|
-| `manners.never_mixed` | Its music is never heard together with anything else. It pauses while the assistant speaks, instead of getting quieter. |
-| `manners.from_phone` | It also brings short sounds, such as notifications. Only longer ones take the turn. |
+| `manners` | How it shares the speaker. A `Player` pauses when it loses its turn, and only gets quieter while the assistant speaks. `NeverMixed` is a player whose music is never heard together with anything else, so it pauses for the assistant, too. A `Phone` also brings short sounds, such as notifications, and only longer ones take the turn. |
 | `never_spoken` | What someone says to the assistant doesn't reach it. |
 | `has_logo` | Its logo goes with everything it plays. The files are `branding/<id>-logo-white.svg`, `-logo-black`, `-icon-white` and `-icon-black`. |
 | `has_page` | A switch isn't enough, so the dashboard has a page for it. That is the only case in which you change the dashboard. |

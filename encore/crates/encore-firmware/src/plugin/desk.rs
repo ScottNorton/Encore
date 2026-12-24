@@ -5,7 +5,7 @@
 
 use super::card::Card;
 use super::settings::SettingsFile;
-use super::turns::{Step, Turns};
+use super::turns::{Manners, Step, Turns};
 use super::{lock, Plug, Show, Volume};
 use crate::audio::mixer::MixerSlot;
 use crate::group::GroupCmd;
@@ -79,8 +79,9 @@ struct Seat {
     sound: Arc<MixerSlot>,
     orders: mpsc::Sender<Order>,
     version: String,
-    /// Whether it runs, if only a restart of the speaker can change that.
-    fixed: Option<bool>,
+    /// Whether it runs right now, whatever its switch says about the next start.
+    runs: bool,
+
     playing: Playing,
     /// When `playing` was reported.
     since: Instant,
@@ -107,6 +108,9 @@ impl Seat {
     }
 
     fn give(&self, order: Order) {
+        if !self.runs {
+            return; // or it would find this when it is switched on again
+        }
         if self.orders.try_send(order).is_err() {
             warn!("{}: too busy for {order:?}", self.card.name);
         }
@@ -120,10 +124,17 @@ impl Now {
 
     /// The service that the button belongs to: whatever plays, or played last.
     fn in_front(&self) -> usize {
-        let is_on = |i: &usize| self.services.get(*i).is_some_and(|s| s.on);
-        let last = self.turns.in_front().filter(is_on);
-        last.or_else(|| (0..self.seats.len()).find(is_on))
+        let runs = |i: &usize| self.seats[*i].runs;
+        let last = self.turns.in_front().filter(runs);
+        last.or_else(|| (0..self.seats.len()).find(runs))
             .unwrap_or(0)
+    }
+
+    /// Everything that plays, or will again as soon as the assistant is done.
+    fn busy(&self) -> Vec<usize> {
+        // What was true at the last look may already be over.
+        let is_busy = |i: &usize| self.seats[*i].playing.is_playing || self.turns.will_resume(*i);
+        (0..self.seats.len()).filter(is_busy).collect()
     }
 
     /// Who should start when someone presses play without saying what.
@@ -179,14 +190,15 @@ impl Desk {
         let power = self.file.follow(card.power.get);
         let is_on = *power.borrow();
         let (tx, orders) = mpsc::channel(8);
-        sound.set_exclusive(card.manners.never_mixed);
+        sound.set_exclusive(card.manners == Manners::NeverMixed);
         let mut now = self.now();
         now.seats.push(Seat {
             card,
             sound: sound.clone(),
             orders: tx,
             version: String::new(),
-            fixed: (!card.power.at_once).then_some(is_on),
+            runs: is_on,
+
             playing: if is_on { card.starting() } else { card.off() },
             since: Instant::now(),
         });
@@ -207,26 +219,29 @@ impl Desk {
 
     /// Brings the list of services in line with the settings.
     fn update(&self, now: &mut Now, config: &EncoreConfigFile) {
-        let describe = |seat: &Seat| {
+        let describe = |seat: &mut Seat| {
             let mut service = seat.card.describe(config);
+            if seat.card.power.at_once {
+                seat.runs = service.on;
+            }
+            service.needs_restart = seat.runs != service.on;
             service.version = seat.version.clone();
-            service.needs_restart = seat.fixed.is_some_and(|runs| runs != service.on);
             service
         };
-        let services: Vec<_> = now.seats.iter().map(describe).collect();
+        let services: Vec<_> = now.seats.iter_mut().map(describe).collect();
+
         if services == now.services {
             return;
         }
         now.services = services;
         self.tell(&ServerMsg::Services(now.services.clone()));
         for i in 0..now.seats.len() {
-            let (seat, on) = (&now.seats[i], now.services[i].on);
-            let instead = match (seat.fixed, on) {
-                (None | Some(false), false) => seat.card.off(),
-                (Some(false), true) => seat.card.after_restart(),
-                (None | Some(true), _) => continue,
-            };
-            self.take_note(now, i, instead);
+            let card = now.seats[i].card;
+            if !now.seats[i].runs {
+                let on = now.services[i].on;
+                let instead = if on { card.after_restart() } else { card.off() };
+                self.take_note(now, i, instead);
+            }
         }
 
         self.check_front(now);
@@ -243,13 +258,9 @@ impl Desk {
     pub(super) fn show(&self, i: usize, playing: Playing) {
         let mut now = self.now();
         // It may take a few seconds to end, but whoever has switched it off is done with it.
-        let is_off = now.seats[i].fixed.is_none() && !now.services[i].on;
-        let playing = if is_off {
-            now.seats[i].card.off()
-        } else {
-            playing
-        };
-        self.take_note(&mut now, i, playing);
+        if now.seats[i].runs {
+            self.take_note(&mut now, i, playing);
+        }
     }
 
     fn take_note(&self, now: &mut Now, i: usize, playing: Playing) {
@@ -318,10 +329,17 @@ impl Desk {
             None if order == Order::Play => Some(now.next_up()),
             None => Some(now.in_front()),
         };
-        match to.filter(|to| *to < now.seats.len()) {
-            Some(to) => self.give(&mut now, to, order, from),
-            None => warn!("There is no such service for {order:?}"),
+        let Some(to) = to.filter(|to| *to < now.seats.len()) else {
+            warn!("There is no such service for {order:?}");
+            return;
+        };
+        if order == Order::Pause && to == now.in_front() {
+            // The others too, or a phone that has just lost its turn would be heard again.
+            for i in now.busy().into_iter().filter(|i| *i != to) {
+                self.give(&mut now, i, order, from);
+            }
         }
+        self.give(&mut now, to, order, from);
     }
 
     /// The button on the speaker: stops everything that plays, or else goes on with what played
@@ -331,10 +349,7 @@ impl Desk {
             return;
         }
         let mut now = self.now();
-        // What was true at the last look may already be over.
-        let is_busy = |i: &usize| now.seats[*i].playing.is_playing || now.turns.will_resume(*i);
-        let busy: Vec<_> = (0..now.seats.len()).filter(is_busy).collect();
-
+        let busy = now.busy();
         for i in &busy {
             self.give(&mut now, *i, Order::Pause, from);
         }
@@ -352,8 +367,10 @@ impl Desk {
             info!("{}: ignored a command that was spoken", card.name);
             return;
         }
-        if order == Order::Pause {
-            now.turns.dismiss(to);
+        match order {
+            Order::Pause => now.turns.dismiss(to),
+            Order::Play => now.turns.want(to),
+            _ => {}
         }
         now.seats[to].give(order);
     }
@@ -398,7 +415,9 @@ impl Desk {
         for step in now.turns.look(&plays, voice && !following, at) {
             match step {
                 Step::Pause(i) => now.seats[i].give(Order::Pause),
+                Step::Resume(_) if following => {} // by now it is up to another speaker
                 Step::Resume(i) => now.seats[i].give(Order::Play),
+
                 Step::Silence(i, on) => now.seats[i].sound.set_paused(on),
             }
         }

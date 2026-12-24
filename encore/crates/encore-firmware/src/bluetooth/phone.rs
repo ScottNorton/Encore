@@ -12,10 +12,8 @@ pub static CARD: Card = Card {
     about: "Plays whatever your phone or computer plays.",
     has_logo: false,
     has_page: true,
-    manners: Manners {
-        never_mixed: false,
-        from_phone: true,
-    },
+    manners: Manners::Phone,
+
     never_spoken: false,
     power: Power {
         get: |c| c.bluetooth.enabled,

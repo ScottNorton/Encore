@@ -60,10 +60,8 @@ pub static CARD: Card = Card {
     about: "Choose this speaker in the Spotify app, where you also set the sound quality. You need Spotify Premium.",
     has_logo: true,
     has_page: true,
-    manners: Manners {
-        never_mixed: true,
-        from_phone: false,
-    },
+        manners: Manners::NeverMixed,
+
     never_spoken: true,
     power: Power {
         get: |c| c.spotify.enabled,

@@ -23,14 +23,19 @@ const CHIME: Duration = Duration::from_millis(1500);
 const HAND_OVER: Duration = Duration::from_secs(5);
 /// How long a service may take to carry on after it was told to.
 const RESUMING: Duration = Duration::from_secs(3);
+/// When to ask a service again that doesn't pause.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// How a service behaves when it has to share the speaker.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Manners {
-    /// Its music must never be heard together with another sound.
-    pub never_mixed: bool,
+pub enum Manners {
+    /// It pauses when it is told to, and its music may be mixed with other sounds.
+    #[default]
+    Player,
+    /// The same, but its music must never be heard together with another sound.
+    NeverMixed,
     /// It comes from a phone or a computer, which makes other sounds as well.
-    pub from_phone: bool,
+    Phone,
 }
 
 /// What has to be done now, and to whom.
@@ -53,22 +58,36 @@ struct Player {
     /// It has started, and takes its turn if it doesn't stop again right away.
     claims: bool,
     /// Another one has the turn since then, but this one hasn't stopped yet.
-    leaving: Option<Leaving>,
+    leaving: Option<Duration>,
+    /// When it was last asked to pause. It hasn't obeyed yet.
+    asked: Option<Duration>,
     /// It was paused for the assistant and gets its turn back.
     resume: bool,
+    /// Someone has stopped it, but it hasn't obeyed yet.
+    unwanted: bool,
     /// It was told to carry on, which takes a moment. Until then, starting is no new turn.
     resuming_until: Duration,
-}
-
-struct Leaving {
-    since: Duration,
-    asked: bool,
 }
 
 impl Player {
     /// Whether the speaker belongs to it at `at`, even if it is quiet for a moment.
     fn holds_on(&self, at: Duration) -> bool {
         self.leaving.is_none() && (self.plays || self.resume || at < self.resuming_until)
+    }
+
+    /// Whether to ask it to pause now.
+    fn ask(&mut self, at: Duration) -> bool {
+        // On some phones the same key also starts the music again. So they aren't asked twice, and
+        // not at all if someone has just stopped them.
+        let is_phone = self.manners == Manners::Phone;
+        let now = match self.asked {
+            None => !is_phone || !self.unwanted,
+            Some(last) => !is_phone && at >= last + AGAIN,
+        };
+        if now {
+            self.asked = Some(at);
+        }
+        now
     }
 }
 
@@ -98,25 +117,35 @@ impl Turns {
         self.players[i].resume
     }
 
-    /// Someone doesn't want to hear it any more, so it isn't going to carry on either.
+    /// Someone has stopped it, so it isn't going to carry on after the assistant either.
     pub fn dismiss(&mut self, i: usize) {
-        self.players[i].resume = false;
+        let p = &mut self.players[i];
+        p.resume = false;
+        p.unwanted = true;
+    }
+
+    /// Someone wants to hear it after all.
+    pub fn want(&mut self, i: usize) {
+        self.players[i].unwanted = false;
     }
 
     /// Looks at who plays right now. Call this a few times per second.
     pub fn look(&mut self, plays: &[bool], voice: bool, at: Duration) -> Vec<Step> {
+        let company = plays.iter().filter(|plays| **plays).count() > 1;
         for (p, plays) in self.players.iter_mut().zip(plays) {
             if *plays && !p.plays {
                 p.started = at;
                 // Carrying on is no new turn. If another one has it by now, this one has to go.
-                p.claims = at >= p.resuming_until;
+                p.claims = at >= p.resuming_until || !company;
             }
             p.plays = *plays;
             p.claims &= p.plays;
+            p.unwanted &= p.plays;
+            p.asked = p.asked.filter(|_| p.plays);
         }
         for i in 0..self.players.len() {
             let p = &mut self.players[i];
-            let is_music = !p.manners.from_phone || at >= p.started + CHIME;
+            let is_music = p.manners != Manners::Phone || at >= p.started + CHIME;
             if p.claims && is_music {
                 p.claims = false;
                 self.front = Some(i);
@@ -128,46 +157,40 @@ impl Turns {
             }
         }
         let mut steps = Vec::new();
-        self.make_way(at, voice, &mut steps);
+        self.make_way(at, &mut steps);
         self.mind_the_assistant(at, voice, &mut steps);
         steps
     }
 
     /// Everyone who plays without having the turn has to go.
-    fn make_way(&mut self, at: Duration, voice: bool, steps: &mut Vec<Step>) {
+    fn make_way(&mut self, at: Duration, steps: &mut Vec<Step>) {
         for i in 0..self.players.len() {
-            let alone =
-                !voice && (self.players.iter().enumerate()).all(|(j, p)| j == i || !p.holds_on(at));
+            let alone = (self.players.iter().enumerate()).all(|(j, p)| j == i || !p.holds_on(at));
             let front = self.front;
             let p = &mut self.players[i];
+            let is_phone = p.manners == Manners::Phone;
+            // The mixer already does that for music that is never mixed.
+            let silence = p.manners != Manners::NeverMixed;
             if p.plays && front != Some(i) && !p.claims && p.leaving.is_none() {
-                p.resume = false;
-                p.leaving = Some(Leaving {
-                    since: at,
-                    asked: false,
-                });
-                if !p.manners.never_mixed {
+                p.leaving = Some(at);
+                p.asked = None;
+                if silence {
                     steps.push(Step::Silence(i, true));
                 }
             }
-            let Some(leaving) = &mut p.leaving else {
+            let Some(since) = p.leaving else {
                 continue;
             };
-            let from_phone = p.manners.from_phone;
-            if !p.plays || from_phone && alone {
+            if !p.plays || is_phone && alone {
                 // It has stopped, or the other one has before anybody asked the phone to pause.
                 p.leaving = None;
-                if !p.manners.never_mixed {
+                if silence {
                     steps.push(Step::Silence(i, false));
                 }
                 if p.plays {
                     self.front = Some(i);
                 }
-            } else if !from_phone {
-                steps.push(Step::Pause(i)); // until it obeys
-            } else if !leaving.asked && at >= leaving.since + HAND_OVER {
-                // Only once, because on some phones the same key also starts the music again.
-                leaving.asked = true;
+            } else if (!is_phone || at >= since + HAND_OVER) && p.ask(at) {
                 steps.push(Step::Pause(i));
             }
         }
@@ -176,26 +199,27 @@ impl Turns {
     fn mind_the_assistant(&mut self, at: Duration, voice: bool, steps: &mut Vec<Step>) {
         self.voice_since = voice.then(|| self.voice_since.unwrap_or(at));
         for i in 0..self.players.len() {
-            let company = (self.players.iter().enumerate())
-                .any(|(j, p)| j != i && p.plays && p.leaving.is_none());
+            // Someone else has started. It may only be a notification sound, so wait and see.
+            let contested = (self.players.iter().enumerate()).any(|(j, p)| j != i && p.claims);
             let front = self.front;
             let p = &mut self.players[i];
-            if !p.manners.never_mixed || p.leaving.is_some() {
+            if p.manners != Manners::NeverMixed || p.leaving.is_some() {
                 continue;
             }
             match self.voice_since {
                 Some(since) if p.plays && at >= since + BRIEF => {
-                    steps.push(Step::Pause(i)); // until it obeys
-                    p.resume = true;
+                    p.resume = !p.unwanted;
+                    if p.ask(at) {
+                        steps.push(Step::Pause(i));
+                    }
                 }
                 Some(_) => {}
                 None if front != Some(i) => p.resume = false,
-                None if p.resume && !company => {
+                None if p.resume && !contested => {
                     p.resume = false;
-                    if !p.plays {
-                        steps.push(Step::Resume(i));
-                        p.resuming_until = at + RESUMING;
-                    }
+                    // Even if it still plays: it was told to pause, and is about to do so.
+                    steps.push(Step::Resume(i));
+                    p.resuming_until = at + RESUMING;
                 }
                 None => {}
             }
@@ -216,16 +240,9 @@ mod tests {
 
     fn three() -> Turns {
         let mut turns = Turns::default();
-        let (never_mixed, from_phone) = (true, true);
-        turns.join(Manners {
-            never_mixed,
-            ..Default::default()
-        });
-        turns.join(Manners {
-            from_phone,
-            ..Default::default()
-        });
-        turns.join(Manners::default());
+        for manners in [Manners::NeverMixed, Manners::Phone, Manners::Player] {
+            turns.join(manners);
+        }
         turns
     }
 
@@ -341,12 +358,11 @@ mod tests {
         turns.look(&[false, false, true], false, TICK);
         let done = turns.look(&[true, false, true], false, TICK * 2);
         assert_eq!(done, [Silence(M, true), Pause(M)]);
+        let mut look = |step| turns.look(&[false, false, true], false, TICK * step);
+        assert_eq!(look(3), [], "give it a moment");
+        assert_eq!(look(12), [Pause(M)], "it may not have heard");
         assert_eq!(
-            turns.look(&[false, false, true], false, TICK * 3),
-            [Pause(M)]
-        );
-        assert_eq!(
-            turns.look(&[false; 3], false, TICK * 4),
+            turns.look(&[false; 3], false, TICK * 13),
             [Silence(M, false)]
         );
     }
@@ -414,6 +430,74 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_answer_does_not_end_the_music() {
+        let mut turns = three();
+        let mut look =
+            |step: u32, plays, voice| turns.look(&[plays, false, false], voice, TICK * step);
+        look(0, true, false);
+        look(1, true, true);
+        assert_eq!(look(5, true, true), [Pause(S)]);
+        // The assistant is done before Spotify has got as far as pausing.
+        assert_eq!(look(6, true, false), [Resume(S)]);
+        assert_eq!(look(7, false, false), []);
+        assert_eq!(look(8, true, false), []);
+    }
+
+    #[test]
+    fn the_phone_is_heard_again_even_while_the_assistant_speaks() {
+        let (done, front) = play(&[("b", 20), ("sb", 3), ("bv", 60), ("b", 20)]);
+        assert_eq!(done, [(20, Silence(B, true)), (23, Silence(B, false))]);
+        assert_eq!(front, Some(B));
+    }
+
+    #[test]
+    fn whoever_carries_on_late_gets_its_turn_if_nobody_else_wants_it() {
+        let mut turns = three();
+        let mut look = |step: u32, plays: [bool; 3], voice| turns.look(&plays, voice, TICK * step);
+        look(0, [true, false, false], false);
+        look(1, [true, false, false], true);
+        look(5, [true, false, false], true);
+        look(6, [false; 3], true);
+        assert_eq!(look(7, [false; 3], false), [Resume(S)]);
+        // A phone takes the turn and is gone again before Spotify gets going.
+        look(8, [false, true, false], false);
+        look(23, [false, true, false], false);
+        look(24, [false; 3], false);
+        assert_eq!(look(25, [true, false, false], false), []);
+        assert_eq!(turns.in_front(), Some(S));
+    }
+
+    #[test]
+    fn two_phones_do_not_keep_each_other_silent() {
+        let mut turns = Turns::default();
+        for manners in [Manners::Player, Manners::Phone, Manners::Phone] {
+            turns.join(manners);
+        }
+        turns.look(&[false, true, true], false, TICK);
+        turns.look(&[true, true, true], false, TICK * 20);
+        let done = turns.look(&[false, true, true], false, TICK * 21);
+        assert!(done.contains(&Silence(1, false)), "{done:?}");
+    }
+
+    #[test]
+    fn what_someone_stops_while_the_assistant_starts_stays_stopped() {
+        let stopped = |changes_mind: bool| {
+            let mut turns = three();
+            turns.look(&[true, false, false], false, TICK);
+            turns.look(&[true, false, false], true, TICK * 2);
+            turns.dismiss(S);
+            if changes_mind {
+                turns.want(S);
+            }
+            turns.look(&[true, false, false], true, TICK * 6); // it hasn't obeyed yet
+            turns.look(&[false; 3], true, TICK * 7);
+            turns.look(&[false; 3], false, TICK * 30).is_empty()
+        };
+        assert!(stopped(false));
+        assert!(!stopped(true));
+    }
+
+    #[test]
     fn what_someone_stopped_does_not_carry_on() {
         let mut turns = three();
         turns.look(&[true, false, false], false, TICK);
@@ -453,10 +537,10 @@ mod tests {
             }
             for s in turns.look(&plays, voice, TICK * step) {
                 match s {
-                    Pause(i) if i != B => plays[i] = random(4) != 0 && plays[i],
-                    Pause(_) => plays[B] = random(2) != 0 && plays[B],
+                    // Not everyone obeys every time.
+                    Pause(i) => plays[i] &= random(4) == 0,
                     Resume(i) => {
-                        assert!(!voice && i == S && !plays[S], "step {step}");
+                        assert!(!voice && i == S, "step {step}");
                         plays[S] = random(4) != 0;
                     }
                     Silence(i, on) => {
@@ -469,7 +553,7 @@ mod tests {
             let heard = (0..3).filter(|i| plays[*i] && !silenced[*i]).count();
             // Two at once only for as long as a chime lasts, or it takes to obey.
             together = if heard > 1 { together + 1 } else { 0 };
-            assert!(together < 60, "step {step}: {plays:?} {silenced:?}");
+            assert!(together < 100, "step {step}: {plays:?} {silenced:?}");
             for i in [B, M] {
                 assert!(
                     plays[i] || !silenced[i] || turns.players[i].plays,

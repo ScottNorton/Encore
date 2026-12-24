@@ -111,6 +111,11 @@ impl AdaptiveResampler {
         }
     }
 
+    /// What was set last.
+    pub fn correction_ppm(&self) -> f64 {
+        self.corr_ppm
+    }
+
     /// Set the servo correction. The caller clamps; this applies it verbatim.
     pub fn set_correction_ppm(&mut self, ppm: f64) {
         self.corr_ppm = ppm;
@@ -152,10 +157,11 @@ impl AdaptiveResampler {
                 return;
             }
             let next = frame(cursor);
-            let l = prev[0] as f64 + (next[0] - prev[0]) as f64 * self.phase;
-            let r = prev[1] as f64 + (next[1] - prev[1]) as f64 * self.phase;
-            out.push(l as i32);
-            out.push(r as i32);
+            for (a, b) in prev.into_iter().zip(next) {
+                // In f64 from the start: from loud to loud the other way is too far for an i32.
+                let (a, b) = (a as f64, b as f64);
+                out.push((a + (b - a) * self.phase) as i32);
+            }
             self.phase += step;
         }
     }
@@ -422,6 +428,21 @@ mod tests {
             lefts.len() > 2000,
             "upsampling must yield more frames than input"
         );
+    }
+
+    #[test]
+    fn adaptive_stays_in_range_with_the_loudest_sound() {
+        let mut rs = AdaptiveResampler::new(44100, 48000);
+        let (up, down) = ([i32::MAX, i32::MIN], [i32::MIN, i32::MAX]);
+        let loud: Vec<i32> = (0..200)
+            .flat_map(|i| if i % 2 == 0 { up } else { down })
+            .collect();
+        let mut out = Vec::new();
+        rs.process(&loud, &mut out);
+        // The channels mirror each other, so whatever comes out of them does, too.
+        for pair in out.chunks(2) {
+            assert!((pair[0] as i64 + pair[1] as i64).abs() <= 1, "{pair:?}");
+        }
     }
 
     #[test]

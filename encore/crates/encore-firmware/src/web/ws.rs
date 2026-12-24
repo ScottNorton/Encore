@@ -16,14 +16,21 @@ use tracing::{debug, info, warn};
 /// with 512 MB, from anyone on the network.
 const MAX_MESSAGE: usize = 256 * 1024;
 
+/// Each message goes out before the next one, so this only has to fit the biggest.
+const MAX_WAITING: usize = 512 * 1024;
+
 /// WebSocket upgrade handler at /ws.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     // Memory for a frame is set aside as soon as its size is known, so that needs the limit too.
+    // The same goes for what waits to be sent: every ping is answered, and whoever sends them
+    // without reading the answers could fill the memory with those.
     ws.max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_WAITING)
         .on_upgrade(move |socket| handle_socket(socket, state))
 }
 

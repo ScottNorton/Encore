@@ -1,8 +1,7 @@
 //! Reading what Linux and Soloist say. No system calls, so the tests run anywhere.
 
+use crate::plugin::quota::Quota;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 /// One line of `/proc/net/tcp` or `tcp6`.
 struct Tcp {
@@ -287,34 +286,8 @@ pub fn redact(line: &str) -> String {
     out
 }
 
-/// Soloist decides how often it gives a reason to write to the log, and the log is on flash. So
-/// there is a limit for everything it can cause.
-pub struct Quota(Mutex<Option<(Instant, u32)>>);
-
-pub static LOG: Quota = Quota(Mutex::new(None));
-
-impl Quota {
-    const LINES: u32 = 12;
-    const PERIOD: Duration = Duration::from_secs(300);
-
-    /// Whether there is room for one more line.
-    pub fn take(&self) -> bool {
-        self.take_at(Instant::now())
-    }
-
-    fn take_at(&self, now: Instant) -> bool {
-        let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (since, lines) = match *used {
-            Some((since, lines)) if now.duration_since(since) < Quota::PERIOD => (since, lines + 1),
-            _ => (now, 1),
-        };
-        *used = Some((since, lines));
-        if lines == Quota::LINES + 1 {
-            tracing::warn!("Spotify: too much to log, leaving out the next few minutes");
-        }
-        lines <= Quota::LINES
-    }
-}
+/// Soloist decides how often it gives a reason to write to the log.
+pub static LOG: Quota = Quota::new("Spotify");
 
 #[cfg(test)]
 mod tests {
@@ -511,15 +484,5 @@ mod tests {
         );
         assert!(gist("Hello by Adele").contains("can't"));
         assert!(is_problem("E Login error") && !is_problem("I now playing Hello by Adele"));
-    }
-
-    #[test]
-    fn soloist_cannot_fill_the_log() {
-        let (quota, start) = (Quota(Mutex::new(None)), Instant::now());
-        let at = |seconds| start + Duration::from_secs(seconds);
-        let lines = (0..100).filter(|i| quota.take_at(at(*i))).count();
-        assert_eq!(lines, Quota::LINES as usize);
-        assert!(!quota.take_at(at(299)));
-        assert!(quota.take_at(at(300)));
     }
 }

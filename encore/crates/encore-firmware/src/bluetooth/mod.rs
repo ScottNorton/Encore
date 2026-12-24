@@ -164,6 +164,7 @@ pub struct BluetoothSubsystem {
     cur_codec: Option<A2dpCodec>,
     /// Whether the stream is open. See [`phone::plays`].
     streaming: bool,
+    streaming_since: Option<Instant>,
     /// What the source says over AVRCP, while it is connected for that.
     remote: Option<Remote>,
     /// Bonded devices (address + persisted friendly name), mirrored from mgmt
@@ -236,6 +237,8 @@ pub struct BluetoothSubsystem {
 struct Remote {
     /// `None` until it says so. See [`phone::plays`].
     says_it_plays: Option<bool>,
+    /// Since when it has said that it plays.
+    says_since: Option<Instant>,
     track: avrcp::TrackMeta,
     /// Where it was at `since`. Not every source says it again regularly.
     position_ms: u32,
@@ -247,6 +250,7 @@ impl Remote {
     fn new() -> Remote {
         Remote {
             says_it_plays: None,
+            says_since: None,
             track: Default::default(),
             position_ms: 0,
             since: Instant::now(),
@@ -300,6 +304,7 @@ impl BluetoothSubsystem {
             state: BtState::Off,
             cur_codec: None,
             streaming: false,
+            streaming_since: None,
             remote: None,
             paired: Vec::new(),
             paired_names: load_paired_names(),
@@ -382,6 +387,7 @@ impl BluetoothSubsystem {
             reconnecting: self.reconnecting(),
             is_open: self.door.ask(|d| d.is_open(Instant::now())),
             is_playing: plays,
+            is_music: phone::is_music(self.streaming_since, remote.and_then(|r| r.says_since)),
             codec: self.cur_codec,
             has_remote: remote.is_some(),
             track: remote.map(|r| r.track.clone()).unwrap_or_default(),
@@ -969,6 +975,7 @@ impl BluetoothSubsystem {
             remote.set_position(remote.position_ms(plays));
         }
         self.streaming = streaming;
+        self.streaming_since = streaming.then(|| self.streaming_since.unwrap_or_else(Instant::now));
         self.let_through();
     }
 
@@ -1004,7 +1011,10 @@ impl BluetoothSubsystem {
             // group to change.
             (avrcp::News::Volume(level), _) => return self.plug.volume.set_here(level),
             (avrcp::News::Track(track), Some(remote)) => remote.track = track,
-            (avrcp::News::Plays(plays), Some(remote)) => remote.says_it_plays = Some(plays),
+            (avrcp::News::Plays(plays), Some(remote)) => {
+                remote.says_it_plays = Some(plays);
+                remote.says_since = plays.then(|| remote.says_since.unwrap_or_else(Instant::now));
+            }
             (
                 avrcp::News::Position {
                     position_ms,

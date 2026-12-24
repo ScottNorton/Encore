@@ -64,6 +64,7 @@ pub static CARD: Card = Card {
         manners: Manners::NeverMixed,
 
     never_spoken: true,
+    shared_in_group: true,
     power: Power {
         get: |c| c.spotify.enabled,
         set: |c, on| c.spotify.enabled = on,

@@ -492,10 +492,12 @@ pub const OP_BACKWARD: u8 = 0x4C;
 pub fn passthrough_op(order: Order) -> Option<u8> {
     Some(match order {
         Order::Play => OP_PLAY,
-        Order::Pause => OP_PAUSE,
+        Order::Pause | Order::GiveWay => OP_PAUSE,
         Order::Next => OP_FORWARD,
         Order::Previous => OP_BACKWARD,
-        _ => return None,
+        Order::Seek { .. } | Order::Shuffle { .. } | Order::Repeat { .. } | Order::Retry => {
+            return None
+        }
     })
 }
 
@@ -710,6 +712,7 @@ mod tests {
     fn passthrough_op_maps_orders() {
         assert_eq!(passthrough_op(Order::Play), Some(OP_PLAY));
         assert_eq!(passthrough_op(Order::Pause), Some(OP_PAUSE));
+        assert_eq!(passthrough_op(Order::GiveWay), Some(OP_PAUSE));
         assert_eq!(passthrough_op(Order::Next), Some(OP_FORWARD));
         assert_eq!(passthrough_op(Order::Previous), Some(OP_BACKWARD));
         assert_eq!(passthrough_op(Order::Seek { position_ms: 0 }), None);

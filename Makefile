@@ -22,7 +22,7 @@ else
   RUN_LINUX = bash -lc "cd '$(CURDIR)' && $(1)"
 endif
 
-.PHONY: help test test-spotify test-spotify-arm lint lint-app tls firmware wasm encore spotify-logos app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
+.PHONY: help test test-spotify test-spotify-arm test-arm test-sendspin lint lint-app tls firmware wasm encore spotify-logos app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
 
 # Default target — show usage
 .DEFAULT_GOAL := help
@@ -49,6 +49,8 @@ help:
 	@echo "  make test             Run Rust tests"
 	@echo "  make test-spotify     Run the Spotify tests that need root (Linux)"
 	@echo "  make test-spotify-arm Run them on emulated 32-bit ARM (Linux)"
+	@echo "  make test-arm         Run the tests about numbers on emulated 32-bit ARM (Linux)"
+	@echo "  make test-sendspin    Play to two speakers with Music Assistant's library"
 	@echo "  make lint             rustfmt --check + clippy gate"
 	@echo "  make lint-app         Clippy gate for the desktop app"
 	@echo "  make app              Build desktop app"
@@ -89,6 +91,20 @@ test-spotify-arm:
 			ENCORE_TEST_SOLOIST=$(CURDIR)/encore/target/$(ARM_GLIBC)/debug/examples/pretend_soloist \
 			ENCORE_TEST_RUNTIME=$(CURDIR)/build/spotify-runtime/runtime.tar.gz" \
 		cargo test --target $(ARM_MUSL) -p encore-firmware spotify::life -- --ignored --test-threads=1
+
+# Numbers have 32 bits on the speaker, and some positions begin anew after half a day of sound.
+# Needs QEMU, as above.
+test-arm:
+	cd encore && cargo test --target $(ARM_MUSL) -p encore-firmware -- \
+		audio::mixer audio::resample odd_timestamps a_long_time sendspin::clock sendspin::noise
+
+# Two pretend speakers and the library that Music Assistant is built on, which decides what is
+# right. Needs Python 3.12 or newer, and installs the library in a folder of its own.
+test-sendspin:
+	python3 -m venv build/sendspin
+	build/sendspin/bin/pip install --quiet "aiosendspin[server]==14.0.0"
+	cd encore && PYTHON=$(CURDIR)/build/sendspin/bin/python \
+		cargo test -p encore-firmware sendspin::tests::interop -- --ignored --nocapture
 
 # Format + lint gate: rustfmt --check first, then clippy. The -A lints are deferred
 # refactors, not bugs. encore-app is excluded (Tauri needs system GTK/webkit). encore-wasm

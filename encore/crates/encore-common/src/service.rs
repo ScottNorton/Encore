@@ -45,6 +45,12 @@ impl Service {
         let color = if on_dark { "white" } else { "black" };
         format!("/branding/{id}-{kind}-{color}.svg")
     }
+
+    /// Where the speaker has the cover of what plays, if it doesn't come from the web. Each one has
+    /// a `number` of its own, or browsers would go on to show the last one.
+    pub fn cover(id: &str, number: u32) -> String {
+        format!("/api/services/{id}/cover?{number}")
+    }
 }
 
 /// Something about a service that people can change.
@@ -71,6 +77,15 @@ pub enum Control {
     Choice {
         value: String,
         options: Vec<Choice>,
+    },
+    Number {
+        value: u32,
+        min: u32,
+        max: u32,
+        /// How far one press of a button goes.
+        step: u32,
+        /// What it counts, such as "ms".
+        unit: String,
     },
     /// From a speaker that is newer than the dashboard. It can't be changed there.
     #[serde(other)]
@@ -108,6 +123,7 @@ impl Change {
 #[serde(untagged)]
 pub enum Value {
     Switch(bool),
+    Number(u32),
     Choice(String),
 }
 
@@ -126,6 +142,8 @@ pub enum Value {
 #[serde(default)]
 pub struct Playing {
     pub is_playing: bool,
+    /// It may only be a short sound, such as a phone's notification.
+    pub may_be_brief: bool,
     /// What plays or is paused. Without it, the `prompt` is shown.
     pub track: Option<Track>,
     /// Goes on by itself while something plays, so it is only sent after a jump.
@@ -167,18 +185,26 @@ pub struct Track {
     pub album: String,
     /// 0 if nobody knows.
     pub duration_ms: u32,
-    /// The address of a picture. May be empty.
+    /// The address of a picture, on the web or on the speaker, see [`Service::cover`]. May be empty.
     pub cover: String,
     /// Where to find it on the web. May be empty.
     pub link: String,
     pub is_explicit: bool,
 }
 
+/// Makes a name from outside fit to be shown: no longer than `most` bytes, and only text.
+pub fn tidy(name: &mut String, most: usize) {
+    name.truncate(name.floor_char_boundary(most));
+    if name.contains(char::is_control) {
+        *name = name.replace(char::is_control, " ");
+    }
+}
+
 impl Track {
     /// Limits what comes from outside, so that nobody can fill the memory with it.
-    pub fn shorten(&mut self) {
+    pub fn tidy(&mut self) {
         for name in [&mut self.title, &mut self.artist, &mut self.album] {
-            name.truncate(name.floor_char_boundary(300));
+            tidy(name, 300);
         }
         for address in [&mut self.cover, &mut self.link] {
             if address.len() > 2_000 {
@@ -298,7 +324,7 @@ pub struct Button {
 pub enum Press {
     TurnOn,
     TurnOff,
-    /// Opens the page of the service.
+    /// Opens the page of the service, or its settings if it has none.
     OpenPage,
     /// Gives [`Order::Retry`].
     Retry,
@@ -337,6 +363,10 @@ pub enum Order {
     },
     /// Try again after a problem, without waiting any longer.
     Retry,
+    /// Pause, because something else plays on this speaker now. A service that plays on several
+    /// speakers goes on with the others. Only the speaker itself gives this order.
+    #[serde(skip)]
+    GiveWay,
 }
 
 #[cfg(test)]
@@ -348,17 +378,17 @@ mod tests {
     }
 
     #[test]
-    fn long_names_are_cut_between_letters() {
+    fn names_from_outside_are_made_fit() {
         let mut track = Track {
             title: "\u{e4}".repeat(200),
-            artist: "Short".into(),
+            artist: "Two\nlines".into(),
             cover: "https://example.com/".repeat(200),
             link: "https://example.com/a".into(),
             ..Default::default()
         };
-        track.shorten();
+        track.tidy();
         assert_eq!(track.title, "\u{e4}".repeat(150));
-        assert_eq!((&*track.artist, &*track.cover), ("Short", ""));
+        assert_eq!((&*track.artist, &*track.cover), ("Two lines", ""));
         assert_eq!(track.link, "https://example.com/a");
     }
 

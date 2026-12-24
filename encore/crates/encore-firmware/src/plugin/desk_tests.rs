@@ -14,6 +14,7 @@ pub static STREAM: Card = Card {
     has_page: false,
     manners: Manners::NeverMixed,
     never_spoken: true,
+    shared_in_group: true,
     power: Power {
         get: |c| c.spotify.enabled,
         set: |c, on| c.spotify.enabled = on,
@@ -40,6 +41,7 @@ static PHONE: Card = Card {
     has_page: true,
     manners: Manners::Phone,
     never_spoken: false,
+    shared_in_group: true,
     power: Power {
         get: |c| c.bluetooth.enabled,
         set: |c, on| c.bluetooth.enabled = on,
@@ -48,14 +50,44 @@ static PHONE: Card = Card {
     fields: &[],
 };
 
+/// Brings speakers together itself, and has a number to set.
+static MULTIROOM: Card = Card {
+    id: "multiroom",
+    name: "Multiroom",
+    about: "Plays the same everywhere.",
+    has_logo: false,
+    has_page: false,
+    manners: Manners::Player,
+    never_spoken: false,
+    shared_in_group: false,
+    power: Power {
+        get: |c| c.sense.enabled,
+        set: |c, on| c.sense.enabled = on,
+        at_once: true,
+    },
+    fields: &[Field {
+        key: "delay",
+        name: "Delay",
+        hint: "How late.",
+        kind: Kind::Number {
+            min: 1,
+            max: 5,
+            step: 1,
+            unit: "ms",
+            get: |c| c.audio.volume_ring_step.into(),
+            set: |c, n| c.audio.volume_ring_step = n as u8,
+        },
+    }],
+};
+
 /// Everything around the desk.
 pub struct Room {
     pub desk: Arc<Desk>,
     dashboard: broadcast::Receiver<String>,
     group: mpsc::Receiver<GroupCmd>,
-    following: watch::Sender<bool>,
-    _volume: watch::Sender<u8>,
-    _file: Scratch,
+    pub following: watch::Sender<bool>,
+    pub volume: watch::Sender<u8>,
+    pub file: Scratch,
 }
 
 static SPOKEN: AtomicBool = AtomicBool::new(false);
@@ -71,9 +103,12 @@ impl Room {
         let (group_tx, group) = mpsc::channel(64);
         let (following, following_rx) = watch::channel(false);
         let (volume, level) = watch::channel(30);
+        let change = volume.clone();
         let volume_rx = Volume {
             level,
-            here: Arc::new(|_| {}),
+            here: Arc::new(move |level| {
+                change.send_replace(level);
+            }),
             elsewhere: Arc::new(|_| {}),
         };
         let settings = file.0.clone();
@@ -89,8 +124,8 @@ impl Room {
             dashboard,
             group,
             following,
-            _volume: volume,
-            _file: file,
+            volume,
+            file,
         }
     }
 
@@ -192,9 +227,11 @@ fn only_news_is_sent() {
     stream.show.playing(a_jump);
     assert_eq!(room.news().len(), 1);
     // The group only wants to know whether something plays.
+    room.desk.look(false, Duration::ZERO);
     let told: Vec<_> = std::iter::from_fn(|| room.group.try_recv().ok()).collect();
     assert!(matches!(&told[..], [GroupCmd::LocalAudioStarted { source }] if source == "stream"));
     stream.show.playing(paused("Song"));
+    room.desk.look(false, Duration::ZERO);
     assert!(matches!(
         room.group.try_recv(),
         Ok(GroupCmd::LocalAudioStopped { .. })
@@ -358,7 +395,7 @@ fn whoever_starts_gets_the_speaker_and_the_others_make_way() {
     // The assistant interrupts, and the stream carries on afterwards.
     look(true, 6_000);
     look(true, 6_400);
-    assert_eq!(orders(&mut stream), [Order::Pause]);
+    assert_eq!(orders(&mut stream), [Order::GiveWay]);
     stream.show.playing(paused("Tune"));
     look(true, 6_500);
     look(false, 6_600);
@@ -396,6 +433,7 @@ fn a_follower_leaves_the_music_to_its_leader() {
     let mut room = Room::new("group");
     let mut stream = room.desk.join(&STREAM, MixerSlot::new());
     stream.show.playing(plays("Tune"));
+    room.desk.look(false, Duration::ZERO);
     room.group.try_recv().unwrap();
     room.following.send(true).unwrap();
     room.desk.press();
@@ -501,6 +539,123 @@ fn the_leader_hears_that_someone_has_spoken() {
 }
 
 #[test]
+fn a_service_with_its_own_speakers_stays_out_of_the_group() {
+    crate::plugin::card::check(&MULTIROOM);
+    let mut room = Room::new("alone");
+    let multiroom = room.desk.join(&MULTIROOM, MixerSlot::new());
+    room.change("multiroom", Change::POWER, Value::Switch(true))
+        .unwrap();
+    for playing in [plays("Song"), paused("Song")] {
+        multiroom.show.playing(playing);
+        room.desk.look(false, Duration::ZERO);
+    }
+    for expected in [true, false] {
+        let told = room.group.try_recv();
+        assert!(matches!(told, Ok(GroupCmd::PlaysAlone(on)) if on == expected));
+    }
+}
+
+/// What the group was told since the last time: what starts, and what stops.
+fn told(room: &mut Room) -> Vec<(String, bool)> {
+    std::iter::from_fn(|| room.group.try_recv().ok())
+        .filter_map(|told| match told {
+            GroupCmd::LocalAudioStarted { source } => Some((source, true)),
+            GroupCmd::LocalAudioStopped { source } => Some((source, false)),
+            GroupCmd::PlaysAlone(on) => Some(("alone".into(), on)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_phone_that_had_to_make_way_no_longer_leads_the_group() {
+    let mut room = Room::new("group-way");
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    let multiroom = room.desk.join(&MULTIROOM, MixerSlot::new());
+    room.change("multiroom", Change::POWER, Value::Switch(true))
+        .unwrap();
+    let look = |room: &mut Room, ms| {
+        room.desk.look(false, Duration::from_millis(ms));
+        told(room)
+    };
+    phone.show.playing(plays("Song"));
+    look(&mut room, 0);
+    look(&mut room, 5_000);
+    // It takes a while to stop, or never does.
+    multiroom.show.playing(plays("Tune"));
+    let expected = [("phone".into(), false), ("alone".into(), true)];
+    assert_eq!(look(&mut room, 5_100), expected);
+    multiroom.show.playing(paused("Tune"));
+    let expected = [("phone".into(), true), ("alone".into(), false)];
+    assert_eq!(look(&mut room, 5_200), expected, "it is heard again");
+}
+
+#[test]
+fn a_notification_does_not_stop_the_music_in_other_rooms() {
+    // While another speaker leads, and while nobody does because each one plays for itself.
+    for following in [true, false] {
+        let mut room = Room::new(if following {
+            "group-ding"
+        } else {
+            "group-ding-alone"
+        });
+        let phone = room.desk.join(&PHONE, MixerSlot::new());
+        let look = |room: &mut Room, ms| {
+            room.desk.look(false, Duration::from_millis(ms));
+            told(room)
+        };
+        let brief = |title| Playing {
+            may_be_brief: true,
+            ..plays(title)
+        };
+        let starts = [("phone".to_string(), true)];
+        let stops = [("phone".to_string(), false)];
+        room.following.send(following).unwrap();
+        phone.show.playing(brief("Ding"));
+        assert_eq!(look(&mut room, 0), []);
+        assert_eq!(look(&mut room, 4_900), []);
+        phone.show.playing(paused("Ding"));
+        assert_eq!(look(&mut room, 5_000), []);
+        // It says that it plays, so nobody has to wait.
+        phone.show.playing(plays("Song"));
+        assert_eq!(look(&mut room, 5_100), starts);
+        phone.show.playing(brief("Game"));
+        assert_eq!(look(&mut room, 5_200), [], "it goes on");
+        phone.show.playing(paused("Game"));
+        assert_eq!(look(&mut room, 5_300), stops);
+        // It says nothing, but it goes on for longer than any notification.
+        phone.show.playing(brief("Film"));
+        assert_eq!(look(&mut room, 6_000), []);
+        assert_eq!(look(&mut room, 11_000), starts);
+    }
+}
+
+#[test]
+fn a_cover_that_is_no_picture_is_refused() {
+    let png = b"\x89PNG\r\n\x1a\n and so on".to_vec();
+    for odd in [&b""[..], b"\xff\xd8", b"<svg onload=alert(1)>", b"GIF89a"] {
+        assert!(Cover::new(odd.to_vec()).is_none());
+    }
+    let mut huge = png.clone();
+    huge.resize(Cover::LARGEST + 1, 0);
+    assert!(Cover::new(huge).is_none());
+
+    let room = Room::new("cover");
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    assert!(room.desk.cover("phone").is_none() && room.desk.cover("nobody").is_none());
+    let first = phone.show.cover(Cover::new(png.clone()));
+    let kept = room.desk.cover("phone").unwrap();
+    assert_eq!((kept.kind, &kept.bytes[..]), ("image/png", &png[..]));
+    assert_ne!(
+        phone.show.cover(Cover::new(png)),
+        first,
+        "or it isn't loaded"
+    );
+    assert_eq!(phone.show.cover(None), "");
+    assert!(room.desk.cover("phone").is_none());
+}
+
+#[test]
 fn nobody_can_fill_the_memory_with_names() {
     let mut room = Room::new("long");
     let phone = room.desk.join(&PHONE, MixerSlot::new());
@@ -549,20 +704,20 @@ fn nothing_carries_on_that_should_not() {
         orders(stream)
     };
     let (room, mut stream) = interrupted("carries-on");
-    assert_eq!(done(&room, &mut stream), [Order::Pause, Order::Play]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay, Order::Play]);
 
     let (room, mut stream) = interrupted("follows");
     room.following.send(true).unwrap();
-    assert_eq!(done(&room, &mut stream), [Order::Pause]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay]);
 
     let (room, mut stream) = interrupted("switched-off");
     room.change("stream", Change::POWER, Value::Switch(false))
         .unwrap();
-    assert_eq!(done(&room, &mut stream), [Order::Pause]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay]);
 
     let (room, mut stream) = interrupted("stopped");
     room.desk.press();
-    assert_eq!(done(&room, &mut stream), [Order::Pause, Order::Pause]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay, Order::Pause]);
 }
 
 #[test]

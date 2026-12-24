@@ -64,6 +64,8 @@ These targets need kernel and kexec sources that are not in this repository. See
 | `make lint` | Any (Rust) | rustfmt and clippy, warnings denied |
 | `make test-spotify` | Linux, as root through `sudo` | Runs a stand-in for Spotify's player in the real sandbox, from the first key to the last song |
 | `make test-spotify-arm` | Linux with QEMU | The same on emulated 32-bit ARM, with the libraries that ship in the binary |
+| `make test-arm` | Linux with QEMU | The tests in which it matters that numbers have 32 bits on the speaker |
+| `make test-sendspin` | Linux or macOS, with Python 3.12 | Two pretend speakers play in time with the library that Music Assistant is built on |
 
 ### Clean Targets
 
@@ -138,8 +140,8 @@ Runs on pull requests to `main`, every Monday at 06:00 UTC, and on manual dispat
 
 | Job | What it runs | Purpose |
 |-----|-------------|---------|
-| **Test** | `make test`, `make test-spotify`, then `make lint` | Unit tests (host-only), the sandbox for Spotify's player, rustfmt and clippy |
-| **Spotify on 32-bit ARM** | `make test-spotify-arm` | Proves that the libraries for Spotify's player work on the speaker's kind of processor |
+| **Test** | `make test`, `make test-spotify`, `make test-sendspin`, then `make lint` | Unit tests (host-only), the sandbox for Spotify's player, playing with Music Assistant's library, rustfmt and clippy |
+| **Spotify on 32-bit ARM** | `make test-spotify-arm`, then `make test-arm` | Proves that the libraries for Spotify's player work on the speaker's kind of processor, and that the sound does with its smaller numbers |
 | **Desktop app** | `make lint-app`, with a placeholder `build/app-dist` | Proves the Tauri app still compiles, clippy-clean |
 | **Build ARM binary** | `make encore` | Verify ARM binary compiles, upload as artifact |
 | **Build firmware image** | Downloads stock image → `build_firmware.sh` | Proves the combined image builds; nothing is uploaded |

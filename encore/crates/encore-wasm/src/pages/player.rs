@@ -32,6 +32,7 @@ enum Do {
     Turn(bool),
     Order(Order),
     Open(&'static str),
+    OpenSettings,
 }
 
 impl Do {
@@ -39,16 +40,24 @@ impl Do {
         match self {
             Do::Order(order) => services::order_shown(order),
             Do::Open(place) => dom::go_to(place),
+            Do::OpenSettings => open_settings(),
             Do::Turn(on) => {
-                let id = crate::state::with(|s| s.services.shown().map(|s| s.id.clone()));
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Some(id) = id {
+                if let Some(id) = shown() {
+                    wasm_bindgen_futures::spawn_local(async move {
                         services::change(&id, Change::power(on)).await;
-                    }
-                });
+                    });
+                }
             }
         }
     }
+}
+
+fn shown() -> Option<String> {
+    crate::state::with(|s| s.services.shown().map(|s| s.id.clone()))
+}
+
+fn open_settings() {
+    crate::pages::services::open(&shown().unwrap_or_default());
 }
 
 /// `None` if this dashboard doesn't know how to do it. The button is left out then.
@@ -57,7 +66,9 @@ fn meaning(press: Press, service: &Service) -> Option<Do> {
         Press::TurnOn => Do::Turn(true),
         Press::TurnOff => Do::Turn(false),
         Press::Retry => Do::Order(Order::Retry),
-        Press::OpenPage => Do::Open(services::page(service)?.0),
+        Press::OpenPage => {
+            services::page(service).map_or(Do::OpenSettings, |(place, _)| Do::Open(place))
+        }
         Press::Unknown => return None,
     })
 }
@@ -135,10 +146,7 @@ fn render_credit(player: &web_sys::Element) {
 
     let settings = dom::el("button", "player-settings", None);
     settings.set_id("player-settings");
-    dom::on_click(&settings, || {
-        let id = crate::state::with(|s| s.services.shown().map(|s| s.id.clone()));
-        crate::pages::services::open(&id.unwrap_or_default());
-    });
+    dom::on_click(&settings, open_settings);
     dom::append(player, &settings);
 }
 
@@ -227,9 +235,18 @@ fn show_words(title: &str, artist: &str, album: &str, explicit: bool, link: &str
     }
 }
 
-/// Covers are pictures on the web, or come along in the message itself.
-pub fn is_picture(address: &str) -> bool {
-    address.starts_with("https://") || address.starts_with("data:image/")
+/// Where to load a cover from. It is on the web or on the speaker, or comes along in the message
+/// itself. `None` if it is anything else.
+pub fn picture(address: &str) -> Option<String> {
+    picture_from(address, dom::api_origin)
+}
+
+fn picture_from(address: &str, speaker: impl FnOnce() -> String) -> Option<String> {
+    if address.starts_with("/api/services/") {
+        return Some(speaker() + address);
+    }
+    let usable = address.starts_with("https://") || address.starts_with("data:image/");
+    usable.then(|| address.to_string())
 }
 
 fn show_cover(address: &str, what: &str, link: &str) {
@@ -241,16 +258,15 @@ fn show_cover(address: &str, what: &str, link: &str) {
         return;
     }
     COVER.set(address.to_string());
-    let usable = is_picture(address);
+    let picture = picture(address);
     if let Some(img) = dom::get_el("ovation-art-img") {
         dom::set_attr(&img, "alt", &format!("Cover of {what}"));
-        if usable {
-            dom::set_attr(&img, "src", address);
-        } else {
-            let _ = img.remove_attribute("src");
+        match &picture {
+            Some(picture) => dom::set_attr(&img, "src", picture),
+            None => drop(img.remove_attribute("src")),
         }
     }
-    dom::show("ovation-art", usable);
+    dom::show("ovation-art", picture.is_some());
 }
 
 fn show_buttons(buttons: Drawn) {
@@ -368,15 +384,26 @@ mod tests {
         let retry = Do::Order(Order::Retry);
         let page = Do::Open("settings/devices");
         assert_eq!(does("bluetooth"), [on, retry, page, off]);
-        assert_eq!(does("radio"), [on, retry, off], "it has no page here");
+        let settings = Do::OpenSettings;
+        assert_eq!(
+            does("radio"),
+            [on, retry, settings, off],
+            "it has no page here"
+        );
     }
 
     #[test]
     fn covers_are_pictures_and_nothing_else() {
-        assert!(is_picture("https://example.com/a.jpg"));
-        assert!(is_picture("data:image/png;base64,AA=="));
-        for odd in ["", "javascript:alert(1)", "data:text/html,x", "http://a/b"] {
-            assert!(!is_picture(odd), "{odd}");
+        let picture = |address| picture_from(address, || "https://speaker".into());
+        for here in ["https://example.com/a.jpg", "data:image/png;base64,AA=="] {
+            assert_eq!(picture(here).as_deref(), Some(here));
+        }
+        let on_speaker = picture("/api/services/radio/cover?3");
+        let whole = "https://speaker/api/services/radio/cover?3";
+        assert_eq!(on_speaker.as_deref(), Some(whole));
+        let odd = ["", "javascript:alert(1)", "data:text/html,x", "http://a/b"];
+        for odd in odd.into_iter().chain(["/ca.crt", "//example.com/a.jpg"]) {
+            assert_eq!(picture(odd), None, "{odd}");
         }
     }
 }

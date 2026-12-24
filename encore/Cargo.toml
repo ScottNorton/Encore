@@ -47,6 +47,12 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring",
 time = "0.3"
 # Already in the build through rcgen; used directly to read certificate dates.
 x509-parser = { version = "0.18", default-features = false }
+# Primitives for the encryption of Sendspin, Noise KKpsk2_25519_ChaChaPoly_SHA256
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+curve25519-dalek = { version = "4.1", default-features = false }
+getrandom = "0.2"
 # Unpacks Soloist and the libraries it needs.
 flate2 = "1"
 # Fetches Soloist from Spotify. axum brings the first three into the build anyway.

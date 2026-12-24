@@ -29,7 +29,7 @@ use peer::{PeerEvent, PeerManager};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -47,6 +47,8 @@ pub enum GroupCmd {
     LocalAudioStarted { source: String },
     /// A local audio source stopped producing audio.
     LocalAudioStopped { source: String },
+    /// Something plays here that isn't meant for the group, or has stopped.
+    PlaysAlone(bool),
     /// Update channel assignment from web UI.
     SetChannel(ChannelAssignment),
     /// Update group name from web UI.
@@ -777,6 +779,7 @@ impl Subsystem for GroupSubsystem {
         // the timeline; a genuinely ended stream still releases, just half a
         // minute later.
         let mut release_leadership_at: Option<Instant> = None;
+        let mut plays_alone = false;
         const LEADERSHIP_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
         // Track peers with pending duplicate disconnect events to ignore
         let mut pending_dup_disconnects: HashMap<String, u32> = HashMap::new();
@@ -1331,7 +1334,15 @@ impl Subsystem for GroupSubsystem {
                             // has not resumed by then.
                             if role == GroupRole::Leader && active_sources.is_empty() {
                                 info!("Group: all sources stopped, arming leadership release");
-                                release_leadership_at = Some(Instant::now() + LEADERSHIP_RELEASE_GRACE);
+                                let grace = if plays_alone { Duration::ZERO } else { LEADERSHIP_RELEASE_GRACE };
+                                release_leadership_at = Some(Instant::now() + grace);
+                            }
+                        }
+                        GroupCmd::PlaysAlone(on) => {
+                            plays_alone = on;
+                            // Followers hear whatever this speaker plays, so let go of them.
+                            if on && role == GroupRole::Leader && active_sources.is_empty() {
+                                release_leadership_at = Some(Instant::now());
                             }
                         }
                         GroupCmd::ShareVolume(vol) => {
@@ -1609,6 +1620,12 @@ impl Subsystem for GroupSubsystem {
 
                 // ── Election timeout check ──
                 _ = election_check_interval.tick() => {
+                    // The sound may have ended before this speaker won the election.
+                    if role == GroupRole::Leader && active_sources.is_empty() && release_leadership_at.is_none() {
+                        let grace = if plays_alone { Duration::ZERO } else { LEADERSHIP_RELEASE_GRACE };
+                        release_leadership_at = Some(Instant::now() + grace);
+                    }
+
                     // Debounced leadership release: if the grace has elapsed and
                     // audio is still stopped while we are leader, release now.
                     if let Some(deadline) = release_leadership_at {
@@ -1630,7 +1647,7 @@ impl Subsystem for GroupSubsystem {
                     // A trigger suppressed during cooldown/active election is not
                     // dropped: fire it now that the cooldown has elapsed.
                     if election_state.has_pending() {
-                        let pending = election_state.poll_pending(election_state.cooldown_elapsed());
+                        let pending = election_state.poll_pending(election_state.cooldown_elapsed(), !active_sources.is_empty());
                         if matches!(pending, ElectionAction::StartElection { .. }) {
                             let avg_rtt = Self::compute_avg_rtt(&peers);
                             let our_score = election::election_score(avg_rtt, uptime_start.elapsed().as_secs(), &self.peer_id, !active_sources.is_empty());

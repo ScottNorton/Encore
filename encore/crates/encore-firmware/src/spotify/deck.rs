@@ -10,17 +10,13 @@
 //!
 //! There are no system calls in here. The caller passes in the time.
 
-use crate::audio::mixer::MixerSlot;
+use crate::audio::mixer::{MixerSlot, TO_THE_EAR};
 use crate::audio::polyphase::Polyphase;
-use crate::audio::{MIXER_RATE, PERIODS, PERIOD_FRAMES};
+use crate::audio::{MIXER_RATE, PERIOD_FRAMES};
 use encore_audio_link::wire::{Format, ToEncore, ToLibrary, SAMPLE};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Time from the mixer to the ear.
-const OUTPUT: Duration =
-    Duration::from_millis(PERIODS as u64 * PERIOD_FRAMES as u64 * 1000 / MIXER_RATE as u64);
 
 const fn samples(ms: usize) -> usize {
     MIXER_RATE as usize / 1000 * ms * 2
@@ -294,7 +290,7 @@ impl Deck {
         if self.taken.back().is_none_or(|(_, t)| *t != taken) {
             self.taken.push_back((now, taken));
         }
-        let arrived = |(at, _): &(Duration, u64)| *at + OUTPUT <= now;
+        let arrived = |(at, _): &(Duration, u64)| *at + TO_THE_EAR <= now;
         while self.taken.len() > 1 && arrived(&self.taken[1]) {
             self.taken.pop_front();
         }
@@ -537,7 +533,7 @@ mod tests {
         room.play(44_100);
         room.wait(600);
         // Started at once, minus the time to the ear.
-        let expected = (600 - OUTPUT.as_millis() as u64) * 441 / 10;
+        let expected = (600 - TO_THE_EAR.as_millis() as u64) * 441 / 10;
         assert!(
             room.heard.abs_diff(expected) < 1500,
             "{} instead of about {expected}",

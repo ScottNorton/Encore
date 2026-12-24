@@ -4,14 +4,19 @@
 //! The mixer thread reads from all active slots, sums the samples, and writes
 //! to the ALSA PCM device.
 
+use super::{MIXER_RATE, PERIODS, PERIOD_FRAMES};
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
-/// Size of each ring buffer in samples (not frames).
-/// 48000 Hz * 2 channels * 2s = 192000 samples.
+/// Size of each ring buffer in samples (not frames), which is 2.7 seconds of sound.
 /// Large enough for a source to work ahead and ride out busy moments.
-const RING_SIZE: usize = 192_000;
+///
+/// It has to be a power of two. On 32 bit, positions begin anew after half a day of sound, and
+/// with any other size, the place in the buffer would jump then.
+const RING_SIZE: usize = 1 << 18;
+const _: () = assert!(RING_SIZE.is_power_of_two());
 
 /// Per-slot gain is a Q16 fixed-point multiplier applied in `read_add`.
 pub const GAIN_SHIFT: u32 = 16;
@@ -21,6 +26,26 @@ pub const GAIN_UNITY: u32 = 1 << GAIN_SHIFT;
 const DUCK_STEP: u32 = GAIN_UNITY / 48;
 /// Gain change per period while a source is being silenced or comes back: about 40 ms.
 const HOLD_STEP: u32 = GAIN_UNITY / 8;
+
+/// How long one period is heard.
+pub const PERIOD_TIME: Duration = time_of(PERIOD_FRAMES);
+/// How long sound takes from the mixer to the ear. The sound card holds that much, because the
+/// mixer keeps it full.
+pub const TO_THE_EAR: Duration = time_of(PERIOD_FRAMES * PERIODS);
+
+const fn time_of(frames: u32) -> Duration {
+    Duration::from_nanos(frames as u64 * 1_000_000_000 / MIXER_RATE as u64)
+}
+
+/// The part of a mark that holds a position in the ring. The rest is a time in microseconds.
+const PLACE_BITS: u32 = RING_SIZE.trailing_zeros();
+const PLACE: u64 = RING_SIZE as u64 - 1;
+
+/// A time as marks hold it. It begins anew every two years, so only differences count.
+fn time_in_mark(at: Instant) -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    (at.saturating_duration_since(*START).as_micros() as u64) << PLACE_BITS
+}
 
 /// Lock-free single-producer single-consumer ring buffer for i32 audio samples.
 ///
@@ -43,6 +68,9 @@ pub struct MixerSlot {
     exclusive: AtomicBool,
     /// Whether it is waiting for another source right now.
     waiting: AtomicBool,
+    /// When the mixer came last, and how far it had read by then. Both in one number, so that
+    /// they always belong together. 0 if nobody knows.
+    mark: AtomicU64,
 }
 
 // Safety: SPSC discipline — producer and consumer access disjoint regions,
@@ -63,6 +91,7 @@ impl MixerSlot {
             paused: AtomicBool::new(false),
             exclusive: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            mark: AtomicU64::new(0),
         })
     }
 
@@ -111,10 +140,11 @@ impl MixerSlot {
         let buf = unsafe { &mut *self.buf.get() };
 
         for i in 0..to_write {
-            buf[(w + i) % RING_SIZE] = samples[i];
+            buf[w.wrapping_add(i) % RING_SIZE] = samples[i];
         }
 
-        self.write_pos.store(w + to_write, Ordering::Release);
+        self.write_pos
+            .store(w.wrapping_add(to_write), Ordering::Release);
         to_write
     }
 
@@ -133,17 +163,19 @@ impl MixerSlot {
         if gain == GAIN_UNITY {
             // Exact passthrough — the common case, no multiply.
             for i in 0..to_read {
-                out[i] = out[i].saturating_add(buf[(r + i) % RING_SIZE]);
+                out[i] = out[i].saturating_add(buf[r.wrapping_add(i) % RING_SIZE]);
             }
         } else {
             for i in 0..to_read {
                 // Q16 multiply in i64 to avoid overflow, then back to i32.
-                let scaled = ((buf[(r + i) % RING_SIZE] as i64 * gain as i64) >> GAIN_SHIFT) as i32;
+                let sample = buf[r.wrapping_add(i) % RING_SIZE] as i64;
+                let scaled = ((sample * gain as i64) >> GAIN_SHIFT) as i32;
                 out[i] = out[i].saturating_add(scaled);
             }
         }
 
-        self.read_pos.store(r + to_read, Ordering::Release);
+        self.read_pos
+            .store(r.wrapping_add(to_read), Ordering::Release);
         to_read
     }
 
@@ -158,10 +190,11 @@ impl MixerSlot {
         let buf = unsafe { &*self.buf.get() };
 
         for i in 0..to_read {
-            out[i] = buf[(r + i) % RING_SIZE];
+            out[i] = buf[r.wrapping_add(i) % RING_SIZE];
         }
 
-        self.read_pos.store(r + to_read, Ordering::Release);
+        self.read_pos
+            .store(r.wrapping_add(to_read), Ordering::Release);
         to_read
     }
 
@@ -210,6 +243,34 @@ impl MixerSlot {
         if next != r {
             self.read_pos.store(next, Ordering::Release);
         }
+    }
+
+    /// Remember when the mixer has come (consumer side). See [`Rhythm`].
+    pub fn mark(&self, due: Option<Instant>) {
+        let read = self.read_pos.load(Ordering::Relaxed) as u64;
+        let mark = due.map_or(0, |due| time_in_mark(due) | read & PLACE);
+        self.mark.store(mark, Ordering::Release);
+    }
+
+    /// How long it takes from `now` until a sample is heard that is pushed next (producer side).
+    /// `None` while nobody knows, because the mixer sleeps or the sound card isn't full yet.
+    ///
+    /// What is queued says less than that, because the mixer takes a whole period at a time.
+    pub fn latency(&self, now: Instant) -> Option<Duration> {
+        let mark = self.mark.load(Ordering::Acquire);
+        let since = time_in_mark(now).wrapping_sub(mark & !PLACE) as i64 >> PLACE_BITS;
+        let dry = TO_THE_EAR.as_micros() as i64;
+        // The mixer may have come after someone has looked at the clock.
+        if mark == 0 || !(-dry..=dry).contains(&since) {
+            return None;
+        }
+        let w = self.write_pos.load(Ordering::Relaxed);
+        let left = (w as u64).wrapping_sub(mark) & PLACE;
+        let queued = w.wrapping_sub(self.next_read(w.wrapping_sub(left as usize), w));
+        let from_then = PERIOD_TIME + time_of(queued as u32 / 2) + TO_THE_EAR;
+        Some(Duration::from_micros(
+            (from_then.as_micros() as i64 - since) as u64,
+        ))
     }
 
     /// Pause or resume without losing what is queued. The mixer fades out and in.
@@ -285,6 +346,44 @@ pub fn mix(sources: &[Arc<MixerSlot>], duck: u32, out: &mut [i32]) -> bool {
         }
     }
     any
+}
+
+/// When the mixer comes for sound: whenever the sound card has room for one more period.
+///
+/// The system may let it come later, but never earlier. That doesn't change when the sound is
+/// heard, as long as the card doesn't run dry. So what counts is when it should have come.
+#[derive(Default)]
+pub struct Rhythm {
+    /// What the card has got since it was empty. It only begins to play once it is full, and until
+    /// then it takes everything at once.
+    periods: u32,
+    last: Option<Instant>,
+}
+
+impl Rhythm {
+    /// The mixer comes at `now`. Returns when it should have come, or `None` while the card is
+    /// filling up.
+    pub fn come(&mut self, now: Instant) -> Option<Instant> {
+        // The card's clock may be a little slower than the computer's. So this allows for a bit
+        // more time than it should take, but never more than it has taken.
+        let every = PERIOD_TIME + PERIOD_TIME / 1024;
+        let due = self.last.map_or(now, |last| now.min(last + every));
+        if now > due + TO_THE_EAR {
+            *self = Rhythm::default(); // The card must have run dry.
+        }
+        if self.periods < PERIODS {
+            self.periods += 1;
+            return None;
+        }
+        self.last = Some(due);
+        self.last
+    }
+
+    /// The card had run dry before it got the last period.
+    pub fn ran_dry(&mut self) {
+        *self = Rhythm::default();
+        self.periods = 1;
+    }
 }
 
 /// Delays the leader's local PCM output while it streams to group followers.
@@ -518,6 +617,83 @@ mod tests {
         producer.join().unwrap();
     }
 
+    // ── when it is heard ──
+
+    fn is_close(a: Duration, b: Duration) -> bool {
+        a.abs_diff(b) < Duration::from_micros(5)
+    }
+
+    #[test]
+    fn a_slot_knows_when_its_next_sample_is_heard() {
+        const SAMPLES: usize = PERIOD_FRAMES as usize * 2;
+        const TWO_YEARS: Duration = Duration::from_micros(u64::MAX >> PLACE_BITS);
+        // Also when the positions and the time in the marks begin anew.
+        for start in [PERIOD_TIME, TWO_YEARS - PERIOD_TIME * 4_000] {
+            let slot = MixerSlot::new();
+            begin_at(&slot, usize::MAX - SAMPLES * 2_500);
+            slot.set_active(true);
+            assert_eq!(slot.latency(Instant::now()), None, "nobody has come yet");
+            let start = Instant::now() + start;
+            // Counted like the card does it: which frame is heard how long after the first one.
+            let (mut written, mut taken) = (0, 0);
+            for i in 0..5_000u32 {
+                let now = start + PERIOD_TIME * i;
+                mix(std::slice::from_ref(&slot), 0, &mut [0; SAMPLES]);
+                slot.mark(Some(now));
+                taken += 1;
+                // At any time until it comes again, whatever has been queued or discarded.
+                if i % 7 == 0 {
+                    slot.clear();
+                    written = taken * SAMPLES;
+                }
+                if written < (taken + 3) * SAMPLES {
+                    written += slot.push(&[1; SAMPLES * 5 / 2]);
+                }
+                let heard = start + TO_THE_EAR + time_of(written as u32 / 2);
+                for tenth in 0..=10 {
+                    let at = now + PERIOD_TIME * tenth / 10 - PERIOD_TIME / 20;
+                    let latency = slot.latency(at).unwrap();
+                    assert!(is_close(latency, heard - at), "{latency:?} in round {i}");
+                }
+            }
+            let last = start + PERIOD_TIME * 4_999;
+            assert!(slot.latency(last + TO_THE_EAR - PERIOD_TIME).is_some());
+            let asleep = [TO_THE_EAR + PERIOD_TIME, TWO_YEARS / 2, TWO_YEARS * 3 / 4];
+            for later in asleep {
+                assert_eq!(slot.latency(last + later), None, "after {later:?}");
+            }
+            slot.mark(None);
+            assert_eq!(slot.latency(last), None, "nobody knows");
+        }
+    }
+
+    #[test]
+    fn the_rhythm_counts_and_not_the_system() {
+        let (start, mut rhythm) = (Instant::now(), Rhythm::default());
+        // At first, the card takes everything at once.
+        assert!((0..PERIODS).all(|_| rhythm.come(start).is_none()));
+        let mut now = start;
+        // The card is a little slower than it should be.
+        let period = PERIOD_TIME.mul_f64(1.0001);
+        for i in 0..20_000 {
+            let late = match i % 1_000 {
+                999 => Duration::from_millis(80), // busy with something else
+                n => Duration::from_micros(u64::from(n * 7_919 % 400)),
+            };
+            let should = start + period * i;
+            now = now.max(should + late); // it can't be before the last time
+            let off = rhythm.come(now).unwrap().duration_since(should);
+            assert!(off < Duration::from_micros(200), "{off:?} in round {i}");
+        }
+        // The card must have run dry, or it says so itself.
+        now += TO_THE_EAR * 2;
+        assert!((0..PERIODS).all(|_| rhythm.come(now).is_none()));
+        assert_eq!(rhythm.come(now), Some(now));
+        rhythm.ran_dry();
+        assert!((1..PERIODS).all(|_| rhythm.come(now).is_none()));
+        assert_eq!(rhythm.come(now), Some(now));
+    }
+
     // ── playing together ──
 
     const PERIOD: usize = 4;
@@ -649,22 +825,31 @@ mod tests {
         assert!(!slot.is_active());
     }
 
-    #[test]
-    fn wrap_around_correctness() {
-        let slot = MixerSlot::new();
-
-        // Push and drain many times to force positional wrap-around
-        for round in 0..100 {
-            let val = round * 7;
-            let chunk = vec![val; 1000];
-            let written = slot.push(&chunk);
-            assert_eq!(written, 1000, "round {} push", round);
-
-            let mut out = vec![0i32; 1000];
-            let read = slot.read_copy(&mut out);
-            assert_eq!(read, 1000, "round {} read", round);
-            assert!(out.iter().all(|&s| s == val), "round {} data", round);
+    /// As if that much had gone through it already.
+    fn begin_at(slot: &MixerSlot, position: usize) {
+        for p in [&slot.read_pos, &slot.write_pos, &slot.discard_to] {
+            p.store(position, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn nothing_jumps_when_the_positions_begin_anew() {
+        let slot = MixerSlot::new();
+        begin_at(&slot, usize::MAX - RING_SIZE * 3 / 2);
+        let sound: Vec<i32> = (0..RING_SIZE as i32 * 4).collect();
+        let (mut sent, mut heard) = (0, Vec::<i32>::new());
+        while heard.len() < sound.len() {
+            // It is full the whole time, so nothing in it goes unused.
+            sent += slot.push(&sound[sent..]);
+            let mut out = [0; 1_000];
+            let n = if heard.len() % 3 == 0 {
+                slot.read_add(&mut out)
+            } else {
+                slot.read_copy(&mut out)
+            };
+            heard.extend(&out[..n]);
+        }
+        assert!(heard == sound);
     }
 
     #[test]

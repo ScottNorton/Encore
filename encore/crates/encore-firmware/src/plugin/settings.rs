@@ -1,7 +1,7 @@
 //! The settings file, and everyone who has to know when it changes.
 
 use super::lock;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 
 use encore_common::config::EncoreConfigFile;
 use std::path::PathBuf;
@@ -13,7 +13,8 @@ type Listener = Box<dyn Fn(&EncoreConfigFile) + Send + Sync>;
 pub struct SettingsFile {
     path: PathBuf,
     /// Reading, changing and saving is one step, or two changes at once could undo each other.
-    changing: Mutex<()>,
+    /// Says whether the file has been erased.
+    changing: Mutex<bool>,
     listeners: Mutex<Vec<Listener>>,
 }
 
@@ -61,7 +62,8 @@ impl SettingsFile {
         &self,
         make: impl FnOnce(Result<EncoreConfigFile>) -> Result<EncoreConfigFile>,
     ) -> Result<()> {
-        let _one_at_a_time = lock(&self.changing);
+        let erased = lock(&self.changing);
+        ensure!(!*erased, "the settings have been erased");
         let config = make(self.try_read())?;
         config.save(&self.path)?;
         for tell in lock(&self.listeners).iter() {
@@ -70,9 +72,16 @@ impl SettingsFile {
         Ok(())
     }
 
-    /// Removes the file, with everything in it. Damaged ones that were kept hold passwords, too.
+    /// Removes the file, with everything in it, and damaged ones that were kept. From then on
+    /// nothing is saved until the speaker has restarted, because it only asks its next owner for
+    /// everything if there is no file.
     pub fn erase(&self) {
-        let _one_at_a_time = lock(&self.changing);
+        let mut erased = lock(&self.changing);
+        *erased = true;
+        self.remove();
+    }
+
+    fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
         for copy in EncoreConfigFile::damaged_copies(&self.path) {
             let _ = std::fs::remove_file(copy);
@@ -116,14 +125,14 @@ pub mod tests {
         pub fn new(name: &str) -> Scratch {
             let name = format!("encore-settings-{name}-{}.toml", std::process::id());
             let file = SettingsFile::at(std::env::temp_dir().join(name));
-            file.erase();
+            file.remove();
             Scratch(file)
         }
     }
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            self.0.erase();
+            self.0.remove();
         }
     }
 
@@ -164,6 +173,18 @@ pub mod tests {
         file.0.erase();
         assert_eq!(file.0.read().device.name, "Encore");
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_reset_stays_a_reset() {
+        let file = Scratch::new("reset");
+        file.0.change(|c| c.device.name = "Kitchen".into()).unwrap();
+        file.0.erase();
+        assert_eq!(file.0.read().device.name, "Encore");
+        // Whoever was about to save something is too late.
+        assert!(file.0.change(|c| c.spotify.enabled = false).is_err());
+        assert!(file.0.replace(|c| c.spotify.enabled = false).is_err());
+        assert!(!file.0.path.exists());
     }
 
     #[test]

@@ -12,13 +12,15 @@ use encore_common::service::{
 
 const SPOTIFY: &str = "spotify";
 const BLUETOOTH: &str = "bluetooth";
+const SENDSPIN: &str = "sendspin";
 
 /// A scene: what it is called, the service in front, and what that does.
-const SCENES: [(&str, &str, fn() -> Playing); 12] = [
+const SCENES: [(&str, &str, fn() -> Playing); 14] = [
     ("", SPOTIFY, song),
     ("podcast", SPOTIFY, podcast),
     ("restricted", SPOTIFY, restricted),
     ("phone", BLUETOOTH, phone),
+    ("music_assistant", SENDSPIN, music_assistant),
     // Nothing to press
     ("waiting", SPOTIFY, || {
         say(
@@ -63,6 +65,13 @@ const SCENES: [(&str, &str, fn() -> Playing); 12] = [
         )
     }),
     ("pairing", BLUETOOTH, pairing),
+    ("permission", SENDSPIN, || {
+        say(
+            "One more step",
+            "This speaker can\u{2019}t be paired yet, so please allow Music Assistant to play here without it.",
+            &[("Open the settings", Press::OpenPage)],
+        )
+    }),
     // Two things to press
     ("needs_key", SPOTIFY, || {
         say(
@@ -164,6 +173,15 @@ fn phone() -> Playing {
     }
 }
 
+fn music_assistant() -> Playing {
+    let mut playing = song();
+    if let Some(track) = &mut playing.track {
+        (track.link, track.is_explicit) = (String::new(), false);
+    }
+    playing.note = "48 kHz, 24 bit".into();
+    playing
+}
+
 fn pairing() -> Playing {
     say(
         "Play from your phone",
@@ -215,6 +233,33 @@ fn services() -> Vec<Service> {
                 hint: "Speakers that play together show up as a single Bluetooth device.".into(),
                 control: Control::Switch { on: false },
             }],
+            ..Default::default()
+        },
+        Service {
+            id: SENDSPIN.into(),
+            name: "Music Assistant".into(),
+            about: "Plays from Music Assistant, in time with your other speakers. It finds this one by itself.".into(),
+            on: true,
+            settings: vec![
+                Setting {
+                    key: "unpaired_access".into(),
+                    name: "Allow it without pairing".into(),
+                    hint: "Needed for now, because this speaker can\u{2019}t be paired yet. Any device on your network can play here then.".into(),
+                    control: Control::Switch { on: true },
+                },
+                Setting {
+                    key: "output_delay_ms".into(),
+                    name: "Sync delay".into(),
+                    hint: "If this speaker is behind the others, raise it until the echo is gone.".into(),
+                    control: Control::Number {
+                        value: 0,
+                        min: 0,
+                        max: 5000,
+                        step: 5,
+                        unit: "ms".into(),
+                    },
+                },
+            ],
             ..Default::default()
         },
     ]

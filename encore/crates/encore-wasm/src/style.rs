@@ -1764,6 +1764,10 @@ canvas {
     font-size: 14px;
 }
 .service-setting .input { width: 130px; min-height: 44px; flex-shrink: 0; }
+.service-number { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.service-number .input { width: 64px; text-align: right; appearance: textfield; }
+.service-number .input::-webkit-inner-spin-button { display: none; }
+.service-number .btn { min-width: 44px; min-height: 44px; padding: 0; font-size: 18px; }
 .service-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 16px; }
 .service-foot .btn { min-height: 44px; }
 /* A switch that keyboards and screen readers know as one. It looks like `.toggle`, with room

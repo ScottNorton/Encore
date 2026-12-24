@@ -33,6 +33,8 @@ pub struct EncoreConfigFile {
     pub group: GroupConfig,
     #[serde(default)]
     pub sense: SenseConfig,
+    #[serde(default)]
+    pub sendspin: SendspinConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -508,6 +510,39 @@ fn default_true() -> bool {
 pub(crate) fn default_loudness() -> String {
     "auto".into()
 }
+/// Sendspin (Music Assistant) synchronized audio player configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SendspinConfig {
+    /// Enable the Sendspin player and its `_sendspin._tcp` mDNS advertisement.
+    pub enabled: bool,
+    /// TCP port that servers connect to.
+    pub port: u16,
+    /// Admit servers without pairing, which isn't implemented yet.
+    pub unpaired_access: bool,
+    /// How much earlier than scheduled to play, 0-5000 ms.
+    pub output_delay_ms: u32,
+    /// The server that played here last. It goes first if two connect and neither plays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_server: Option<String>,
+}
+
+impl SendspinConfig {
+    /// The most that the protocol allows.
+    pub const MOST_DELAY_MS: u32 = 5000;
+}
+
+impl Default for SendspinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 8928,
+            unpaired_access: false,
+            output_delay_ms: 0,
+            last_server: None,
+        }
+    }
+}
 
 impl EncoreConfigFile {
     /// Load config from TOML file, or return defaults if file doesn't exist
@@ -557,40 +592,54 @@ impl EncoreConfigFile {
     /// Only root may read it, because it holds the Wi-Fi and MQTT passwords.
     #[cfg(feature = "toml")]
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        use std::io::Write;
         // Several subsystems save, and they share the temp file.
         static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let content = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        // A leftover from an interrupted save would keep its old permissions.
-        let _ = std::fs::remove_file(&tmp);
-        {
-            let mut how = std::fs::OpenOptions::new();
-            how.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
-            let mut f = how.open(&tmp)?;
-            f.write_all(content.as_bytes())?;
-            f.sync_all()?;
-        }
+        let new = write_beside(path, toml::to_string_pretty(self)?.as_bytes())?;
         if Self::load(path).is_err() {
             if let Err(e) = Self::keep_damaged(path) {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(&new);
                 anyhow::bail!("could not keep the damaged config, so nothing was saved: {e}");
             }
         }
-        std::fs::rename(&tmp, path)?;
-        // Best-effort: fsync the directory so the rename itself is durable across
-        // a power cut on flash. Not supported everywhere, so ignore failures.
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
-        }
-        Ok(())
+        Ok(put_in_place(&new, path)?)
     }
+}
+
+/// Writes a file that only its owner can read. After a power cut there is either the old one or the
+/// new one, but never half of it.
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    put_in_place(&write_beside(path, data)?, path)
+}
+
+/// The first half of that: the new file is complete, but still has another name.
+fn write_beside(path: &std::path::Path, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut new = path.as_os_str().to_owned();
+    new.push(".tmp");
+    // A leftover from an interrupted save would keep its old permissions.
+    let _ = std::fs::remove_file(&new);
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    let mut file = how.open(&new)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(new.into())
+}
+
+fn put_in_place(new: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(new, path)?;
+    // Best-effort: fsync the directory so the rename itself is durable across
+    // a power cut on flash. Not supported everywhere, so ignore failures.
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -718,6 +767,10 @@ mod tests {
         assert!(!cfg.wyoming.enabled);
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
+        assert!(!cfg.sendspin.enabled);
+        assert!(!cfg.sendspin.unpaired_access);
+        assert_eq!(cfg.sendspin.port, 8928);
+        assert_eq!(cfg.sendspin.output_delay_ms, 0);
     }
 
     #[test]
@@ -808,6 +861,13 @@ mqtt_port = 1883
             vpn: VpnConfig::default(),
             group: GroupConfig::default(),
             sense: SenseConfig::default(),
+            sendspin: SendspinConfig {
+                enabled: true,
+                port: 8929,
+                unpaired_access: false,
+                output_delay_ms: 45,
+                last_server: Some("someone".into()),
+            },
         };
 
         let toml_str = toml::to_string_pretty(&original).unwrap();

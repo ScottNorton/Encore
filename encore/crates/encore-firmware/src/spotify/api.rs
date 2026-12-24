@@ -177,7 +177,7 @@ pub fn commands(order: Order) -> Vec<Value> {
     match order {
         // Without "activate" the Spotify app doesn't notice that this speaker plays.
         Order::Play => vec![command("activate"), command("play")],
-        Order::Pause => vec![command("pause")],
+        Order::Pause | Order::GiveWay => vec![command("pause")],
         Order::Next => vec![command("skip_next")],
         Order::Previous => vec![command("skip_prev")],
         Order::Seek { position_ms } => vec![with("seek", "position_ms", position_ms)],
@@ -288,6 +288,7 @@ pub mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(sent(Order::Play), ["activate", "play"]);
+        assert_eq!(sent(Order::GiveWay), ["pause"]);
         assert_eq!(
             sent(Order::Seek {
                 position_ms: 30_000

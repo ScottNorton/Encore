@@ -19,9 +19,11 @@
 //! - [`desk`]: what all services are doing, and which one gets an order.
 //! - [`turns`]: who may play.
 //! - [`settings`]: the settings file, and everyone who has to know when it changes.
+//! - [`quota`]: how much others may write to the log.
 
 pub mod card;
 pub mod desk;
+pub mod quota;
 pub mod settings;
 pub mod turns;
 
@@ -97,6 +99,39 @@ impl Show {
     /// Of whatever does the work, such as "Soloist 2.1.0".
     pub fn version(&self, version: &str) {
         self.desk.show_version(self.seat, version);
+    }
+
+    /// Keeps a picture in memory and returns its address, for [`Track::cover`]. It stays until the
+    /// next one comes, or `None`, or the service ends.
+    ///
+    /// [`Track::cover`]: encore_common::service::Track::cover
+    pub fn cover(&self, cover: Option<Cover>) -> String {
+        self.desk.keep_cover(self.seat, cover)
+    }
+}
+
+/// A picture that a service has received itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cover {
+    /// Its type, such as "image/png".
+    pub kind: &'static str,
+    pub bytes: axum::body::Bytes,
+}
+
+impl Cover {
+    /// Nothing bigger is worth its place in memory.
+    pub const LARGEST: usize = 512 * 1024;
+
+    /// `None` if it isn't a JPEG or PNG. The dashboard gets it from the speaker, so anything else
+    /// could be a page that acts in the speaker's name.
+    pub fn new(bytes: Vec<u8>) -> Option<Cover> {
+        let kind = match bytes.as_slice() {
+            [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+            [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => "image/png",
+            _ => return None,
+        };
+        let bytes = bytes.into();
+        Some(Cover { kind, bytes }).filter(|c| c.bytes.len() <= Cover::LARGEST)
     }
 }
 
@@ -176,6 +211,7 @@ impl Quiet {
 impl Drop for Quiet {
     fn drop(&mut self) {
         self.sound.set_active(false);
+        self.show.cover(None);
         self.show.playing(std::mem::take(&mut self.after));
     }
 }

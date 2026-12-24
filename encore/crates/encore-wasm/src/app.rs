@@ -391,11 +391,12 @@ fn mini_fill(bar: &web_sys::Element, service: &Service, playing: &Playing, track
         old.as_ref() != Some(&track.cover)
     });
     if let Some(art) = dom::get_el("mini-art").filter(|_| changed) {
-        let usable = crate::pages::player::is_picture(&track.cover);
-        if usable {
-            dom::set_attr(&art, "src", &track.cover);
+        let picture = crate::pages::player::picture(&track.cover);
+        if let Some(picture) = &picture {
+            dom::set_attr(&art, "src", picture);
         }
-        dom::set_style(&art, "display", if usable { "block" } else { "none" });
+        let display = if picture.is_some() { "block" } else { "none" };
+        dom::set_style(&art, "display", display);
     }
 
     let (order, allowed) = playing.toggle();

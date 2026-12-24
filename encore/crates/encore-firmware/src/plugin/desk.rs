@@ -5,8 +5,8 @@
 
 use super::card::Card;
 use super::settings::SettingsFile;
-use super::turns::{Manners, Step, Turns};
-use super::{lock, Plug, Show, Volume};
+use super::turns::{Manners, Step, Turns, CHIME};
+use super::{lock, Cover, Plug, Show, Volume};
 use crate::audio::mixer::MixerSlot;
 use crate::group::GroupCmd;
 use crate::subsystem::{Subsystem, SubsystemContext};
@@ -88,10 +88,16 @@ struct Seat {
     version: String,
     /// Whether it runs right now, whatever its switch says about the next start.
     runs: bool,
-
     playing: Playing,
     /// When `playing` was reported.
     since: Instant,
+    /// Since when it has played without a break, by the clock of [`Desk::look`].
+    plays_since: Option<Duration>,
+    /// Whether the group counts it among what plays here.
+    in_group: bool,
+    /// The picture that it holds itself, and how many there have been.
+    cover: Option<Arc<Cover>>,
+    covers: u32,
 }
 
 impl Seat {
@@ -218,9 +224,12 @@ impl Desk {
             orders: tx,
             version: String::new(),
             runs: is_on,
-
             playing: if is_on { card.starting() } else { card.off() },
             since: Instant::now(),
+            plays_since: None,
+            in_group: false,
+            cover: None,
+            covers: 0,
         });
         now.turns.join(card.manners);
         self.update(&mut now, &config);
@@ -277,7 +286,7 @@ impl Desk {
 
     pub(super) fn show(&self, i: usize, mut playing: Playing) {
         if let Some(track) = &mut playing.track {
-            track.shorten();
+            track.tidy();
         }
         let mut now = self.now();
         // It may take a few seconds to end, but whoever has switched it off is done with it.
@@ -292,20 +301,61 @@ impl Desk {
         if expected.position_ms.abs_diff(playing.position_ms) < DRIFT_MS {
             expected.position_ms = playing.position_ms;
         }
-        let (is_news, was_playing) = (expected != playing, seat.playing.is_playing);
+        let is_news = expected != playing;
         seat.playing = playing;
         seat.since = Instant::now();
         if is_news {
             self.tell(&seat.message());
         }
-        if was_playing != seat.playing.is_playing {
-            let source = seat.card.id.to_string();
-            let _ = self.group.try_send(if was_playing {
-                GroupCmd::LocalAudioStopped { source }
+    }
+
+    /// Tells the group what plays here. Whoever had to make way doesn't, even if it takes a while
+    /// to stop.
+    fn tell_group(&self, now: &mut Now, at: Duration) {
+        let Now { seats, turns, .. } = now;
+        for (i, seat) in seats.iter_mut().enumerate() {
+            seat.plays_since = (seat.playing.is_playing).then(|| seat.plays_since.unwrap_or(at));
+            // Whatever starts here ends the music on the other speakers. A phone's notification
+            // isn't worth that.
+            let wait = if seat.playing.may_be_brief {
+                CHIME
             } else {
-                GroupCmd::LocalAudioStarted { source }
-            });
+                Duration::ZERO
+            };
+            let plays = seat.plays_since.is_some_and(|since| at >= since + wait);
+            // What counts goes on to count, even if the phone's player stops and a game goes on.
+            let plays = plays || seat.in_group && seat.playing.is_playing;
+            let plays = plays && !turns.is_leaving(i);
+            if plays == seat.in_group {
+                continue;
+            }
+            let source = seat.card.id.to_string();
+            let sent = self
+                .group
+                .try_send(match (seat.card.shared_in_group, plays) {
+                    (true, true) => GroupCmd::LocalAudioStarted { source },
+                    (true, false) => GroupCmd::LocalAudioStopped { source },
+                    (false, _) => GroupCmd::PlaysAlone(plays),
+                });
+            if sent.is_ok() {
+                seat.in_group = plays; // or it is told again the next time
+            }
         }
+    }
+
+    /// Keeps a picture in place of the last one, and returns its address.
+    pub(super) fn keep_cover(&self, i: usize, cover: Option<Cover>) -> String {
+        let seat = &mut self.now().seats[i];
+        seat.covers = seat.covers.wrapping_add(1);
+        seat.cover = cover.map(Arc::new);
+        let address = || Service::cover(seat.card.id, seat.covers);
+        seat.cover.as_ref().map(|_| address()).unwrap_or_default()
+    }
+
+    /// The picture that a service holds itself.
+    pub fn cover(&self, id: &str) -> Option<Arc<Cover>> {
+        let now = self.now();
+        now.seats[now.find(id)?].cover.clone()
     }
 
     pub(super) fn show_version(&self, i: usize, version: &str) {
@@ -481,12 +531,13 @@ impl Desk {
         let plays: Vec<_> = now.seats.iter().map(playing).collect();
         for step in now.turns.look(&plays, voice && !following, at) {
             match step {
-                Step::Pause(i) => now.seats[i].give(Order::Pause),
+                Step::Pause(i) => now.seats[i].give(Order::GiveWay),
                 Step::Resume(_) if following => {} // by now it is up to another speaker
                 Step::Resume(i) => now.seats[i].give(Order::Play),
                 Step::Silence(i, on) => now.seats[i].sound.set_paused(on),
             }
         }
+        self.tell_group(&mut now, at);
         self.check_front(&mut now);
     }
 }
@@ -504,7 +555,8 @@ fn leader_word(order: Order) -> Option<&'static str> {
         Order::Pause => Some("pause"),
         Order::Next => Some("next"),
         Order::Previous => Some("prev"),
-        Order::Seek { .. } | Order::Shuffle { .. } | Order::Repeat { .. } | Order::Retry => None,
+        Order::Seek { .. } | Order::Shuffle { .. } | Order::Repeat { .. } => None,
+        Order::Retry | Order::GiveWay => None,
     }
 }
 

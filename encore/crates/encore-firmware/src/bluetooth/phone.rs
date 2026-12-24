@@ -18,6 +18,7 @@ pub static CARD: Card = Card {
     manners: Manners::Phone,
 
     never_spoken: false,
+    shared_in_group: true,
     power: Power {
         get: |c| c.bluetooth.enabled,
         set: |c, on| c.bluetooth.enabled = on,
@@ -61,6 +62,15 @@ pub fn plays(streams: bool, says: Option<bool>, sound: &LastSound) -> bool {
     streams && (says != Some(false) || sound.is_recent())
 }
 
+/// Whether it is music for sure, and not a notification or a game: the phone says that it plays, and
+/// started to at about the same time as its sound. While it controls the music on another speaker,
+/// it says so all along, and a notification still is one.
+pub fn is_music(streams_since: Option<Instant>, says_since: Option<Instant>) -> bool {
+    const TOGETHER: Duration = Duration::from_secs(3);
+    let both = streams_since.zip(says_since);
+    both.is_some_and(|(streams, says)| streams.saturating_duration_since(says) <= TOGETHER)
+}
+
 /// What is known about the phone.
 #[derive(Default)]
 pub struct Phone {
@@ -71,6 +81,8 @@ pub struct Phone {
     /// New phones can see the speaker.
     pub is_open: bool,
     pub is_playing: bool,
+    /// See [`is_music`].
+    pub is_music: bool,
     pub codec: Option<A2dpCodec>,
     /// It takes orders and tells what it plays.
     pub has_remote: bool,
@@ -102,6 +114,7 @@ impl Phone {
         let can = self.has_remote;
         Playing {
             is_playing: self.is_playing,
+            may_be_brief: !self.is_music,
             position_ms: if knows_track { self.position_ms } else { 0 },
             can: Can {
                 play: can,
@@ -147,6 +160,17 @@ impl Phone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notification_is_no_music() {
+        let start = Instant::now();
+        let at = |s| Some(start + Duration::from_secs(s));
+        assert!(is_music(at(10), at(10)) && is_music(at(10), at(8)));
+        assert!(is_music(at(10), at(60)), "the stream was still open");
+        assert!(!is_music(at(10), None), "it is paused, or says nothing");
+        assert!(!is_music(at(60), at(10)), "its music plays somewhere else");
+        assert!(!is_music(None, at(10)));
+    }
 
     #[test]
     fn the_card_is_in_order() {

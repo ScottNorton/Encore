@@ -1266,8 +1266,10 @@ fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>
             return Some((
                 settings.mqtt_host.filter(|host| !host.trim().is_empty())?,
                 settings.mqtt_port,
-                settings.mqtt_user,
-                settings.mqtt_password,
+                settings.mqtt_user.filter(|user| !user.is_empty()),
+                settings
+                    .mqtt_password
+                    .filter(|password| !password.is_empty()),
             ));
         }
         if settings.mqtt_host.is_some() {
@@ -1318,6 +1320,21 @@ mod tests {
 
         content.push_str("\n[mqtt]\nhost = \"legacy.example\"\n");
         assert_eq!(parse_ha_config(&content).unwrap().0, "broker.example");
+    }
+
+    #[test]
+    fn an_empty_mqtt_login_counts_as_none() {
+        let content = r#"
+[homeassistant]
+enabled = true
+mqtt_host = "broker.example"
+mqtt_user = ""
+mqtt_password = ""
+"#;
+        assert_eq!(
+            parse_ha_config(content),
+            Some(("broker.example".into(), None, None, None))
+        );
     }
 
     #[test]

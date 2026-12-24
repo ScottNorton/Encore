@@ -1,0 +1,32 @@
+[package]
+name = "encore-link"
+description = "Encrypted connection from the Encore app to a speaker it remembers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+encore-common.workspace = true
+base64.workspace = true
+bytes = "1"
+futures.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+x509-parser.workspace = true
+tokio-rustls.workspace = true
+# No TLS features: the socket runs over the same checked connection as everything else.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+axum.workspace = true
+rcgen.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

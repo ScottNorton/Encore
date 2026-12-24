@@ -65,30 +65,15 @@ enum Progress {
 // ── Requests ──
 
 async fn call(path: &str, body: Option<serde_json::Value>, limit: i32) -> Result<String, String> {
-    let unreachable = |_: JsValue| UNREACHABLE.to_string();
-    let options = web_sys::RequestInit::new();
-    let abort = web_sys::AbortController::new().map_err(unreachable)?;
-    options.set_signal(Some(&abort.signal()));
-    dom::set_timeout(move || abort.abort(), limit);
-    if let Some(body) = body {
-        let headers = web_sys::Headers::new().map_err(unreachable)?;
-        headers
-            .set("Content-Type", "application/json")
-            .map_err(unreachable)?;
-        options.set_method("POST");
-        options.set_headers(&headers);
-        options.set_body(&JsValue::from_str(&body.to_string()));
-    }
-    let url = format!("{}/api/ssh{}", dom::api_origin(), path);
-    let request = web_sys::Request::new_with_str_and_init(&url, &options).map_err(unreachable)?;
-    let answer = JsFuture::from(dom::window().fetch_with_request(&request)).await;
-    let answer: web_sys::Response = answer.map_err(unreachable)?.unchecked_into();
-    let text = JsFuture::from(answer.text().map_err(unreachable)?).await;
-    let text = text.map_err(unreachable)?.as_string().unwrap_or_default();
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let path = format!("/api/ssh{path}");
+    let answer = crate::link::request_within(limit, method, &path, body.map(|b| b.to_string()))
+        .await
+        .map_err(|_| UNREACHABLE.to_string())?;
     if answer.ok() {
-        return Ok(text);
+        return Ok(answer.body);
     }
-    Err(field(&text, "error").unwrap_or_else(|| format!("Error {}", answer.status())))
+    Err(field(&answer.body, "error").unwrap_or_else(|| format!("Error {}", answer.status)))
 }
 
 fn field(json: &str, name: &str) -> Option<String> {
@@ -388,13 +373,32 @@ pub fn card(container: &Element) {
     });
 }
 
+const WARNING: &str = "ssh-warning";
+
 /// A warning on the start page while the default password still works.
 pub fn warning(container: &Element) {
     let place = dom::create_div();
+    place.set_id(WARNING);
     dom::append(container, &place);
+    fill_warning(place);
+}
+
+/// Asks again after a reconnect, because the speaker may not have answered before.
+pub fn refresh_warning() {
+    if let Some(place) = dom::get_el(WARNING) {
+        fill_warning(place);
+    }
+}
+
+fn fill_warning(place: Element) {
     spawn_local(async move {
-        let shared = |s: Status| s.access == Some(Access::Shared);
-        if !status().await.is_some_and(shared) {
+        let Some(access) = status().await.and_then(|s| s.access) else {
+            return;
+        };
+        dom::clear(&place);
+        if access != Access::Shared {
+            let _ = place.remove_attribute("class");
+            let _ = place.remove_attribute("style");
             return;
         }
         dom::set_class(&place, "card flex justify-between items-center");

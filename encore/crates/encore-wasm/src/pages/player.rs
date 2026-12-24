@@ -235,18 +235,46 @@ fn show_words(title: &str, artist: &str, album: &str, explicit: bool, link: &str
     }
 }
 
-/// Where to load a cover from. It is on the web or on the speaker, or comes along in the message
-/// itself. `None` if it is anything else.
-pub fn picture(address: &str) -> Option<String> {
-    picture_from(address, dom::api_origin)
+/// Where a cover is.
+#[derive(Debug, PartialEq)]
+enum Cover {
+    /// Anybody can load it: from the web, or it comes along in the message itself.
+    Anywhere,
+    OnSpeaker,
 }
 
-fn picture_from(address: &str, speaker: impl FnOnce() -> String) -> Option<String> {
+/// `None` if there is none, or something that is no picture.
+fn cover(address: &str) -> Option<Cover> {
     if address.starts_with("/api/services/") {
-        return Some(speaker() + address);
+        return Some(Cover::OnSpeaker);
     }
     let usable = address.starts_with("https://") || address.starts_with("data:image/");
-    usable.then(|| address.to_string())
+    usable.then_some(Cover::Anywhere)
+}
+
+/// Shows a cover in `img`. False if there is none.
+pub fn set_picture(img: &web_sys::Element, address: &str) -> bool {
+    let cover = cover(address);
+    // Says what `img` is meant to show, for a picture that arrives late.
+    dom::set_attr(img, "data-cover", address);
+    if cover == Some(Cover::Anywhere) {
+        dom::set_attr(img, "src", address);
+        return true;
+    }
+    let _ = img.remove_attribute("src");
+    if cover.is_none() {
+        return false;
+    }
+    let (img, address) = (img.clone(), address.to_string());
+    wasm_bindgen_futures::spawn_local(async move {
+        let picture = crate::link::picture(&address).await;
+        if img.get_attribute("data-cover").as_ref() == Some(&address) {
+            if let Some(picture) = picture {
+                dom::set_attr(&img, "src", &picture);
+            }
+        }
+    });
+    true
 }
 
 fn show_cover(address: &str, what: &str, link: &str) {
@@ -258,15 +286,11 @@ fn show_cover(address: &str, what: &str, link: &str) {
         return;
     }
     COVER.set(address.to_string());
-    let picture = picture(address);
-    if let Some(img) = dom::get_el("ovation-art-img") {
+    let is_shown = dom::get_el("ovation-art-img").is_some_and(|img| {
         dom::set_attr(&img, "alt", &format!("Cover of {what}"));
-        match &picture {
-            Some(picture) => dom::set_attr(&img, "src", picture),
-            None => drop(img.remove_attribute("src")),
-        }
-    }
-    dom::show("ovation-art", picture.is_some());
+        set_picture(&img, address)
+    });
+    dom::show("ovation-art", is_shown);
 }
 
 fn show_buttons(buttons: Drawn) {
@@ -394,16 +418,14 @@ mod tests {
 
     #[test]
     fn covers_are_pictures_and_nothing_else() {
-        let picture = |address| picture_from(address, || "https://speaker".into());
         for here in ["https://example.com/a.jpg", "data:image/png;base64,AA=="] {
-            assert_eq!(picture(here).as_deref(), Some(here));
+            assert_eq!(cover(here), Some(Cover::Anywhere));
         }
-        let on_speaker = picture("/api/services/radio/cover?3");
-        let whole = "https://speaker/api/services/radio/cover?3";
-        assert_eq!(on_speaker.as_deref(), Some(whole));
+        let on_speaker = cover("/api/services/radio/cover?3");
+        assert_eq!(on_speaker, Some(Cover::OnSpeaker));
         let odd = ["", "javascript:alert(1)", "data:text/html,x", "http://a/b"];
         for odd in odd.into_iter().chain(["/ca.crt", "//example.com/a.jpg"]) {
-            assert_eq!(picture(odd), None, "{odd}");
+            assert_eq!(cover(odd), None, "{odd}");
         }
     }
 }

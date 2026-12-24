@@ -12,8 +12,8 @@ the effort to port Linux 6.1 LTS to the Marvell BG2CDP (88DE3006) SoC.
 
 **What we gain:**
 - Modern kernel security (ASLR, stack protector, seccomp)
-- Working iptables/nftables (stock kernel is too old for Encore's firewall needs)
-- conntrack support (currently unavailable — stock lacks the module)
+- nftables, and the `conntrack` match for iptables (the stock kernel lacks that module, so Encore's
+  firewall uses the older `state` match, which works)
 - kexec support (enables kernel self-updates without reflashing)
 - Modern driver framework (DT-based, upstream I2C/GPIO/WDT drivers)
 - SMP with HOTPLUG_CPU (stock has SMP but no hotplug — blocks kexec)
@@ -220,9 +220,8 @@ Physical Address    Size        Description
 0x12000000          0x0D600000  SHM region 1 (214 MB) — Marvell inter-processor shared memory
 0x1F600000          0x00900000  SHM region 2 (9 MB) — Marvell inter-processor shared memory
 
-Linux sees 248 MB (MemTotal: 253952 kB). The remaining ~223 MB is consumed by the
-two SHM regions (214 + 9 MB) reserved by the Galois SHM driver for AMP/fusion IPC.
-The 6.1 kernel does not use SHM and can reclaim this memory.
+A speaker running Encore reports 451 MB to Linux (MemTotal: 462308 kB, measured in December 2026). An earlier version of this page gave 248 MB (MemTotal: 253952 kB).
+The source of that number isn't known.
 
 MMIO Regions (from /proc/iomem):
 0xF7AB0000          0x200       mmc1 (SDHCI)
@@ -502,7 +501,7 @@ infinite `cpu_relax()` loop with IRQs disabled. No HOTPLUG_CPU needed.
 4. `kexec -l /lsync/kexec/zImage-dtb` loads the new kernel via /dev/kexec ioctl
 5. `kexec -e` executes: `machine_shutdown()` → `machine_kexec()` → custom 6.1 kernel boots
 
-**Critical implementation details:** See `docs/kexec-method.md` for the full technical
+**Critical implementation details:** See [kexec-method.md](kexec-method.md) for the full technical
 reference. Key insight: identity mapping must use Normal WB-WA memory type (section
 descriptor 0x40E, not 0x402) because Cortex-A7 cannot fetch instructions from Strongly
 Ordered memory under TEX remap. Our custom `machine_kexec()` uses `setup_mm_for_reboot()`

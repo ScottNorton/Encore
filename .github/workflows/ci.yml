@@ -31,17 +31,17 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly-2025-12-07
           targets: armv7-unknown-linux-musleabihf, wasm32-unknown-unknown
           components: clippy, rustfmt
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -63,10 +63,10 @@ jobs:
     # installs them and runs clippy on the app, so a dependency update that breaks
     # the desktop build fails CI instead of reaching main.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly-2025-12-07
           components: clippy
@@ -78,7 +78,7 @@ jobs:
             libayatana-appindicator3-dev librsvg2-dev
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -99,22 +99,22 @@ jobs:
     name: Build ARM binary
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly-2025-12-07
           targets: armv7-unknown-linux-musleabihf, wasm32-unknown-unknown
 
       - name: Cache cargo tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin
           key: ${{ runner.os }}-cargo-tools-zigbuild-wasm-pack-1
 
       - name: Install zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.13.0
 
@@ -124,7 +124,7 @@ jobs:
           command -v wasm-pack || cargo install wasm-pack
 
       - name: Cache cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -140,7 +140,7 @@ jobs:
         run: ls -lh build/encore
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: encore-arm
           path: build/encore
@@ -150,10 +150,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download Encore binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: encore-arm
           path: build
@@ -163,7 +163,7 @@ jobs:
 
       - name: Cache stock firmware image
         id: cache-stock
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: firmware/83_IMAGE_stock
           key: stock-firmware-83-image-b2e12178
@@ -200,7 +200,7 @@ jobs:
     name: Verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The history check needs every commit, not just the latest.
           fetch-depth: 0
@@ -211,16 +211,18 @@ jobs:
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
-    # Informational for now: surfaces RUSTSEC advisories in the logs without
-    # blocking PRs. Promote to a required check once the advisory allow-list is
-    # tuned. Uses stable Rust — cargo-audit only reads Cargo.lock, it does not
-    # build the project, so the pinned nightly is not needed here.
-    continue-on-error: true
+    # Fails when a crate in Cargo.lock has a known vulnerability. Update the crate,
+    # or if Encore can't reach the bug, add the advisory and the reason to
+    # encore/.cargo/audit.toml. Uses stable Rust — cargo-audit only reads
+    # Cargo.lock, it does not build the project, so the pinned nightly is not
+    # needed here.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked

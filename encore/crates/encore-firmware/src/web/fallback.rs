@@ -110,9 +110,9 @@ pub fn load_build_pair(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Check that `key_pem` is the private key for the first certificate in
-/// `cert_pem`. rustls does not make this check when a certificate is
-/// installed, so without it a mismatched pair would start up fine and then
-/// fail every handshake.
+/// `cert_pem`. rustls 0.23 also refuses a mismatched pair when a certificate is
+/// installed; older versions accepted it and then failed every handshake. This
+/// check does not depend on that, and gives [`choose`] a clearer reason to log.
 ///
 /// The key's public bytes must appear in the certificate. A key rcgen cannot
 /// read (for example the older SEC1 or PKCS#1 layouts) gets no verdict instead
@@ -201,7 +201,8 @@ fn subject_alt_names(hostname: &str, local_ips: &[IpAddr]) -> Vec<SanType> {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use tokio_rustls::rustls::ServerConfig;
+    use std::sync::Arc;
+    use tokio_rustls::rustls::{crypto::ring, ServerConfig};
 
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -240,9 +241,12 @@ mod tests {
         let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
             .context("parse key")?
             .context("no private key in PEM")?;
-        Ok(ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?)
+        Ok(
+            ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)?,
+        )
     }
 
     /// DER encoding of a dNSName entry in subjectAltName: context tag 2, length, name.
@@ -367,12 +371,12 @@ mod tests {
     }
 
     #[test]
-    fn rustls_alone_accepts_a_mismatched_pair() {
-        // Documents why check_pair exists: this rustls version installs a key
-        // that does not belong to the certificate without complaint.
+    fn rustls_alone_rejects_a_mismatched_pair() {
+        // rustls 0.22 installed a key that does not belong to the certificate
+        // without complaint. 0.23 refuses it, as a second layer behind check_pair.
         let (cert_a, _) = ephemeral_self_signed("encore.local", &[]).unwrap();
         let (_, key_b) = ephemeral_self_signed("encore.local", &[]).unwrap();
-        assert!(rustls_builder(cert_a.as_bytes(), key_b.as_bytes()).is_ok());
+        assert!(rustls_builder(cert_a.as_bytes(), key_b.as_bytes()).is_err());
     }
 
     #[test]

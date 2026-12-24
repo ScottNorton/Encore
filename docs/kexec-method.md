@@ -347,6 +347,9 @@ operations, disables the MMU itself, and jumps directly.
 
 ## Build Instructions
 
+The vendor kernel tree and the kexec module sources are not in this repository, so the build
+only works if you have them. See [kernel-porting.md](kernel-porting.md#key-files).
+
 ### Prerequisites (WSL Ubuntu)
 ```bash
 sudo apt install gcc-arm-linux-gnueabihf make bc flex bison

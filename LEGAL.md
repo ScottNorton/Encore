@@ -106,11 +106,12 @@ and contact information.
 ## GPL Components and Source Availability
 
 Encore's own code is GPL-3.0-or-later, and its source is this repository. The repository
-also carries one set of compiled files that are not Encore's own code:
+also carries these compiled files that are not Encore's own code:
 
 | Files | License | What they are |
 |-------|---------|---------------|
 | `rootfs/usr/lib/usbgadget/udc-core.ko`, `mv_udc.ko`, `libcomposite.ko`, `g_ether.ko` | GPL-2.0 (Linux kernel) | The USB network gadget modules, built from the Invoke's vendor kernel with patches from this repository |
+| `encore/crates/encore-app/gen/android/gradle/wrapper/gradle-wrapper.jar` | Apache-2.0 | The [Gradle](https://github.com/gradle/gradle) wrapper. It downloads Gradle when you build the Android app and isn't part of the firmware |
 
 **Source for the USB gadget modules.**
 

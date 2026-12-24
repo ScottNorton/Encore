@@ -1,12 +1,12 @@
 #!/bin/bash
-# scripts/build_embedded_initramfs.sh — Build kernel with embedded initramfs
+# scripts/build/build_embedded_initramfs.sh — Build kernel with embedded initramfs
 #
 # Creates a minimal initramfs and embeds it directly in the kernel via
 # CONFIG_INITRAMFS_SOURCE. This eliminates the --initrd kexec parameter.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 BUSYBOX="$REPO_ROOT/tools/busybox-1.36.1/busybox"
 TINY="$REPO_ROOT/firmware/initramfs_tiny"

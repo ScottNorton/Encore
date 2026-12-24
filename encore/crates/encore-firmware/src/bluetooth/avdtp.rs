@@ -813,7 +813,7 @@ mod tests {
             (A2dpCodec::AptxHd, APTX_HD_CAPS.as_slice()),
         ] {
             let mut caps = vec![CAP_MEDIA_CODEC, (specific.len() + 2) as u8, 0, CODEC_VENDOR];
-            caps.extend_from_slice(&specific);
+            caps.extend_from_slice(specific);
             assert_eq!(configured_sample_rate(codec, &caps), None);
             caps[10] = 0x22;
             assert_eq!(configured_sample_rate(codec, &caps), Some(44_100));

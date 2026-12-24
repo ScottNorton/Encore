@@ -140,9 +140,12 @@ pub mod tests {
     #[test]
     fn a_damaged_file_only_makes_way_for_something_important() {
         let file = Scratch::new("damaged");
-        std::fs::write(&file.0.path, "name = [").unwrap();
-        assert!(file.0.change(|c| c.spotify.enabled = false).is_err());
-        assert_eq!(std::fs::read_to_string(&file.0.path).unwrap(), "name = [");
+        let damaged = "[network]\nwifi_password = secret";
+        std::fs::write(&file.0.path, damaged).unwrap();
+        let refused = file.0.change(|c| c.spotify.enabled = false).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&file.0.path).unwrap(), damaged);
+        let why = format!("{refused:#}");
+        assert!(why.contains("line 2") && !why.contains("secret"), "{why}");
         file.0
             .replace(|c| c.device.name = "Kitchen".into())
             .unwrap();

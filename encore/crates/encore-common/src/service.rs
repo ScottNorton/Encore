@@ -163,6 +163,20 @@ pub struct Track {
     pub is_explicit: bool,
 }
 
+impl Track {
+    /// Limits what comes from outside, so that nobody can fill the memory with it.
+    pub fn shorten(&mut self) {
+        for name in [&mut self.title, &mut self.artist, &mut self.album] {
+            name.truncate(name.floor_char_boundary(300));
+        }
+        for address in [&mut self.cover, &mut self.link] {
+            if address.len() > 2_000 {
+                address.clear(); // half of it would lead nowhere
+            }
+        }
+    }
+}
+
 #[derive(
     Archive,
     Serialize,
@@ -305,6 +319,21 @@ mod tests {
 
     fn read<T: serde::de::DeserializeOwned>(json: &str) -> T {
         serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"))
+    }
+
+    #[test]
+    fn long_names_are_cut_between_letters() {
+        let mut track = Track {
+            title: "\u{e4}".repeat(200),
+            artist: "Short".into(),
+            cover: "https://example.com/".repeat(200),
+            link: "https://example.com/a".into(),
+            ..Default::default()
+        };
+        track.shorten();
+        assert_eq!(track.title, "\u{e4}".repeat(150));
+        assert_eq!((&*track.artist, &*track.cover), ("Short", ""));
+        assert_eq!(track.link, "https://example.com/a");
     }
 
     #[test]

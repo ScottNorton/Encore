@@ -255,7 +255,10 @@ impl Desk {
         }
     }
 
-    pub(super) fn show(&self, i: usize, playing: Playing) {
+    pub(super) fn show(&self, i: usize, mut playing: Playing) {
+        if let Some(track) = &mut playing.track {
+            track.shorten();
+        }
         let mut now = self.now();
         // It may take a few seconds to end, but whoever has switched it off is done with it.
         if now.seats[i].runs {
@@ -381,15 +384,14 @@ impl Desk {
             return false;
         };
         match from {
-            // It has already been passed on once.
-            Asker::Follower => {}
-            // Nobody here knows whether what plays over there may be controlled by voice.
-            Asker::HomeAssistant if (self.spoken)() => {
-                info!("Ignored a command that was spoken, because another speaker leads");
-            }
-            Asker::HomeAssistant | Asker::Person => {
+            Asker::Person => {
                 let _ = self.group.try_send(GroupCmd::AskLeader(word));
             }
+            // It has already been passed on once.
+            Asker::Follower => {}
+            // It tells all speakers, so the leader knows. If that heard the same from here as well,
+            // it couldn't tell whether someone has spoken, and would do it twice.
+            Asker::HomeAssistant => {}
         }
         true
     }

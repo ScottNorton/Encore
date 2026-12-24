@@ -534,12 +534,18 @@ impl EncoreConfigFile {
     /// Load config from TOML file, or return defaults if file doesn't exist
     #[cfg(feature = "toml")]
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&content)?)
-        } else {
-            Ok(Self::default())
-        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        // Only the line number: toml's own message quotes the line, which may hold a
+        // password, and callers log this error.
+        toml::from_str(&content).map_err(|e| {
+            let start = e.span().map_or(0, |s| s.start);
+            let line = 1 + content.bytes().take(start).filter(|b| *b == b'\n').count();
+            anyhow::anyhow!("not a valid config, look at line {line}")
+        })
     }
 
     /// Save config to TOML file.

@@ -355,7 +355,7 @@ fn a_follower_leaves_the_music_to_its_leader() {
     room.group.try_recv().unwrap();
     room.following.send(true).unwrap();
     room.desk.press(Asker::Person);
-    room.desk.order(None, Order::Next, Asker::HomeAssistant);
+    room.desk.order(None, Order::Next, Asker::Person);
     room.desk.order(Some("stream"), Order::Pause, Asker::Person);
     let words = std::iter::from_fn(|| match room.group.try_recv() {
         Ok(GroupCmd::AskLeader(word)) => Some(word),
@@ -385,21 +385,29 @@ fn a_follower_leaves_the_music_to_its_leader() {
 }
 
 #[test]
-fn nothing_that_was_spoken_is_passed_on_to_a_leader() {
-    let mut room = Room::with("spoken-group", || true);
-    let _stream = room.desk.join(&STREAM, MixerSlot::new());
-    let _phone = room.desk.join(&PHONE, MixerSlot::new());
+fn home_assistant_tells_the_leader_itself() {
+    // Or a command that was spoken to the leader would come back to it as an order of a follower.
+    let mut room = Room::new("ha-group");
+    let mut stream = room.desk.join(&STREAM, MixerSlot::new());
     room.following.send(true).unwrap();
     room.desk.order(None, Order::Next, Asker::HomeAssistant);
     room.desk
-        .order(Some("phone"), Order::Next, Asker::HomeAssistant);
+        .order(Some("stream"), Order::Next, Asker::HomeAssistant);
     room.desk.press(Asker::HomeAssistant);
-    assert!(
-        room.group.try_recv().is_err(),
-        "nobody knows what plays there"
-    );
+    assert!(room.group.try_recv().is_err());
+    assert_eq!(orders(&mut stream), []);
     room.desk.press(Asker::Person);
     assert!(room.group.try_recv().is_ok());
+}
+
+#[test]
+fn nobody_can_fill_the_memory_with_names() {
+    let mut room = Room::new("long");
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    room.news();
+    phone.show.playing(plays(&"la".repeat(500_000)));
+    let news = serde_json::to_string(&room.news()).unwrap();
+    assert!(news.len() < 5_000, "{}", news.len());
 }
 
 #[test]

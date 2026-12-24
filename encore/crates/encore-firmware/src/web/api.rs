@@ -686,9 +686,9 @@ pub async fn factory_reset_handler(
     let _ = std::fs::remove_dir_all(crate::spotify::FOLDER);
     let _ = remove_private(crate::sendspin::KEY.as_ref());
     // The last owner's Home Assistant must not hear the next one.
-    if let Err(e) = state.services.voice_key.forget() {
-        warn!("Factory reset: could not delete the key of the voice assistant: {e}");
-        let why = json!({ "error": "Could not delete the voice key, try again" });
+    if let Err(e) = state.services.voice_access.forget() {
+        warn!("Factory reset: could not delete who may use the voice assistant: {e}");
+        let why = json!({ "error": "Could not reset the voice assistant, try again" });
         return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
     }
     state.services.settings.erase();

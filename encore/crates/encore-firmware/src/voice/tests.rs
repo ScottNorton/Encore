@@ -31,7 +31,7 @@ pub struct Speaker {
     pub draws: Arc<AtomicBool>,
     pub top: Top,
     pub port: Arc<Mutex<Option<u16>>>,
-    pub key: watch::Sender<Option<Key>>,
+    pub allowed: watch::Sender<Allowed>,
     _stop: broadcast::Sender<()>,
 }
 
@@ -72,7 +72,10 @@ impl Speaker {
                 announce: Arc::new(move |shown| *lock(&announced) = shown.map(|(_, port)| port)),
             }
         };
-        let key = watch::Sender::new(Some(Key::random().unwrap()));
+        let allowed = watch::Sender::new(Allowed {
+            key: Some(Key::random().unwrap()),
+            address: Some(Ipv4Addr::LOCALHOST),
+        });
         let parts = Parts {
             microphone: microphone.clone(),
             muted: muted.clone(),
@@ -82,7 +85,7 @@ impl Speaker {
                 mac: || Some(MAC.into()),
             })),
             wyoming: way(Arc::new(Wyoming)),
-            key: key.subscribe(),
+            allowed: allowed.subscribe(),
         };
         let plug = room.desk.join(&CARD, sound.clone());
         let mut runner = plug.runner(|plug| Voice::new(plug, &room.file.0, parts));
@@ -113,7 +116,7 @@ impl Speaker {
             draws,
             top,
             port,
-            key,
+            allowed,
             _stop: stop,
         }
     }
@@ -166,6 +169,13 @@ impl Speaker {
             _ => None,
         });
         prompt.unwrap().title
+    }
+
+    /// Somebody has pressed the button for this address, and for no other one.
+    pub fn confirm(&self, address: Option<&str>) {
+        let address = address.map(|text| text.parse().unwrap());
+        self.allowed
+            .send_modify(|allowed| allowed.address = address);
     }
 
     pub fn change(&self, key: &str, value: SettingValue) {
@@ -300,12 +310,96 @@ async fn nothing_is_open_without_an_address() {
     assert_eq!(off.shown(), "Voice assistant is off");
 }
 
+/// Every way to change the settings, as somebody would use it who isn't at the speaker.
+#[tokio::test]
+async fn settings_alone_open_nothing() {
+    let theirs = |config: &mut EncoreConfigFile, section: &str| {
+        let voice =
+            json!({ "enabled": true, "protocol": "wyoming", "port": 0, "allowed_ip": "127.0.0.1" });
+        let mut new: EncoreConfigFile = serde_json::from_value(json!({ section: voice })).unwrap();
+        new.keep_voice(config.voice_section.as_ref());
+        *config = new;
+    };
+    let on_the_page = |speaker: &Speaker| {
+        for (key, value) in [("protocol", "wyoming"), ("allowed_ip", "127.0.0.1")] {
+            speaker.change(key, SettingValue::Choice(value.into()));
+        }
+        speaker.change(Change::POWER, SettingValue::Switch(true));
+    };
+    let ways: [&dyn Fn(&Speaker); 4] = [
+        &on_the_page,
+        &|speaker| (speaker.room.file.0.replace(|c| theirs(c, "voice"))).unwrap(),
+        &|speaker| (speaker.room.file.0.replace(|c| theirs(c, "wyoming"))).unwrap(),
+        &|speaker| (speaker.room.file.0.change(|c| theirs(c, "voice"))).unwrap(),
+    ];
+    for (i, way) in ways.into_iter().enumerate() {
+        // Nobody has ever used voice here, or it is another address that may listen.
+        for confirmed in [None, Some("192.168.1.10")] {
+            let speaker = Speaker::with(&format!("theirs-{i}"), |c| {
+                // The old section doesn't know the choice, so it can't switch away from ESPHome.
+                if i != 2 {
+                    c.voice_mut().protocol = VoiceConfig::ESPHOME.into();
+                }
+            });
+            speaker.confirm(confirmed);
+            way(&speaker);
+            eventually("a hint", || speaker.shown() == "One more step").await;
+            sleep(Duration::from_millis(50)).await;
+            assert!(lock(&speaker.port).is_none(), "{i} {confirmed:?}");
+            assert!(!speaker.microphone.is_needed());
+            speaker.confirm(Some("127.0.0.1"));
+            speaker.armed().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_address_ends_the_connection_until_it_is_confirmed() {
+    let speaker = Speaker::new("another");
+    let mut client = speaker.armed().await;
+    // The same address again changes nothing.
+    speaker.confirm(Some("127.0.0.1"));
+    speaker.change("allowed_ip", SettingValue::Choice("192.0.2.1".into()));
+    while client.next().await.is_some() {}
+    eventually("closed", || speaker.shown() == "One more step").await;
+    assert!(lock(&speaker.port).is_none() && !speaker.microphone.is_needed());
+
+    // The one that was confirmed is still the right one.
+    speaker.change("allowed_ip", SettingValue::Choice("127.0.0.1".into()));
+    let mut client = speaker.armed().await;
+    // A factory reset, or a new key.
+    speaker.confirm(None);
+    while client.next().await.is_some() {}
+    eventually("closed", || lock(&speaker.port).is_none()).await;
+}
+
+#[test]
+fn the_card_asks_for_a_confirmation_only_if_it_helps() {
+    let asks = |protocol: &str, address: &str| {
+        let mut config = EncoreConfigFile::default();
+        config.voice_mut().protocol = protocol.into();
+        config.voice_mut().allowed_ip = address.into();
+        let settings = CARD.describe(&config).settings.into_iter();
+        let mut settings = settings.map(|setting| setting.control);
+        settings.find_map(|control| match control {
+            encore_common::service::Control::Confirm { address } => Some(address),
+            _ => None,
+        })
+    };
+    let home = Some("192.168.1.10".to_string());
+    assert_eq!(asks(VoiceConfig::WYOMING, " 192.168.1.10 "), home);
+    assert_eq!(asks(VoiceConfig::WYOMING, ""), None);
+    assert_eq!(asks(VoiceConfig::WYOMING, "home.local"), None);
+    assert_eq!(asks(VoiceConfig::ESPHOME, "192.168.1.10"), None);
+}
+
 #[tokio::test]
 async fn others_get_no_answer() {
     let speaker = Speaker::with("others", |c| {
         c.voice_mut().enabled = true;
         c.voice_mut().allowed_ip = "192.0.2.1".into();
     });
+    speaker.confirm(Some("192.0.2.1"));
     let mut client = speaker.connect().await;
     let describe = WyomingEvent::new("describe", json!({}));
     write_event(&mut client.write, &describe).await.ok();

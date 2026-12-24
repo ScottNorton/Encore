@@ -38,7 +38,7 @@ async fn knock(speaker: &Speaker) -> TcpStream {
 }
 
 fn key(speaker: &Speaker) -> [u8; 32] {
-    *speaker.key.borrow().as_ref().unwrap().bytes()
+    *speaker.allowed.borrow().key.as_ref().unwrap().bytes()
 }
 
 /// Connects, and does what Home Assistant does until it talks.
@@ -162,7 +162,7 @@ impl Client {
 async fn nothing_is_open_without_a_key_or_with_an_address_nobody_can_read() {
     let speaker = speaker("closed");
     let mut client = arrive(&speaker).await;
-    speaker.key.send_replace(None);
+    speaker.allowed.send_modify(|allowed| allowed.key = None);
     while client.next().await.is_some() {}
     eventually("closed", || lock(&speaker.port).is_none()).await;
     assert_eq!(speaker.shown(), "One more step");
@@ -183,7 +183,8 @@ async fn nothing_is_open_without_a_key_or_with_an_address_nobody_can_read() {
 
 /// Gives the speaker this key.
 fn key_of(bytes: [u8; 32], speaker: &Speaker) -> [u8; 32] {
-    speaker.key.send_replace(Key::from_file(&bytes));
+    let key = Key::from_file(&bytes);
+    speaker.allowed.send_modify(|allowed| allowed.key = key);
     bytes
 }
 
@@ -558,6 +559,8 @@ async fn a_timer_rings_also_after_an_answer() {
 #[tokio::test]
 async fn only_one_way_is_open_at_a_time() {
     let speaker = speaker("choice");
+    // With a key, it doesn't matter which address was confirmed.
+    speaker.confirm(None);
     let mut client = armed(&speaker).await;
     let wyoming = Value::Choice(VoiceConfig::WYOMING.into());
     speaker.change("protocol", wyoming);
@@ -566,6 +569,9 @@ async fn only_one_way_is_open_at_a_time() {
     eventually("closed", || lock(&speaker.port).is_none()).await;
     assert!(!speaker.microphone.is_needed());
     speaker.change("allowed_ip", Value::Choice("127.0.0.1".into()));
+    sleep(Duration::from_millis(50)).await;
+    assert!(lock(&speaker.port).is_none(), "nobody has confirmed it");
+    speaker.confirm(Some("127.0.0.1"));
     eventually("open", || lock(&speaker.port).is_some()).await;
     let esphome = Value::Choice(VoiceConfig::ESPHOME.into());
     speaker.change("protocol", esphome);
@@ -583,7 +589,7 @@ async fn interop_with_the_library_of_home_assistant() {
     let _heard = play(&speaker.sound);
     let files = vec![("/answer", wav(300, true)), ("/chime", wav(100, false))];
     let (web, _asked) = serve(files).await;
-    let key = speaker.key.borrow().as_ref().unwrap().text();
+    let key = speaker.allowed.borrow().key.as_ref().unwrap().text();
     let microphone = speaker.microphone.clone();
     eventually("open", || lock(&speaker.port).is_some()).await;
     let port = lock(&speaker.port).unwrap();

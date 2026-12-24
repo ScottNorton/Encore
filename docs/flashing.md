@@ -157,8 +157,9 @@ Your settings stay. After the update:
 4. **Set a password for SSH** under **Settings > System > About**. Until you do, the old one that every
    speaker had still works. After the full update and a restart, your SSH client warns once that the
    speaker's key has changed. See [SSH access](troubleshooting.md#ssh-access).
-5. **If you use voice,** enter the IP address of your Home Assistant under **Settings > Services**. The
-   voice port stays closed without it. You can also switch to ESPHome there, which is encrypted. See [Voice Assistant](voice-assistant.md).
+5. **If you use voice,** enter the IP address of your Home Assistant under **Settings > Services**, and
+   confirm it there with the Bluetooth button on the speaker. The voice port stays closed until then. You
+   can also switch to ESPHome there, which is encrypted. See [Voice Assistant](voice-assistant.md).
 
 Music Assistant is new, and off until you [switch it on](sendspin.md).
 

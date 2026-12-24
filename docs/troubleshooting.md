@@ -349,7 +349,7 @@ The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.)
 
 The simplest way is **Settings > System > Reboot > Factory Reset** in the dashboard. It clears
 the settings, the WiFi network, your Spotify login, the paired phones, the keys for Music
-Assistant and the voice assistant, the HTTPS certificate and all logs, and the speaker comes back in
+Assistant and the voice assistant, the address that may use it without a key, the HTTPS certificate and all logs, and the speaker comes back in
 setup mode. Your SSH password stays. To remove it too, for example before giving the speaker away, use **Close SSH**
 above **Factory Reset** first and confirm with the Bluetooth button. SSH is then closed until a new
 password is set. A speaker still on the old shared password is closed by the reset.
@@ -378,7 +378,7 @@ mode and present the setup wizard when you connect to the `Invoke-XXXX` access p
 ssh root@encore.local
 
 # Clear Encore config, and forget all paired phones
-rm -f /lsync/encore/bt_* /lsync/encore/sendspin_key /lsync/encore/esphome_key /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/config.toml.tmp /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+rm -f /lsync/encore/bt_* /lsync/encore/sendspin_key /lsync/encore/esphome_key /lsync/encore/wyoming_address /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/config.toml.tmp /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
 rm -rf /lsync/encore/spotify /lsync/encore/tls /lsync/usbg_*.log /lsync/encore/crashes /lsync/encore/encore.log* /lsync/encore/panic.log /lsync/data1/logs
 
 # Clear saved WiFi networks from wpa_supplicant

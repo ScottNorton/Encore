@@ -7,7 +7,7 @@
 use super::assistant;
 use crate::components::{logo, section_header, toast};
 use crate::dom;
-use crate::press::{confirm_with_button, message_line, say};
+use crate::press::{confirm_with_button, message_line, say, Wish};
 use crate::services::{self, change};
 use encore_common::config::parse_client_ip;
 use encore_common::service::{Change, Control, Service, Setting, Value};
@@ -231,6 +231,7 @@ fn row(setting: &Setting, service: &str) -> web_sys::Element {
                 field
             }
             Control::Key => key(),
+            Control::Confirm { address } => confirm(address),
             Control::Unknown => {
                 let text = "Update this app to change it";
                 dom::el("span", "text-muted text-sm", Some(text))
@@ -243,8 +244,44 @@ fn row(setting: &Setting, service: &str) -> web_sys::Element {
 /// Asks the speaker for a new key, and shows it. It isn't kept anywhere, so once this page is closed,
 /// nobody can see it any more.
 fn key() -> web_sys::Element {
+    at_the_speaker(
+        "Make a new key",
+        || Wish {
+            api: "/api/voice/key",
+            path: "",
+            body: serde_json::json!({}),
+            why: "to make a new key".into(),
+        },
+        "Enter this in Home Assistant now. It won't be shown again.",
+    )
+}
+
+/// Asks the speaker to let this address listen. What is confirmed is what is shown here, whatever
+/// somebody else does with the settings in the meantime.
+fn confirm(address: &str) -> web_sys::Element {
+    let what = format!("Let {address} listen");
+    let why = format!("to let {address} listen");
+    let address = address.to_string();
+    at_the_speaker(
+        &what,
+        move || Wish {
+            api: "/api/voice/address",
+            path: "",
+            body: serde_json::json!({ "address": address }),
+            why: why.clone(),
+        },
+        "Confirmed.",
+    )
+}
+
+/// A button for something that somebody has to confirm at the speaker.
+fn at_the_speaker(
+    what: &str,
+    wish: impl Fn() -> Wish + 'static,
+    done: &'static str,
+) -> web_sys::Element {
     let all = dom::el("div", "service-key", None);
-    let button = dom::el("button", "btn", Some("Make a new key"));
+    let button = dom::el("button", "btn", Some(what));
     let line = message_line();
     let shown = dom::el("code", "", None);
     for el in [&button, &line, &shown] {
@@ -254,11 +291,10 @@ fn key() -> web_sys::Element {
     dom::on_click(&button, move || {
         let (line, shown, buttons) = (line.clone(), shown.clone(), buttons.clone());
         dom::set_text(&shown, "");
+        let wish = wish();
         wasm_bindgen_futures::spawn_local(async move {
-            let nothing = serde_json::json!({});
-            confirm_with_button("/api/voice/key", "", nothing, &line, &buttons, |key| {
-                let text = "Enter this in Home Assistant now. It won't be shown again.";
-                say(&line, "var(--green)", text);
+            confirm_with_button(wish, &line, &buttons, |key| {
+                say(&line, "var(--green)", done);
                 dom::set_text(&shown, &key.unwrap_or_default());
             })
             .await;

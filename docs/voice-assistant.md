@@ -13,8 +13,9 @@ and the mouth. Home Assistant finds the wake word, understands what you say, and
 **While Home Assistant waits for its wake word, it hears what is said near the speaker, all the time.**
 The speaker can't find the wake word itself, so the sound has to go to your Home Assistant for that.
 
-- **It is off** until you switch it on and make a key for your Home Assistant. Without the key, nothing
-  can connect.
+- **It is off** until you switch it on and somebody presses the button on the speaker. The dashboard
+  has no login, so the settings alone aren't enough: a long press of the Bluetooth button confirms who
+  may listen.
 - **You can see it.** One dim blue light in the middle stays on for as long as Home Assistant waits for the wake
   word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
   that light isn't on, no sound leaves the speaker.
@@ -29,17 +30,18 @@ The speaker can't find the wake word itself, so the sound has to go to your Home
   Assistant does with it is up to its settings.
 
 **The key** protects the connection, which is encrypted. The speaker only makes one, or a new one, after
-a long press of its Bluetooth button, because the dashboard has no login. The page that asked for it
+a long press of its Bluetooth button. The page that asked for it
 shows it once. After that, nobody can look it up, and it is neither in the settings file nor in the log.
 A factory reset deletes it.
 
-**With Wyoming,** the other kind of connection, there is no key, and nothing is encrypted. All that the
-speaker can check is the address of your Home Assistant, which is not a password: everyone who can open
-the dashboard can change it. So only use that in a network that you trust.
+**With Wyoming,** the other kind of connection, there is no key. Instead, you confirm the address of your
+Home Assistant with a long press of the same button. Any other address needs a press of its own, and so
+does the same one after you have made a key or reset the speaker. But an address isn't a password:
+another device in your network can pretend to have it. And nothing is encrypted. So only use that in a
+network that you trust.
 
-**What the key can't do:** everyone who can open the dashboard can also switch the speaker from ESPHome
-to Wyoming, with an address of their own. You would see the light on the ring, and Home Assistant would
-lose the connection. The mute button on the back works in any case.
+**What this can't stop:** somebody in your network can still install a program of their own on the speaker,
+because updates don't need a login either. The mute button on the back works in any case.
 
 ## Setting It Up
 
@@ -74,8 +76,10 @@ Both do the same for you, but ESPHome does more, so it is what you get if you do
 | Answers begin while a language model is still thinking | Yes | It depends on the voice |
 | Shows up in Home Assistant as | ESPHome, port 6053 | Wyoming Protocol, port 10700 |
 
-For Wyoming, choose it as the **Connection** and enter the address of your Home Assistant. That is
-needed there. If you had voice switched on before there was a choice, it stays with Wyoming.
+For Wyoming, choose it as the **Connection** and enter the address of your Home Assistant. Then press
+**Let ... listen** below it, and hold the Bluetooth button on the speaker until the page says that it is
+confirmed. If you had voice switched on before there was a choice, it stays with Wyoming, and needs that
+press once.
 
 With ESPHome, Home Assistant also gets a player for this speaker. It sets the volume and plays
 announcements, but no music: that is what Spotify, [Music Assistant](sendspin.md) and Bluetooth are for.
@@ -107,7 +111,7 @@ You can choose between two looks:
 
 | What you see | What to do |
 |---|---|
-| **One more step** | The key or the address of your Home Assistant is missing. The text next to it says which. |
+| **One more step** | The key or the address of your Home Assistant is missing, or nobody has confirmed the address at the speaker. The text next to it says which. |
 | **Home Assistant says that the key is wrong** | Make a new one, and enter it there. |
 | **Waiting for Home Assistant** | Look in the [log](troubleshooting.md). If it says that only another address may connect, that is the one Home Assistant really has. With "a different key", Home Assistant still has an old one. |
 | **It understands you, but says nothing** | The log says why. The speaker only fetches answers from Home Assistant itself, so its address under **Settings > System > Network** has to lead there, and not to a proxy on another device. If it starts with `https`, its certificate has to be one that browsers trust. The speaker also blocks ports 80 and 443 of other devices at home, which an address without a port leads to. Use Home Assistant's own port there, usually `:8123`. |
@@ -124,7 +128,8 @@ mixer, and all limits. `voice/talk.rs` has the rules of a conversation, which kn
 network, so all of them are tested. A protocol only translates: `esphome/` and `wyoming/`
 implement `voice::Assistant`. Only one of them is open at a time.
 
-`voice/key.rs` has the key and `web/key.rs` hands it out. Both sides of the connection, and what Home
+`voice/access.rs` keeps what somebody has confirmed at the speaker, and `Settings::door` in
+`voice/mod.rs` is the only place that decides who may connect. `web/voice.rs` takes the requests. Both sides of the connection, and what Home
 Assistant expects from it, are described at the top of `esphome/mod.rs`.
 
 `make test-voice` talks to a pretend speaker with the libraries that Home Assistant uses itself.

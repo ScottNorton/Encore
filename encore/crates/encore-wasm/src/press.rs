@@ -113,12 +113,20 @@ fn disable(buttons: &[Element], off: bool) {
     }
 }
 
+/// What somebody has to confirm.
+pub struct Wish {
+    /// Where the request goes, such as "/api/ssh",
+    pub api: &'static str,
+    pub path: &'static str,
+    pub body: serde_json::Value,
+    /// and what it is about, such as "to make a new key". Whoever presses the button has to know.
+    pub why: String,
+}
+
 /// Send a request and guide the owner through the button press. `done` runs if it worked, and gets
 /// the new key if it was about one.
 pub async fn confirm_with_button(
-    api: &str,
-    path: &str,
-    body: serde_json::Value,
+    wish: Wish,
     line: &Element,
     buttons: &[Element],
     done: impl FnOnce(Option<String>),
@@ -126,7 +134,8 @@ pub async fn confirm_with_button(
     disable(buttons, true);
     say(line, "var(--text)", "\u{2026}");
     let asked = js_sys::Date::now();
-    let id = match call(api, path, Some(body), LIMIT).await {
+    let api = wish.api;
+    let id = match call(api, wish.path, Some(wish.body), LIMIT).await {
         Ok(answer) => field(&answer, "id").unwrap_or_default(),
         Err(why) => {
             say(line, "var(--red)", &why);
@@ -134,7 +143,7 @@ pub async fn confirm_with_button(
             return;
         }
     };
-    let result = follow(api, &id, line, asked).await;
+    let result = follow(api, &id, &wish.why, line, asked).await;
     disable(buttons, false);
     match result {
         Ok(key) => done(key),
@@ -142,7 +151,14 @@ pub async fn confirm_with_button(
     }
 }
 
-async fn follow(api: &str, id: &str, line: &Element, asked: f64) -> Result<Option<String>, String> {
+async fn follow(
+    api: &str,
+    id: &str,
+    why: &str,
+    line: &Element,
+    asked: f64,
+) -> Result<Option<String>, String> {
+    let hold = format!("Hold the speaker's Bluetooth button {why}");
     let mut silent = 0;
     loop {
         // Whoever leaves the page can't see any more when to press.
@@ -155,7 +171,7 @@ async fn follow(api: &str, id: &str, line: &Element, asked: f64) -> Result<Optio
         silent = if progress.is_some() { 0 } else { silent + 1 };
         match progress {
             Some(Progress::Waiting { seconds }) if seconds > TOO_LATE && in_time() => {
-                say(line, "var(--accent)", "Hold the speaker's Bluetooth button");
+                say(line, "var(--accent)", &hold);
             }
             Some(Progress::Waiting { .. }) => say(line, "var(--red)", "Too late, don't press"),
             Some(Progress::Working) => say(line, "var(--text)", "Saving\u{2026}"),

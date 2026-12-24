@@ -15,8 +15,10 @@
 //! - [`ring`]: what people see of it. Speech only leaves the speaker while the ring shows it.
 //! - [`reply`]: an answer on its way to the ear.
 //! - [`speech`]: whether somebody speaks at all.
+//! - [`access`]: who may hear the microphones. Somebody has to confirm that at the speaker.
 //! - [`key`]: what an encrypted connection needs.
 
+pub mod access;
 mod bell;
 pub mod key;
 mod reply;
@@ -35,6 +37,7 @@ use crate::plugin::sign::{Announce, Sign};
 use crate::plugin::turns::Manners;
 use crate::plugin::{lock, Plug, Plugin, Stop};
 use crate::tickets::{Ticket, Tickets};
+use access::Allowed;
 use anyhow::{Context, Result};
 use encore_common::config::{parse_client_ip, EncoreConfigFile, VoiceConfig};
 use encore_common::service::{tidy, Playing, Prompt};
@@ -262,6 +265,14 @@ pub static CARD: Card = Card {
             },
         },
         Field {
+            key: "confirm",
+            name: "Permission to listen",
+            hint: "This dashboard has no login, so the speaker wants somebody to confirm the address with its Bluetooth button. A new address needs that again.",
+            kind: Kind::Confirm {
+                address: |c| parse_client_ip(&c.voice().allowed_ip).filter(|_| c.voice().is_wyoming()),
+            },
+        },
+        Field {
             key: "only_speech",
             name: "Only send speech",
             hint: "While Home Assistant waits for the wake word, it only gets sound when somebody speaks, whatever they say. Switched off, it gets everything all the time.",
@@ -300,8 +311,9 @@ impl Settings {
         }
     }
 
-    /// Who may connect, and where. This is the only place that decides about it.
-    fn door(&self, key: Option<Key>) -> Door {
+    /// Who may connect, and where. This is the only place that decides about it. Everyone at home can
+    /// change the settings, so they only count together with what somebody has confirmed.
+    fn door(&self, confirmed: Allowed) -> Door {
         let (config, name) = (&self.config, self.name.clone());
         let allowed = parse_client_ip(&config.allowed_ip);
         if config.is_wyoming() {
@@ -309,6 +321,9 @@ impl Settings {
             return match allowed {
                 None => Door::Closed(
                     "Enter the address of your Home Assistant. Until then, nothing can connect.",
+                ),
+                Some(_) if allowed != confirmed.address => Door::Closed(
+                    "Confirm at the speaker that this address may listen. Until then, nothing can connect.",
                 ),
                 Some(_) => Door::Open {
                     wyoming: true,
@@ -318,7 +333,7 @@ impl Settings {
                 },
             };
         }
-        if key.is_none() {
+        if confirmed.key.is_none() {
             return Door::Closed(
                 "Make a key, and enter it in Home Assistant. Until then, nothing can connect.",
             );
@@ -330,7 +345,10 @@ impl Settings {
             wyoming: false,
             port: config.esphome_port,
             allowed,
-            host: Host { name, key },
+            host: Host {
+                name,
+                key: confirmed.key,
+            },
         }
     }
 }
@@ -401,7 +419,7 @@ pub struct Parts {
     pub touches: Touches,
     pub esphome: Way,
     pub wyoming: Way,
-    pub key: watch::Receiver<Option<Key>>,
+    pub allowed: watch::Receiver<Allowed>,
 }
 
 /// One way to talk to Home Assistant. Only one is open at a time.
@@ -443,7 +461,7 @@ impl Plugin for Voice {
         let refusals = Refusals::new("Voice");
         loop {
             let settings = self.settings.borrow_and_update().clone();
-            let door = settings.door(self.parts.key.borrow_and_update().clone());
+            let door = settings.door(self.parts.allowed.borrow_and_update().clone());
             let (wyoming, port, allowed, name) = match &door {
                 Door::Open {
                     wyoming,
@@ -456,7 +474,7 @@ impl Plugin for Voice {
                     tokio::select! {
                         () = stop.wait() => return Ok(()),
                         _ = self.settings.changed() => {}
-                        Ok(()) = self.parts.key.changed() => {}
+                        Ok(()) = self.parts.allowed.changed() => {}
                         () = ignore(&mut self.parts.touches) => {}
                     }
                     continue;
@@ -620,8 +638,8 @@ impl Core<'_> {
                         return Ok(End::Moved);
                     }
                 }
-                Ok(()) = self.me.parts.key.changed() => if self.has_moved() {
-                    return Ok(End::Moved); // whoever has the old key has to go
+                Ok(()) = self.me.parts.allowed.changed() => if self.has_moved() {
+                    return Ok(End::Moved); // whoever isn't allowed any more has to go
                 },
                 Ok(()) = self.me.plug.volume.level.changed() => self.tell_volume(),
                 Ok(()) = self.me.plug.following.changed() => {}
@@ -660,8 +678,8 @@ impl Core<'_> {
 
     /// Whether the door that is open isn't the right one any more.
     fn has_moved(&mut self) -> bool {
-        let key = self.me.parts.key.borrow_and_update().clone();
-        self.settings.door(key) != self.door
+        let allowed = self.me.parts.allowed.borrow_and_update().clone();
+        self.settings.door(allowed) != self.door
     }
 
     fn tell_volume(&mut self) {

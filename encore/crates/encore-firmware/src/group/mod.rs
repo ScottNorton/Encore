@@ -17,6 +17,7 @@ pub mod tsf;
 pub mod wire;
 
 use crate::audio::mixer::MixerSlot;
+use crate::home::is_private;
 use crate::plugin::desk::{Asker, Desk};
 use crate::plugin::quota::Quota;
 use crate::plugin::settings::SettingsFile;
@@ -516,6 +517,12 @@ impl GroupSubsystem {
             source
         );
 
+        // Whoever has left can't lead. Everyone would wait for it in silence.
+        if winner_id != our_id && !peers.contains_key(winner_id) {
+            election_state.forget(winner_id);
+            return;
+        }
+
         // Record the agreed leader as the incumbent so the next election applies
         // hysteresis on-device (keep the leader unless beaten by >20%). Without
         // this production call the stickiness only ever fires in tests.
@@ -942,6 +949,11 @@ impl Subsystem for GroupSubsystem {
                             self.update_zone(&peers);
                             ctx.health.inc_msg();
                         }
+                        PeerEvent::CallBack { peer_id, address } => {
+                            if self.enabled {
+                                peer_mgr.connect_to_peer(&peer_id, address);
+                            }
+                        }
                         PeerEvent::Disconnected { connection, peer_id } => {
                             // Not if it was refused, or if it has come back already.
                             if peers.get(&peer_id).is_none_or(|p| p.connection != connection) {
@@ -953,6 +965,7 @@ impl Subsystem for GroupSubsystem {
                             let peer_addr = peers.get(&peer_id).map(|p| p.address);
                             peers.remove(&peer_id);
                             peer_mgr.remove_writer(&peer_id);
+                            election_state.forget(&peer_id);
 
                             // Schedule reconnect with exponential backoff
                             reconnect_queue.retain(|(id, ..)| *id != peer_id);
@@ -1121,6 +1134,8 @@ impl Subsystem for GroupSubsystem {
                                         // Skip already-connected peers
                                         if peers.contains_key(&entry.peer_id) { continue; }
 
+                                        // The internet is no place for a speaker.
+                                        if !is_private(entry.address) { continue; }
                                         peer_mgr.follow_hint(&entry.peer_id, entry.address);
                                     }
                                 }
@@ -1149,7 +1164,7 @@ impl Subsystem for GroupSubsystem {
                                     }
                                 }
                                 GroupPacket::ElectionResult { election_id, winner_id, source } => {
-                                    // This speaker would wait for someone who isn't there.
+                                    // This would end an election for nothing.
                                     if winner_id != self.peer_id && !peers.contains_key(&winner_id) { continue; }
                                     let action = election_state.handle_result(election_id, &winner_id, &source);
                                     if let ElectionAction::Winner { election_id: eid, ref winner_id, ref source, winner_score } = action {
@@ -1582,6 +1597,7 @@ impl Subsystem for GroupSubsystem {
                     }
                     for dead_id in dead_peers {
                         peers.remove(&dead_id);
+                        election_state.forget(&dead_id);
                         peer_mgr.remove_writer(&dead_id);
 
                         if leader_id.as_deref() == Some(&dead_id) {
@@ -1683,6 +1699,10 @@ impl Subsystem for GroupSubsystem {
                         }
                         // Skip unknown/empty peer IDs (mDNS without TXT records)
                         if disc.peer_id.is_empty() || disc.peer_id == "unknown" {
+                            continue;
+                        }
+                        // The internet is no place for a speaker.
+                        if !is_private(disc.address) {
                             continue;
                         }
                         // Skip already-connected peers

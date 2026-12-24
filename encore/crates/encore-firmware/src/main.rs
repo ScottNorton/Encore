@@ -15,6 +15,7 @@ mod crashlog;
 mod debug;
 mod debugger;
 mod group;
+mod home;
 #[cfg(target_os = "linux")]
 mod homeassistant;
 #[cfg(target_os = "linux")]

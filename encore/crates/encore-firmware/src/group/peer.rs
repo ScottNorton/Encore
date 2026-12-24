@@ -76,6 +76,8 @@ pub enum PeerEvent {
         channel: ChannelAssignment,
         writer: PeerWriter,
     },
+    /// A speaker has connected, but the connection has to come from this side.
+    CallBack { peer_id: String, address: IpAddr },
     /// A peer disconnected.
     Disconnected { connection: u64, peer_id: String },
     /// Received a packet from a peer.
@@ -243,7 +245,9 @@ impl PeerManager {
         tokio::spawn(async move {
             let calling = async {
                 let mut stream = TcpStream::connect((address, GROUP_PORT)).await?;
-                let them = introduce(&mut stream, &us, true).await?;
+                let them = introduce(&mut stream, &us).await?;
+                // It has heard who we are, and calls back.
+                ensure!(us.id < them.id, "the other speaker has to make it");
                 anyhow::Ok((stream, them))
             };
             let met = timeout(INTRODUCTION, calling).await;
@@ -337,6 +341,14 @@ async fn serve(
         let (us, event_tx, failures) = (us.clone(), event_tx.clone(), failures.clone());
         tokio::spawn(async move {
             match meet(stream, &us).await {
+                // When both connect at the same time, only one connection may stay. That is the one
+                // from the lower ID.
+                Ok((_, them)) if us.id < them.id => {
+                    let peer_id = them.id;
+                    let _ = event_tx
+                        .send(PeerEvent::CallBack { peer_id, address })
+                        .await;
+                }
                 Ok((stream, them)) => converse(stream, address, them, event_tx).await,
                 Err(why) => failures.tell(address, format!("{why:#}")),
             }
@@ -347,17 +359,13 @@ async fn serve(
 
 /// Someone has connected.
 async fn meet(mut stream: TcpStream, us: &Introduction) -> Result<(TcpStream, Introduction)> {
-    let met = timeout(INTRODUCTION, introduce(&mut stream, us, false)).await;
+    let met = timeout(INTRODUCTION, introduce(&mut stream, us)).await;
     let them = met.context("it didn't say who it is in time")??;
     Ok((stream, them))
 }
 
 /// Both sides say who they are.
-async fn introduce(
-    stream: &mut TcpStream,
-    us: &Introduction,
-    we_called: bool,
-) -> Result<Introduction> {
+async fn introduce(stream: &mut TcpStream, us: &Introduction) -> Result<Introduction> {
     // Disable Nagle for low-latency audio streaming
     let _ = stream.set_nodelay(true);
 
@@ -386,11 +394,6 @@ async fn introduce(
     );
     // mDNS can discover our own service.
     ensure!(id != us.id, "that is this speaker itself");
-    // When both connect at the same time, only one connection may stay.
-    ensure!(
-        we_called == (us.id.as_str() < id),
-        "the connection has to come from the other side"
-    );
     Ok(Introduction {
         id: id.to_string(),
         name,
@@ -564,16 +567,22 @@ mod tests {
             (&*long, "too long"),
             ("a\nb", "would make up lines in the log"),
             ("m", "itself"),
-            ("z", "should wait for our connection"),
         ] {
             let mut stream = TcpStream::connect(port.address).await.unwrap();
-            let _ = introduce(&mut stream, &speaker(id), true).await;
+            let _ = introduce(&mut stream, &speaker(id)).await;
             rest(stream).await;
             assert!(port.events.try_recv().is_err(), "{why}");
         }
 
+        // The connection has to come from here.
         let mut stream = TcpStream::connect(port.address).await.unwrap();
-        let them = introduce(&mut stream, &speaker("a"), true).await.unwrap();
+        introduce(&mut stream, &speaker("z")).await.unwrap();
+        rest(stream).await;
+        let event = port.events.recv().await;
+        assert!(matches!(event, Some(PeerEvent::CallBack { peer_id, .. }) if peer_id == "z"));
+
+        let mut stream = TcpStream::connect(port.address).await.unwrap();
+        let them = introduce(&mut stream, &speaker("a")).await.unwrap();
         assert_eq!((&*them.id, &*them.name), ("m", "Speaker m"));
         let Some(PeerEvent::Connected {
             connection,

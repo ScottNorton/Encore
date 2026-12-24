@@ -20,7 +20,8 @@ TXT records with:
 For speakers on different subnets, you can list static peer IPs in the
 `peers` bootstrap list (see configuration below). Bootstrap peers are
 reconnected every 60 seconds if not already connected. Enter plain IP addresses,
-without a port.
+without a port. It is enough if one of two speakers lists the other, because that one calls
+back if necessary. If one of them runs an older version, both have to list each other.
 
 ### Peer Connections
 

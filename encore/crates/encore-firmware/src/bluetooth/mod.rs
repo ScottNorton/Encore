@@ -157,6 +157,9 @@ pub struct BluetoothSubsystem {
     /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
     #[cfg(target_os = "linux")]
     avrcp_handles: Option<avrcp::AvrcpHandles>,
+    /// This source has already been asked for an AVRCP connection.
+    #[cfg(target_os = "linux")]
+    reached_out: bool,
 }
 
 struct Remote {
@@ -224,6 +227,8 @@ impl BluetoothSubsystem {
             latency_target_ms: transport::resolve_latency_target_ms(0),
             #[cfg(target_os = "linux")]
             avrcp_handles: None,
+            #[cfg(target_os = "linux")]
+            reached_out: false,
         }
     }
 
@@ -558,6 +563,7 @@ impl Subsystem for BluetoothSubsystem {
                                 self.auto_reconnect_retries = 0;
                                 info!("Bluetooth: A2DP {} streaming", codec);
                                 self.report();
+                                self.reach_out();
                             }
                             // While paused, the reader stays alive for a fast resume.
                             avdtp::AvdtpEvent::Paused | avdtp::AvdtpEvent::Stopped => {
@@ -566,6 +572,7 @@ impl Subsystem for BluetoothSubsystem {
                             }
                             avdtp::AvdtpEvent::Disconnected => {
                                 self.cur_codec = None;
+                                self.reached_out = false;
                                 self.set_playing(false);
                                 self.plug.sound.clear();
                                 if let BtState::Connected { address, .. } = &self.state {
@@ -783,6 +790,25 @@ impl BluetoothSubsystem {
         self.let_through();
     }
 
+    /// Connects to the source for AVRCP if it doesn't do that itself, so that the volume and the
+    /// titles work. The speaker only does that once it streams, and never to a device that isn't
+    /// paired: anyone nearby can connect.
+    fn reach_out(&mut self) {
+        let (BtState::Connected { address, .. }, Some(handles)) =
+            (&self.state, &self.avrcp_handles)
+        else {
+            return;
+        };
+        let is_paired = self.paired.iter().any(|p| p.addr == *address);
+        let Some(address) = l2cap::string_to_bdaddr(address).filter(|_| is_paired) else {
+            return;
+        };
+        if !std::mem::replace(&mut self.reached_out, true) {
+            // It gets this long to do it itself.
+            avrcp::spawn_avctp_initiator(address, Duration::from_millis(1500), handles.clone());
+        }
+    }
+
     /// Lets the sound through while there is some and no other speaker leads.
     fn let_through(&self) {
         let following = *self.plug.following.borrow();
@@ -845,15 +871,6 @@ impl BluetoothSubsystem {
                     addr: addr_str,
                 });
                 self.report();
-                // Give the peer 1.5s to open AVCTP (PSM 23) passively; if it
-                // hasn't, connect outbound so AVRCP volume sync & metadata work.
-                if let Some(ref handles) = self.avrcp_handles {
-                    avrcp::spawn_avctp_initiator(
-                        addr,
-                        Duration::from_millis(1500),
-                        handles.clone(),
-                    );
-                }
             }
             mgmt::MgmtEvent::DeviceDisconnected { addr, .. } => {
                 let addr_str = l2cap::bdaddr_to_string(&addr);
@@ -864,6 +881,7 @@ impl BluetoothSubsystem {
                     });
                     self.state = BtState::Discoverable;
                     self.cur_codec = None;
+                    self.reached_out = false;
                     self.set_playing(false);
                     // Advertise again now that we're free (unless a meshed
                     // non-coordinator, which stays hidden).

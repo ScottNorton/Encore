@@ -104,7 +104,8 @@ pub fn spawn_avctp(
                     Ok((fd, addr)) => {
                         let addr_str = l2cap::bdaddr_to_string(&addr);
                         info!("AVRCP: AVCTP connection from {}", addr_str);
-                        let _ = events.blocking_send(super::avdtp::AvdtpEvent::Connected { addr });
+                        let _ = events
+                            .blocking_send(super::avdtp::AvdtpEvent::RemoteConnected { addr });
                         run_avctp_session(fd, "inbound", &handles);
                     }
                     Err(e) => {

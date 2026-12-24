@@ -515,8 +515,12 @@ impl BluetoothSubsystem {
         self.leaving
             .retain(|(_, since)| since.elapsed() < door::REFUSED);
         for (addr, _) in &self.leaving {
-            let is_refused = self.door.lock().is_refused(addr);
-            if is_refused {
+            // For whoever has a key, there is a way that also works while the kernel is busy.
+            let has_key = {
+                let door = self.door.lock();
+                door.is_refused(addr) || door.is_paired(addr)
+            };
+            if has_key {
                 mgmt.refuse_key(addr).await;
             } else {
                 mgmt.disconnect(addr);
@@ -719,6 +723,16 @@ impl Subsystem for BluetoothSubsystem {
                                 let verdict = self.door.lock().judge(&addr, Instant::now());
                                 let is_known = self.is_phone(&l2cap::bdaddr_to_string(&addr));
                                 if verdict == Verdict::Welcome && !is_known {
+                                    self.phone_is_here(&mgmt, addr).await;
+                                }
+                            }
+                            avdtp::AvdtpEvent::RemoteConnected { addr } => {
+                                // A second phone doesn't take the place of the one that plays,
+                                // nor does one that has left again by now.
+                                let is_free = matches!(self.state, BtState::Discoverable);
+                                let is_here = self.arriving.iter().any(|(a, _)| *a == addr);
+                                let verdict = self.door.lock().judge(&addr, Instant::now());
+                                if is_free && is_here && verdict == Verdict::Welcome {
                                     self.phone_is_here(&mgmt, addr).await;
                                 }
                             }

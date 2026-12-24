@@ -342,35 +342,22 @@ fn save_network_config() {
         .map(|i| i.checked())
         .unwrap_or(true);
 
-    // Build a full config from current state, overriding network fields
-    let config = crate::state::with(|s| {
-        let mut cfg = s.config.clone().unwrap_or_default();
-        cfg.wifi_ssid = if ssid_val.is_empty() {
-            None
-        } else {
-            Some(ssid_val.clone())
-        };
-        cfg.wifi_password = if pass_val.is_empty() {
-            None
-        } else {
-            Some(pass_val)
-        };
+    let some = |text: &str| Some(text.to_string()).filter(|t| !t.is_empty());
+    let saved = crate::saving::change(|cfg| {
+        cfg.wifi_ssid = some(&ssid_val);
+        cfg.wifi_password = some(&pass_val);
         cfg.ap_keep_alive = ap_keep;
-        cfg
     });
-
-    crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(config)));
+    if !saved {
+        return;
+    }
     crate::components::toast::info("Saved. The speaker is rebooting\u{2026}");
 
     // If SSID changed, also send SetWifi to connect immediately
     if !ssid_val.is_empty() {
-        let password = dom::get_el("net-cfg-password")
-            .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
-            .map(|i| i.value())
-            .unwrap_or_default();
         crate::ws::send_msg(&ClientMsg::SetWifi(WifiCredentials {
             ssid: ssid_val,
-            password,
+            password: pass_val,
         }));
     }
 

@@ -311,7 +311,7 @@ fn the_button_stops_what_plays_and_goes_on_with_what_played_last() {
 
     phone.show.playing(plays("Song"));
     look(0);
-    look(2_000);
+    look(5_000);
     press();
     assert_eq!(
         (orders(&mut stream), orders(&mut phone)),
@@ -334,6 +334,52 @@ fn the_button_stops_what_plays_and_goes_on_with_what_played_last() {
 }
 
 #[test]
+fn a_phone_is_on_the_stage_at_once_unless_something_else_plays() {
+    let mut room = Room::new("stage");
+    let mut stream = room.desk.join(&STREAM, MixerSlot::new());
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    let look = |room: &mut Room, ms| {
+        room.desk.look(false, Duration::from_millis(ms));
+        front(&room.news()).map(String::from)
+    };
+    stream.show.playing(plays("Tune"));
+    look(&mut room, 0);
+    phone.show.playing(plays("Ding"));
+    assert_eq!(look(&mut room, 100), None, "it may only be a notification");
+    phone.show.playing(paused("Ding"));
+    stream.show.playing(paused("Tune"));
+    look(&mut room, 200);
+    phone.show.playing(plays("Song"));
+    assert_eq!(look(&mut room, 300).as_deref(), Some("phone"));
+    // The button still belongs to the other one if that was all.
+    phone.show.playing(paused("Song"));
+    assert_eq!(look(&mut room, 400).as_deref(), Some("stream"));
+    room.desk.press();
+    assert_eq!(orders(&mut stream), [Order::Play]);
+}
+
+#[test]
+fn a_second_press_starts_a_phone_that_is_still_stopping() {
+    let room = Room::new("second-press");
+    let mut phone = room.desk.join(&PHONE, MixerSlot::new());
+    let look = |ms| room.desk.look(false, Duration::from_millis(ms));
+    // Android keeps the stream open for a while, whatever it is told.
+    phone.show.playing(plays("Song"));
+    look(0);
+    room.desk.press();
+    look(100);
+    room.desk.press();
+    assert_eq!(orders(&mut phone), [Order::Pause, Order::Play]);
+    room.desk.press();
+    assert_eq!(orders(&mut phone), [Order::Pause]);
+    // Someone has started it at the phone in the meantime.
+    look(200);
+    look(6_000);
+    room.desk.press();
+    assert_eq!(orders(&mut phone), [Order::Pause]);
+}
+
+#[test]
 fn whoever_starts_gets_the_speaker_and_the_others_make_way() {
     let mut room = Room::new("turns");
     let mut stream = room.desk.join(&STREAM, MixerSlot::new());
@@ -341,16 +387,16 @@ fn whoever_starts_gets_the_speaker_and_the_others_make_way() {
     let look = |voice, ms| room.desk.look(voice, Duration::from_millis(ms));
     phone.show.playing(plays("Song"));
     look(false, 0);
-    look(false, 2_000);
+    look(false, 5_000);
     stream.show.playing(plays("Tune"));
-    look(false, 2_100);
+    look(false, 5_100);
     // The assistant interrupts, and the stream carries on afterwards.
-    look(true, 3_000);
-    look(true, 3_400);
+    look(true, 6_000);
+    look(true, 6_400);
     assert_eq!(orders(&mut stream), [Order::GiveWay]);
     stream.show.playing(paused("Tune"));
-    look(true, 3_500);
-    look(false, 3_600);
+    look(true, 6_500);
+    look(false, 6_600);
     assert_eq!(orders(&mut stream), [Order::Play]);
     let news = room.news();
     let fronts: Vec<_> = (news.iter())
@@ -403,11 +449,11 @@ fn a_follower_leaves_the_music_to_its_leader() {
     // The other side of it.
     room.following.send(false).unwrap();
     for (word, order) in [
+        ("playpause", Order::Pause),
         ("play", Order::Play),
         ("pause", Order::Pause),
         ("next", Order::Next),
         ("prev", Order::Previous),
-        ("playpause", Order::Pause),
     ] {
         room.desk.look(false, Duration::ZERO);
         room.desk.asked_by_follower("b", word, Asker::Person);
@@ -550,12 +596,12 @@ fn pause_means_silence() {
         let look = |ms| room.desk.look(false, Duration::from_millis(ms));
         phone.show.playing(plays("Song"));
         look(0);
-        look(2_000);
+        look(5_000);
         stream.show.playing(plays("Tune"));
-        look(3_000);
-        look(7_900);
+        look(6_000);
+        look(10_900);
         room.desk.order(service, Order::Pause, Asker::Person);
-        look(8_000); // neither has obeyed yet
+        look(11_000); // neither has obeyed yet
         assert_eq!(orders(&mut phone), [Order::Pause], "asked only once");
         assert_eq!(orders(&mut stream), [Order::Pause]);
     }

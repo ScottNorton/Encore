@@ -35,7 +35,10 @@ use desk::Desk;
 use encore_common::protocol::SubsystemState;
 use encore_common::service::{Order, Playing};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep_until, Instant};
+use tracing::warn;
 
 /// What is behind the lock stays usable, even if someone has panicked while holding it.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -148,14 +151,17 @@ impl Stop {
     }
 }
 
+/// How long a plugin may take to stop.
+const STOPPING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
 /// A service that can be switched on and off while Encore runs.
 #[async_trait::async_trait]
 pub trait Plugin: Send {
     fn card(&self) -> &'static Card;
 
     /// Does its work until `stop` says otherwise. It then has five seconds to leave nothing behind:
-    /// no process, no open port, no name on the network. After an error, or if it returns by
-    /// itself, it is started again.
+    /// no process, no open port, no name on the network. After that it is dropped, wherever it is.
+    /// After an error, or if it returns by itself, it is started again.
     async fn run(&mut self, stop: &mut Stop) -> Result<()>;
 
     /// While it is switched off, this is called instead. It must not do anything by itself then,
@@ -239,13 +245,19 @@ impl<P: Plugin> Subsystem for Runner<P> {
                 plugin.run(&mut stop).await
             };
             tokio::pin!(work);
+            let mut patience = None;
             let end = loop {
                 tokio::select! {
                     end = &mut work => break end,
                     _ = ctx.shutdown.recv(), if !leaving => leaving = true,
                     Ok(()) = self.power.changed() => {}
+                    () = sleep_until(patience.unwrap_or_else(Instant::now)), if patience.is_some() => {
+                        warn!("{}: doesn't stop, so it is stopped", card.name);
+                        break Ok(());
+                    }
                 }
                 let _ = tell.send(true);
+                patience = patience.or(Some(Instant::now() + STOPPING));
             };
             if !leaving {
                 end?;

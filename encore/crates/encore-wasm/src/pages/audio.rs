@@ -182,19 +182,17 @@ fn render_volume_details(container: &web_sys::Element) {
             if let Some(el) = dom::get_el("tts-duck-val") {
                 dom::set_text(&el, &format!("{}%", val));
             }
-            // Save via config update
-            crate::state::with(|s| {
-                if let Some(ref cfg) = s.config {
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.tts_duck_percent = val;
-                    crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(new_cfg)));
-                }
-            });
+            // While it moves, only the number changes. Each time it is saved wears the flash.
+            if e.type_() == "change" {
+                crate::saving::change(|c| c.tts_duck_percent = val);
+            }
         }
     }) as Box<dyn FnMut(_)>);
-    duck_slider
-        .add_event_listener_with_callback("input", duck_cb.as_ref().unchecked_ref())
-        .ok();
+    for event in ["input", "change"] {
+        duck_slider
+            .add_event_listener_with_callback(event, duck_cb.as_ref().unchecked_ref())
+            .ok();
+    }
     duck_cb.forget();
     dom::append(&card, &duck_slider);
 
@@ -236,18 +234,17 @@ fn render_volume_details(container: &web_sys::Element) {
             if let Some(el) = dom::get_el("vol-ring-step-val") {
                 dom::set_text(&el, &format!("{}%", val));
             }
-            crate::state::with(|s| {
-                if let Some(ref cfg) = s.config {
-                    let mut new_cfg = cfg.clone();
-                    new_cfg.volume_ring_step = val;
-                    crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(new_cfg)));
-                }
-            });
+            // While it moves, only the number changes. Each time it is saved wears the flash.
+            if e.type_() == "change" {
+                crate::saving::change(|c| c.volume_ring_step = val);
+            }
         }
     }) as Box<dyn FnMut(_)>);
-    ring_slider
-        .add_event_listener_with_callback("input", ring_cb.as_ref().unchecked_ref())
-        .ok();
+    for event in ["input", "change"] {
+        ring_slider
+            .add_event_listener_with_callback(event, ring_cb.as_ref().unchecked_ref())
+            .ok();
+    }
     ring_cb.forget();
     dom::append(&card, &ring_slider);
 

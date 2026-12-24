@@ -16,13 +16,16 @@ use std::time::Duration;
 
 /// Shorter interruptions by the assistant aren't worth a pause.
 const BRIEF: Duration = Duration::from_millis(400);
-/// A phone's notification sound is over by then. Longer means music.
-const CHIME: Duration = Duration::from_millis(1500);
+/// A phone's notification sound is over by then. Longer means music. The sound itself is short, but
+/// Android keeps the stream open for about three seconds after it.
+const CHIME: Duration = Duration::from_secs(5);
 /// A phone that moves its own music from Bluetooth to Spotify Connect ends the Bluetooth stream
 /// by then. Asking it to pause any sooner would stop the music that was just started.
 const HAND_OVER: Duration = Duration::from_secs(5);
 /// How long a service may take to carry on after it was told to.
 const RESUMING: Duration = Duration::from_secs(3);
+/// Whoever still plays that long after someone has stopped it has been started again since then.
+const OBEYING: Duration = Duration::from_secs(5);
 /// When to ask a service again that doesn't pause.
 const AGAIN: Duration = Duration::from_secs(1);
 
@@ -63,8 +66,8 @@ struct Player {
     asked: Option<Duration>,
     /// It was paused for the assistant and gets its turn back.
     resume: bool,
-    /// Someone has stopped it, but it hasn't obeyed yet.
-    unwanted: bool,
+    /// Someone has stopped it, but it hasn't obeyed yet. This is how long to wait for that.
+    unwanted: Option<Duration>,
     /// It was told to carry on, which takes a moment. Until then, starting is no new turn.
     resuming_until: Duration,
 }
@@ -81,7 +84,7 @@ impl Player {
         // not at all if someone has just stopped them.
         let is_phone = self.manners == Manners::Phone;
         let now = match self.asked {
-            None => !is_phone || !self.unwanted,
+            None => !is_phone || self.unwanted.is_none(),
             Some(last) => !is_phone && at >= last + AGAIN,
         };
         if now {
@@ -117,16 +120,27 @@ impl Turns {
         self.players[i].resume
     }
 
+    /// Whether it had to make way, but hasn't stopped yet.
+    pub fn is_leaving(&self, i: usize) -> bool {
+        self.players[i].leaving.is_some()
+    }
+
     /// Someone has stopped it, so it isn't going to carry on after the assistant either.
     pub fn dismiss(&mut self, i: usize) {
         let p = &mut self.players[i];
         p.resume = false;
-        p.unwanted = true;
+        p.unwanted = Some(Duration::MAX); // the next look knows what time it is
     }
 
     /// Someone wants to hear it after all.
     pub fn want(&mut self, i: usize) {
-        self.players[i].unwanted = false;
+        self.players[i].unwanted = None;
+    }
+
+    /// Whether someone has stopped it, although it may take a moment to obey. A phone also keeps
+    /// its stream open for a while after that.
+    pub fn is_unwanted(&self, i: usize) -> bool {
+        self.players[i].unwanted.is_some()
     }
 
     /// Looks at who plays right now. Call this a few times per second.
@@ -140,7 +154,8 @@ impl Turns {
             }
             p.plays = *plays;
             p.claims &= p.plays;
-            p.unwanted &= p.plays;
+            let until = p.unwanted.map(|until| until.min(at + OBEYING));
+            p.unwanted = until.filter(|until| p.plays && at < *until);
             p.asked = p.asked.filter(|_| p.plays);
         }
         for i in 0..self.players.len() {
@@ -208,7 +223,7 @@ impl Turns {
             }
             match self.voice_since {
                 Some(since) if p.plays && at >= since + BRIEF => {
-                    p.resume = !p.unwanted;
+                    p.resume = p.unwanted.is_none();
                     if p.ask(at) {
                         steps.push(Step::Pause(i));
                     }
@@ -303,14 +318,14 @@ mod tests {
     #[test]
     fn a_phone_that_starts_later_takes_over_for_good() {
         let (done, front) = play(&[("s", 10), ("sb", 60), ("s", 20)]);
-        assert_eq!((done, front), (vec![(25, Pause(S))], Some(B)));
+        assert_eq!((done, front), (vec![(60, Pause(S))], Some(B)));
     }
 
     #[test]
     fn a_notification_sound_does_not_stop_the_music() {
-        let (done, front) = play(&[("s", 10), ("sb", 12), ("s", 20)]);
+        let (done, front) = play(&[("s", 10), ("sb", 45), ("s", 20)]);
         assert_eq!((done, front), (vec![], Some(S)));
-        let (_, front) = play(&[("s", 10), ("", 9), ("b", 12), ("", 9)]);
+        let (_, front) = play(&[("s", 10), ("", 9), ("b", 45), ("", 9)]);
         assert_eq!(front, Some(S), "the button still belongs to Spotify");
     }
 
@@ -400,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_phone_that_starts_during_the_assistant_keeps_the_turn() {
-        let (done, front) = play(&[("s", 10), ("sv", 20), ("sbv", 10), ("sb", 40)]);
+        let (done, front) = play(&[("s", 10), ("sv", 20), ("sbv", 10), ("sb", 60)]);
         assert_eq!(done, [(14, Pause(S))], "no fight over who plays");
         assert_eq!(front, Some(B));
     }
@@ -424,8 +439,8 @@ mod tests {
         assert_eq!(look(7, [false; 3], false), [Resume(S)]);
         look(8, [false, true, false], false);
         assert_eq!(look(12, [true, true, false], false), []);
-        assert_eq!(look(23, [true, true, false], false), [Pause(S)]);
-        assert_eq!(look(24, [false, true, false], false), []);
+        assert_eq!(look(58, [true, true, false], false), [Pause(S)]);
+        assert_eq!(look(59, [false, true, false], false), []);
         assert_eq!(turns.in_front(), Some(B));
     }
 
@@ -459,11 +474,10 @@ mod tests {
         look(5, [true, false, false], true);
         look(6, [false; 3], true);
         assert_eq!(look(7, [false; 3], false), [Resume(S)]);
-        // A phone takes the turn and is gone again before Spotify gets going.
-        look(8, [false, true, false], false);
-        look(23, [false, true, false], false);
-        look(24, [false; 3], false);
-        assert_eq!(look(25, [true, false, false], false), []);
+        // Another player takes the turn and is gone again before Spotify gets going.
+        look(8, [false, false, true], false);
+        look(9, [false; 3], false);
+        assert_eq!(look(10, [true, false, false], false), []);
         assert_eq!(turns.in_front(), Some(S));
     }
 
@@ -474,8 +488,8 @@ mod tests {
             turns.join(manners);
         }
         turns.look(&[false, true, true], false, TICK);
-        turns.look(&[true, true, true], false, TICK * 20);
-        let done = turns.look(&[false, true, true], false, TICK * 21);
+        turns.look(&[true, true, true], false, TICK * 60);
+        let done = turns.look(&[false, true, true], false, TICK * 61);
         assert!(done.contains(&Silence(1, false)), "{done:?}");
     }
 
@@ -495,6 +509,23 @@ mod tests {
         };
         assert!(stopped(false));
         assert!(!stopped(true));
+    }
+
+    #[test]
+    fn a_phone_that_was_started_again_is_asked_to_pause() {
+        let mut turns = three();
+        let look =
+            |t: &mut Turns, step: u32, spotify| t.look(&[spotify, true, false], false, TICK * step);
+        look(&mut turns, 0, false);
+        look(&mut turns, 60, false);
+        turns.dismiss(B);
+        // It starts again before the stream has ended, so nobody notices.
+        look(&mut turns, 61, false);
+        assert!(turns.is_unwanted(B));
+        look(&mut turns, 111, false);
+        assert!(!turns.is_unwanted(B));
+        assert_eq!(look(&mut turns, 200, true), [Silence(B, true)]);
+        assert_eq!(look(&mut turns, 250, true), [Pause(B)]);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::IntoResponse;
-use encore_common::protocol::ClientMsg;
+use encore_common::protocol::{ClientMsg, EncoreConfig};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
@@ -38,6 +38,18 @@ pub async fn ws_handler(
 /// If WiFi is congested, we drop the slow client rather than let backpressure
 /// stall the tokio runtime (which would starve the watchdog and other tasks).
 const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Returns whether the client is still there. If the Wi-Fi is too slow for it, it isn't.
+async fn send(socket: &mut WebSocket, text: String) -> bool {
+    let sent = socket.send(Message::Text(text.into()));
+    match tokio::time::timeout(WS_WRITE_TIMEOUT, sent).await {
+        Ok(sent) => sent.is_ok(),
+        Err(_) => {
+            warn!("WebSocket: write timeout, dropping slow client");
+            false
+        }
+    }
+}
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     info!("WebSocket: client connected");
@@ -87,29 +99,28 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         let _ = socket.send(Message::Text(json.into())).await;
     }
 
-    loop {
+    'connected: loop {
         tokio::select! {
             // Forward ServerMsg broadcasts to this client (JSON text)
             msg = rx.recv() => {
                 match msg {
                     Ok(text) => {
-                        // Write with timeout: if WiFi is too slow, disconnect
-                        // rather than block the runtime indefinitely
-                        let result = tokio::time::timeout(
-                            WS_WRITE_TIMEOUT,
-                            socket.send(Message::Text(text.into()))
-                        ).await;
-                        match result {
-                            Ok(Err(_)) => break, // write error
-                            Err(_) => {
-                                warn!("WebSocket: write timeout, dropping slow client");
-                                break;
-                            }
-                            Ok(Ok(())) => {}
+                        if !send(&mut socket, text).await {
+                            break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         debug!("WebSocket: client lagged, skipped {} messages", n);
+                        // What a service does is only said once. The page would show the wrong
+                        // song until the next one. And it sends all settings back when it saves
+                        // one, which would undo a change that it has missed.
+                        let config = EncoreConfig::for_pages(&state.services.settings.read());
+                        let config = serde_json::to_string(&config).ok();
+                        for json in state.services.desk.greeting().into_iter().chain(config) {
+                            if !send(&mut socket, json).await {
+                                break 'connected;
+                            }
+                        }
                     }
                     Err(_) => break,
                 }

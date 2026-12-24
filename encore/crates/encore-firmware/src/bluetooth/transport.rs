@@ -8,6 +8,7 @@
 use crate::audio::mixer::MixerSlot;
 use crate::audio::resample::{AdaptiveResampler, LatencyServo, ServoVerdict};
 use crate::bluetooth::aptx::{AptxDecoder, APTX_MAX_SAMPLES};
+use crate::bluetooth::phone;
 use crate::bluetooth::sbc::{SbcDecoder, SBC_MAX_SAMPLES};
 use crate::bluetooth::A2dpCodec;
 use anyhow::{Context, Result};
@@ -86,6 +87,7 @@ fn resample_servo_push(
             resampler.set_correction_ppm(ppm);
             scratch.clear();
             resampler.process(pcm, scratch);
+            phone::SOUND.note(scratch);
             let written = slot.push(scratch);
             if written < scratch.len() {
                 debug!(
@@ -359,6 +361,7 @@ fn reader_loop_aptx(
     let mut resampler = AdaptiveResampler::new(source_rate, MIXER_RATE);
     let mut servo = LatencyServo::new(latency_target_ms);
     let mut resampled = Vec::with_capacity(APTX_MAX_SAMPLES * 2);
+    let mut last_pkt_at: Option<std::time::Instant> = None;
 
     slot.set_active(true);
 
@@ -377,6 +380,19 @@ fn reader_loop_aptx(
                 break;
             }
         };
+
+        // After an AVDTP SUSPEND/START pause-resume gap, the source resets its
+        // aptX encoder; reset our ADPCM decoder so filter state stays in sync.
+        let now = std::time::Instant::now();
+        if last_pkt_at
+            .is_some_and(|prev| now.duration_since(prev) > std::time::Duration::from_millis(400))
+        {
+            if let Ok(fresh) = AptxDecoder::new(hd) {
+                decoder = fresh;
+                debug!("BT A2DP {}: reset decoder after stream pause", codec_name);
+            }
+        }
+        last_pkt_at = Some(now);
 
         let packet = &buf[..n];
 

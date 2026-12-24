@@ -810,13 +810,7 @@ async fn main() -> anyhow::Result<()> {
 
                 // Helper: load config and broadcast ConfigLoaded
                 let broadcast_config = |tx: &tokio::sync::broadcast::Sender<String>| {
-                    let mut proto = EncoreConfig::from_file(&settings.read());
-                    // /ws has no auth: never let a WiFi/AP/MQTT password or VPN
-                    // key leave the device in this broadcast. to_file_merge
-                    // preserves the stored value on the next save, so this
-                    // can't clobber anything.
-                    proto.redact_secrets();
-                    let msg = ServerMsg::ConfigLoaded(Box::new(proto));
+                    let msg = EncoreConfig::for_pages(&settings.read());
                     if let Ok(json) = serde_json::to_string(&msg) {
                         let _ = tx.send(json);
                     }

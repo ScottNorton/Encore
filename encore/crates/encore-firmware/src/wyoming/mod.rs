@@ -638,6 +638,7 @@ impl Session {
                     .unwrap_or("");
                 warn!("Wyoming: HA error: {}", text);
                 self.muted = false;
+                self.stop_playback(); // or the music would wait for the end of the answer
                 self.send_voice_cmd(VoiceCmd::Abort);
                 // Play the dedicated error animation once (stock state "voice:error"),
                 // then playback ends and the ring falls back to the idle animation.
@@ -730,6 +731,7 @@ mod tests {
         port: u16,
         access: watch::Sender<Option<Ipv4Addr>>,
         mic: mpsc::Sender<Vec<i16>>,
+        voice: Arc<MixerSlot>,
         health: Arc<SubsystemHealth>,
         _shutdown: broadcast::Sender<()>,
     }
@@ -741,6 +743,7 @@ mod tests {
 
         let (access_tx, access_rx) = watch::channel(access);
         let (mic, rx) = mpsc::channel(8);
+        let voice = MixerSlot::new();
         let mic_rx = CaptureConsumer {
             rx,
             channel: CaptureChannel::Left,
@@ -748,7 +751,7 @@ mod tests {
         let mut subsystem = WyomingSubsystem::new(
             access_rx,
             watch::channel(false).1,
-            MixerSlot::new(),
+            voice.clone(),
             mic_rx,
             None,
             Some(port),
@@ -768,6 +771,7 @@ mod tests {
             port,
             access: access_tx,
             mic,
+            voice,
             health,
             _shutdown: shutdown,
         }
@@ -884,6 +888,23 @@ mod tests {
         assert!(silent.next().await.is_none());
         // The next client is served as usual.
         speaker.connect().await.unwrap().run_satellite().await;
+    }
+
+    #[tokio::test]
+    async fn an_error_in_the_middle_of_an_answer_ends_it() {
+        let speaker = start(Some(LOCALHOST));
+        speaker.wait_for(SubsystemState::Running).await;
+        let mut client = speaker.connect().await.unwrap();
+        client.run_satellite().await;
+        for (event, data, speaks) in [
+            ("audio-start", json!({ "rate": 22_050 }), true),
+            ("error", json!({ "text": "no luck" }), false),
+        ] {
+            client.send(event, data).await;
+            client.send("ping", json!({})).await;
+            while client.next().await.unwrap().event_type != "pong" {}
+            assert_eq!(speaker.voice.is_active(), speaks, "after {event}");
+        }
     }
 
     #[tokio::test]

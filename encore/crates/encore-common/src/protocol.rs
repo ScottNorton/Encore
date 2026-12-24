@@ -711,7 +711,7 @@ impl Default for EncoreConfig {
 impl EncoreConfig {
     /// Goes up whenever a field is removed or a new one has no default. An app from before
     /// that can't read the settings any more, and it doesn't say so.
-    pub const FORMAT: u8 = 1;
+    pub const FORMAT: u8 = 2;
 
     /// Whether these settings come from a page or app that could read the speaker's own.
     ///
@@ -719,6 +719,14 @@ impl EncoreConfig {
     /// would cost the owner everything else.
     pub fn can_be_saved(&self) -> bool {
         self.format == Self::FORMAT
+    }
+
+    /// The settings as every page gets them. /ws has no login, so passwords and keys stay on the
+    /// speaker. `to_file_merge` keeps the stored ones when a page saves.
+    pub fn for_pages(cfg: &EncoreConfigFile) -> ServerMsg {
+        let mut config = Self::from_file(cfg);
+        config.redact_secrets();
+        ServerMsg::ConfigLoaded(Box::new(config))
     }
 
     /// Convert from EncoreConfigFile to protocol EncoreConfig

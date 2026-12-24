@@ -16,6 +16,7 @@ const OBEYS: u8 = 0;
 const RETURNS: u8 = 1;
 const FAILS: u8 = 2;
 const PANICS: u8 = 3;
+const IGNORES: u8 = 4;
 
 struct Player {
     plug: Plug,
@@ -40,6 +41,7 @@ impl Plugin for Player {
             RETURNS => return Ok(()),
             FAILS => bail!("no luck"),
             PANICS => panic!("on purpose"),
+            IGNORES => std::future::pending().await,
             _ => stop.wait().await,
         }
         // Waiting once more doesn't take any longer.
@@ -144,6 +146,22 @@ async fn the_switch_works_at_once() {
     let end = timeout(Duration::from_secs(1), task).await;
     assert!(end.unwrap().unwrap().is_ok());
     assert!(!life.sound.is_active());
+}
+
+#[tokio::test]
+async fn one_that_does_not_stop_is_stopped() {
+    let life = Life::new("ignores");
+    life.does.store(IGNORES, SeqCst);
+    let task = life.start();
+    life.wrote(&["runs"]).await;
+    life.switch(false);
+    life.wrote(&["runs", "rests"]).await;
+    assert!(!life.sound.is_active());
+    life.switch(true);
+    life.wrote(&["runs", "rests", "runs"]).await;
+    life.shutdown.send(()).unwrap();
+    let end = timeout(Duration::from_secs(4), task).await;
+    assert!(end.unwrap().unwrap().is_ok());
 }
 
 #[tokio::test]

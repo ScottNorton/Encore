@@ -3,8 +3,11 @@
 use super::avrcp::TrackMeta;
 use super::A2dpCodec;
 use crate::plugin::card::{Card, Field, Kind, Power};
+use crate::plugin::lock;
 use crate::plugin::turns::Manners;
 use encore_common::service::{Can, Playing, Press, Prompt, Track};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub static CARD: Card = Card {
     id: "bluetooth",
@@ -31,6 +34,33 @@ pub static CARD: Card = Card {
         },
     }],
 };
+
+/// When something other than silence came from the phone. Only one can be connected.
+pub static SOUND: LastSound = LastSound(Mutex::new(None));
+
+pub struct LastSound(Mutex<Option<Instant>>);
+
+impl LastSound {
+    /// Anything quieter is silence, a thousandth of the loudest sound.
+    const QUIET: u32 = i32::MAX as u32 / 1_000;
+
+    pub fn note(&self, samples: &[i32]) {
+        if samples.iter().any(|s| s.unsigned_abs() > Self::QUIET) {
+            *lock(&self.0) = Some(Instant::now());
+        }
+    }
+
+    fn is_recent(&self) -> bool {
+        lock(&self.0).is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+    }
+}
+
+/// Whether music comes from the phone. An open stream isn't enough: Android keeps it open for a few
+/// seconds after a pause, and computers may never close it. But what the phone `says` isn't enough
+/// either, because that is about its music player, and a game or a video may be heard as well.
+pub fn plays(streams: bool, says: Option<bool>, sound: &LastSound) -> bool {
+    streams && (says != Some(false) || sound.is_recent())
+}
 
 /// What is known about the phone.
 #[derive(Default)]
@@ -116,6 +146,20 @@ mod tests {
     #[test]
     fn the_card_is_in_order() {
         crate::plugin::card::check(&CARD);
+    }
+
+    #[test]
+    fn a_paused_phone_does_not_play_unless_something_is_heard() {
+        let sound = LastSound(Mutex::new(None));
+        assert!(plays(true, None, &sound), "it may not say anything");
+        assert!(plays(true, Some(true), &sound), "a quiet moment");
+        sound.note(&[0, 1_000, -1_000]);
+        assert!(!plays(true, Some(false), &sound));
+        sound.note(&[0, i32::MIN]);
+        assert!(plays(true, Some(false), &sound), "a game, for example");
+        assert!(!plays(false, Some(true), &sound));
+        *lock(&sound.0) = Instant::now().checked_sub(Duration::from_secs(2));
+        assert!(!plays(true, Some(false), &sound));
     }
 
     #[test]

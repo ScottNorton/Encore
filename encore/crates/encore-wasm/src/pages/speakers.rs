@@ -434,14 +434,14 @@ fn add_bootstrap_peer() {
         return;
     }
 
-    crate::state::with_mut(|s| {
-        if let Some(ref mut cfg) = s.config {
-            if !cfg.group_peers.contains(&ip) {
-                cfg.group_peers.push(ip);
-            }
-            crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(cfg.clone())));
+    let added = crate::saving::change(|cfg| {
+        if !cfg.group_peers.contains(&ip) {
+            cfg.group_peers.push(ip);
         }
     });
+    if !added {
+        return;
+    }
     if let Some(el) = dom::get_el("bootstrap-peer-input") {
         if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
             input.set_value("");
@@ -451,12 +451,6 @@ fn add_bootstrap_peer() {
 }
 
 fn remove_bootstrap_peer(ip: &str) {
-    let ip_owned = ip.to_string();
-    crate::state::with_mut(|s| {
-        if let Some(ref mut cfg) = s.config {
-            cfg.group_peers.retain(|p| p != &ip_owned);
-            crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(cfg.clone())));
-        }
-    });
+    crate::saving::change(|cfg| cfg.group_peers.retain(|p| p != ip));
     crate::pages::update("speakers");
 }

@@ -369,10 +369,7 @@ impl Subsystem for WebSubsystem {
             });
         }
 
-        let tls_listener = TlsListener {
-            tcp: listener,
-            acceptor: shared_tls,
-        };
+        let tls_listener = TlsListener::new(listener, shared_tls);
 
         let mut shutdown = ctx.shutdown;
         axum::serve(tls_listener, app)
@@ -589,10 +586,56 @@ async fn renew_certs_when_due(
     }
 }
 
+/// More handshakes at once than a busy home needs.
+const MAX_HANDSHAKES: usize = 64;
+/// Plenty for a phone with bad WiFi. Whoever stays silent for longer is gone.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+type Greeted = (
+    tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    std::net::SocketAddr,
+);
+
 /// TLS-wrapping listener that implements axum's Listener trait.
 struct TlsListener {
     tcp: tokio::net::TcpListener,
     acceptor: SharedAcceptor,
+    /// One task for each connection that is still in its handshake, so that a silent one
+    /// doesn't hold up the others.
+    handshakes: tokio::task::JoinSet<Option<Greeted>>,
+}
+
+impl TlsListener {
+    fn new(tcp: tokio::net::TcpListener, acceptor: SharedAcceptor) -> Self {
+        Self {
+            tcp,
+            acceptor,
+            handshakes: tokio::task::JoinSet::new(),
+        }
+    }
+
+    fn greet(&mut self, stream: tokio::net::TcpStream, addr: std::net::SocketAddr) {
+        if !crate::spotify::room::is_welcome(addr) {
+            if crate::spotify::system::LOG.take() {
+                tracing::warn!("Web: refused a connection from this speaker itself");
+            }
+            return;
+        }
+        let acceptor = self.acceptor.current();
+        self.handshakes.spawn(async move {
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => Some((tls, addr)),
+                Ok(Err(e)) => {
+                    tracing::debug!("TLS handshake failed from {}: {}", addr, e);
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("TLS handshake from {} timed out", addr);
+                    None
+                }
+            }
+        });
+    }
 }
 
 #[allow(refining_impl_trait)]
@@ -603,26 +646,20 @@ impl axum::serve::Listener for TlsListener {
     fn accept(&mut self) -> impl std::future::Future<Output = (Self::Io, Self::Addr)> + Send + '_ {
         async {
             loop {
-                let (stream, addr) = match self.tcp.accept().await {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        tracing::error!("TCP accept error: {}", e);
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        continue;
+                tokio::select! {
+                    Some(done) = self.handshakes.join_next() => {
+                        if let Ok(Some(greeted)) = done {
+                            return greeted;
+                        }
                     }
-                };
-                if !crate::spotify::room::is_welcome(addr) {
-                    if crate::spotify::system::LOG.take() {
-                        tracing::warn!("Web: refused a connection from this speaker itself");
-                    }
-                    continue;
-                }
-                let acceptor = self.acceptor.current();
-                match acceptor.accept(stream).await {
-                    Ok(tls) => return (tls, addr),
-                    Err(e) => {
-                        tracing::debug!("TLS handshake failed from {}: {}", addr, e);
-                        continue;
+                    conn = self.tcp.accept(), if self.handshakes.len() < MAX_HANDSHAKES => {
+                        match conn {
+                            Ok((stream, addr)) => self.greet(stream, addr),
+                            Err(e) => {
+                                tracing::error!("TCP accept error: {}", e);
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                        }
                     }
                 }
             }
@@ -895,6 +932,49 @@ fn is_captive_portal_probe(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn silent_connections_do_not_hold_up_the_others() {
+        use axum::serve::Listener;
+        use std::time::Duration;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::rustls::{crypto::ring, ClientConfig, RootCertStore};
+
+        let identity = rcgen::generate_simple_self_signed(vec!["encore.local".into()]).unwrap();
+        let acceptor = build_acceptor_from_pem(
+            identity.cert.pem().as_bytes(),
+            identity.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut trusted = RootCertStore::empty();
+        trusted.add(identity.cert.der().clone()).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(trusted)
+            .with_no_client_auth();
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener = TlsListener::new(tcp, SharedAcceptor::new(acceptor, Vec::new()));
+
+        let mut silent = Vec::new();
+        for _ in 0..5 {
+            silent.push(TcpStream::connect(address).await.unwrap());
+        }
+        let dashboard = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let ours = stream.local_addr().unwrap();
+            let name = "encore.local".try_into().unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            (connector.connect(name, stream).await.unwrap(), ours)
+        });
+
+        let served = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        let (_, served) = served.expect("held up by the silent ones");
+        assert_eq!(served, dashboard.await.unwrap().1);
+        assert_eq!(listener.handshakes.len(), silent.len());
+    }
 
     #[test]
     fn origin_allowed_same_host_any_scheme_or_port() {

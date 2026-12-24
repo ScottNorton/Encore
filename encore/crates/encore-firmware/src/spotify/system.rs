@@ -1,5 +1,6 @@
 //! Reading what Linux and Soloist say. No system calls, so the tests run anywhere.
 
+use crate::home::{is_private, GROUP, SERVICES};
 use crate::plugin::quota::Quota;
 use std::net::{IpAddr, SocketAddr};
 
@@ -8,6 +9,8 @@ struct Tcp {
     local: (IpAddr, u16),
     remote: (IpAddr, u16),
     listens: bool,
+    /// Both sides have agreed on it.
+    stands: bool,
     /// Whose socket it is. The kernel forgets when it is closed.
     owner: Option<u32>,
 }
@@ -37,6 +40,7 @@ fn sockets(table: &str) -> impl Iterator<Item = Tcp> + '_ {
             local: place(field[1])?,
             remote: place(field[2])?,
             listens: field[3] == "0A",
+            stands: field[3] == "01",
             owner: field[7].parse().ok().filter(|_| open),
         })
     })
@@ -60,10 +64,25 @@ pub fn made_by_another(tables: &[String], peer: SocketAddr, uid: u32) -> bool {
     found.peek().is_some() && found.all(|s| s.owner.is_some_and(|owner| owner != uid))
 }
 
-/// Whether `uid` is connecting to something else that runs on this speaker, such as SSH, or has
-/// opened far more connections than a player needs. `ours` says which addresses are the speaker's
-/// own.
-pub fn trespasses(tables: &[String], uid: u32, ours: impl Fn(IpAddr) -> bool) -> bool {
+/// The ports in `/proc/sys/net/ipv4/ip_local_reserved_ports`.
+pub fn reserved_ports(list: &str) -> Vec<u16> {
+    let ends = |range: &str| {
+        let (from, to) = range.trim().split_once('-').unwrap_or((range, range));
+        Some(from.trim().parse().ok()?..=to.trim().parse().ok()?)
+    };
+    list.split(',').filter_map(ends).flatten().collect()
+}
+
+/// Whether `uid` does something that a player has no reason for:
+///
+/// - connecting to something else that runs on this speaker, such as SSH,
+/// - being connected to what another device at home is managed through. The firewall prevents that,
+///   but not over IPv6. Only trying to is fine, because nobody may be there,
+/// - waiting at a port that is Encore's. The kernel gives those to nobody who hasn't asked for them,
+/// - opening far more connections than it needs.
+///
+/// `ours` are the addresses of this speaker.
+pub fn trespasses(tables: &[String], uid: u32, ours: &[IpAddr], reserved: &[u16]) -> bool {
     const DNS: u16 = 53;
     const MOST: usize = 500;
     // From all tables together: an IPv6 socket can lead to an IPv4 service, and the reverse.
@@ -73,9 +92,38 @@ pub fn trespasses(tables: &[String], uid: u32, ours: impl Fn(IpAddr) -> bool) ->
         .map(|s| s.local.1)
         .filter(|port| *port != DNS)
         .collect();
-    let made = all().filter(|s| !s.listens && s.owner == Some(uid));
-    let mut made = made.enumerate();
-    made.any(|(i, s)| i >= MOST || ours(s.remote.0) && doors.contains(&s.remote.1))
+    let (its_doors, made): (Vec<Tcp>, Vec<Tcp>) = all()
+        .filter(|s| s.owner == Some(uid))
+        .partition(|s| s.listens);
+    let its_doors: Vec<u16> = its_doors.iter().map(|s| s.local.1).collect();
+    let is_managed = |port| port == GROUP || SERVICES.contains(&port);
+    made.len() > MOST
+        || its_doors.iter().any(|port| reserved.contains(port))
+        || made.iter().any(|s| {
+            if is_own(s.remote.0, ours) {
+                return doors.contains(&s.remote.1);
+            }
+            // Phones connect to its doors, and may do so from any port.
+            let has_called = !its_doors.contains(&s.local.1);
+            s.stands && has_called && is_managed(s.remote.1) && is_near(s.remote.0, ours)
+        })
+}
+
+/// Whether this is an address of this speaker.
+pub fn is_own(address: IpAddr, ours: &[IpAddr]) -> bool {
+    let address = address.to_canonical();
+    address.is_loopback() || address.is_unspecified() || ours.contains(&address)
+}
+
+/// Whether this is an address at home. With IPv6, those can look like any on the internet, but
+/// begin like the speaker's own.
+fn is_near(address: IpAddr, ours: &[IpAddr]) -> bool {
+    let network = |a: &IpAddr| match a {
+        IpAddr::V6(a) => Some(a.to_bits() >> 64),
+        IpAddr::V4(_) => None,
+    };
+    let here = network(&address.to_canonical());
+    is_private(address) || here.is_some() && ours.iter().any(|a| network(a) == here)
 }
 
 /// Memory that can still be used, in MB, from `/proc/meminfo`.
@@ -344,10 +392,7 @@ mod tests {
 
     #[test]
     fn reaching_for_other_parts_of_the_speaker_is_noticed() {
-        let ours = |a: IpAddr| {
-            let a = a.to_canonical();
-            a.is_loopback() || ["10.0.2.15", "fe80::1"].contains(&a.to_string().as_str())
-        };
+        let ours = ["10.0.2.15", "fe80::1"].map(|a| a.parse().unwrap());
         let line = |from: &str, to: &str, uid: u32| {
             format!("   9: {from} {to} 02 00000000:00000000 00:00000000 00000000 {uid} 0 99 1 0 100 0 0 10 0\n")
         };
@@ -357,7 +402,7 @@ mod tests {
                 String::new(),
             ]
         };
-        let caught = |tables: &[String]| trespasses(tables, 5317, ours);
+        let caught = |tables: &[String]| trespasses(tables, 5317, &ours, &[]);
         assert!(!caught(&[TCP.to_string()]), "443 isn't open here");
         assert!(caught(&to("0100007F:0016", 5317)), "SSH");
         assert!(caught(&to("0F02000A:0016", 5317)), "at the other address");
@@ -382,6 +427,66 @@ mod tests {
 
         let many = |n| "h\n".to_string() + &line("0F02000A:D000", "08080808:01BB", 5317).repeat(n);
         assert!(!caught(&[many(500)]) && caught(&[many(501)]));
+    }
+
+    #[test]
+    fn reaching_for_other_devices_at_home_is_noticed() {
+        // As the kernel prints them.
+        let v4 = |a: &str, port: u16| {
+            let a: std::net::Ipv4Addr = a.parse().unwrap();
+            format!("{:08X}:{port:04X}", u32::from_le_bytes(a.octets()))
+        };
+        let v6 = |a: &str, port: u16| {
+            let a: std::net::Ipv6Addr = a.parse().unwrap();
+            let words = a.octets();
+            let words = words.chunks(4);
+            let words = words.map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+            format!(
+                "{}:{port:04X}",
+                words.map(|w| format!("{w:08X}")).collect::<String>()
+            )
+        };
+        let ours = ["10.0.2.15", "2001:db8:1:2::5"].map(|a| a.parse().unwrap());
+        let caught = |from: String, to: String, state: &str, uid: u32| {
+            let line = format!("   9: {from} {to} {state} 00000000:00000000 00:00000000 00000000 {uid} 0 99 1 0 100 0 0 10 0\n");
+            trespasses(&[TCP.to_string() + &line], 5317, &ours, &[10700, 48200])
+        };
+        let me = || v4("10.0.2.15", 50_100);
+        for port in [22, 80, 443, 48200] {
+            assert!(caught(me(), v4("10.0.2.16", port), "01", 5317), "{port}");
+        }
+        assert!(
+            !caught(me(), v4("10.0.2.16", 443), "02", 5317),
+            "only tries"
+        );
+        assert!(!caught(me(), v4("10.0.2.16", 443), "01", 0), "someone else");
+        assert!(!caught(me(), v4("10.0.2.16", 8009), "01", 5317), "harmless");
+        assert!(
+            !caught(me(), v4("35.186.224.25", 443), "01", 5317),
+            "Spotify"
+        );
+        // A phone has connected to the player's own door, which is in `TCP`.
+        let door = v4("10.0.2.15", 0xB000);
+        assert!(!caught(door, v4("10.0.2.16", 48200), "01", 5317));
+
+        let me = || v6("2001:db8:1:2::5", 50_100);
+        for near in ["fe80::7", "fd00::7", "2001:db8:1:2::7"] {
+            assert!(caught(me(), v6(near, 22), "01", 5317), "{near}");
+        }
+        assert!(
+            !caught(me(), v6("2001:db8:1:3::7", 443), "01", 5317),
+            "the internet"
+        );
+
+        let any = || v4("0.0.0.0", 0);
+        assert!(
+            caught(v4("0.0.0.0", 48200), any(), "0A", 5317),
+            "poses as Encore"
+        );
+        assert!(!caught(v4("0.0.0.0", 48200), any(), "0A", 0), "is Encore");
+        assert!(!caught(v4("0.0.0.0", 48300), any(), "0A", 5317));
+        assert_eq!(reserved_ports("8928,48200-48201\n"), [8928, 48200, 48201]);
+        assert!(reserved_ports("\n").is_empty());
     }
 
     #[test]

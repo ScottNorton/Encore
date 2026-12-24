@@ -62,7 +62,7 @@ These targets need kernel and kexec sources that are not in this repository. See
 |--------|-------------|-------------|
 | `make test` | Any (Rust) | Unit tests. A few only exist on Linux |
 | `make lint` | Any (Rust) | rustfmt and clippy, warnings denied |
-| `make test-spotify` | Linux, as root through `sudo` | Runs a stand-in for Spotify's player in the real sandbox, from the first key to the last song |
+| `make test-spotify` | Linux, as root through `sudo` | Runs a stand-in for Spotify's player in the real sandbox, from the first key to the last song, and tries the firewall |
 | `make test-spotify-arm` | Linux with QEMU | The same on emulated 32-bit ARM, with the libraries that ship in the binary |
 | `make test-arm` | Linux with QEMU | The tests in which it matters that numbers have 32 bits on the speaker |
 | `make test-sendspin` | Linux or macOS, with Python 3.12 | Two pretend speakers play in time with the library that Music Assistant is built on |

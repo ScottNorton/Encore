@@ -262,6 +262,8 @@ impl Spotify {
         if let Err(b) = self.during(stop, online).await {
             return b;
         }
+        // Soloist mustn't get to other speakers. That is worth a line in the log.
+        let _ = tokio::task::spawn_blocking(crate::network::firewall::try_block).await;
         let free = free_memory();
         if free < NEEDED_MB {
             warn!("Spotify: {free} MB of memory is free, and it takes {NEEDED_MB}");

@@ -617,6 +617,7 @@ impl Subsystem for GroupSubsystem {
 
         if !self.enabled {
             info!("Group: disabled, waiting for enable");
+            let _held = peer::hold_ports();
             loop {
                 tokio::select! {
                     cmd = self.cmd_rx.recv() => {

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{info, trace, warn};
@@ -35,9 +35,9 @@ fn is_welcome(_: SocketAddr) -> bool {
 }
 
 /// TCP listen port for group mesh control connections.
-pub const GROUP_PORT: u16 = 48200;
+pub const GROUP_PORT: u16 = crate::home::GROUP;
 /// UDP port for group audio streaming (fire-and-forget, no backpressure).
-pub const GROUP_AUDIO_PORT: u16 = 48201;
+pub const GROUP_AUDIO_PORT: u16 = crate::home::GROUP_SOUND;
 /// Tests stay on this computer.
 pub const HERE: Ipv4Addr = if cfg!(test) {
     Ipv4Addr::LOCALHOST
@@ -244,7 +244,7 @@ impl PeerManager {
         let failures = self.failures.clone();
         tokio::spawn(async move {
             let calling = async {
-                let mut stream = TcpStream::connect((address, GROUP_PORT)).await?;
+                let mut stream = connect((address, GROUP_PORT).into()).await?;
                 let them = introduce(&mut stream, &us).await?;
                 // It has heard who we are, and calls back.
                 ensure!(us.id < them.id, "the other speaker has to make it");
@@ -307,6 +307,46 @@ impl PeerManager {
     pub fn connected_peer_ids(&self) -> Vec<String> {
         self.writers.keys().cloned().collect()
     }
+}
+
+/// Connects from a port that only root can use. The firewall lets no others through to the group
+/// port of another speaker, because Soloist could pose as this one there.
+async fn connect(to: SocketAddr) -> io::Result<TcpStream> {
+    const PORTS: std::ops::Range<u16> = 600..1024;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in PORTS {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) + u64::from(std::process::id());
+        let port = PORTS.start + (n % PORTS.len() as u64) as u16;
+        let socket = match to {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        let from = match to {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+            SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+        };
+        match socket.bind(from) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(_) => break, // not root, on a developer's computer
+        }
+        match socket.connect(to).await {
+            // The last connection from there has only just ended.
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => continue,
+            done => return done,
+        }
+    }
+    TcpStream::connect(to).await
+}
+
+/// Keeps the ports while groups are off. Otherwise, another program on this speaker could take
+/// them, and other speakers would mistake it for this one.
+pub fn hold_ports() -> (Option<TcpSocket>, Option<std::net::UdpSocket>) {
+    let tcp = TcpSocket::new_v4().ok();
+    // It doesn't listen, so whoever connects is turned away as if nobody was there.
+    let tcp = tcp.filter(|s| s.bind((HERE, GROUP_PORT).into()).is_ok());
+    let udp = std::net::UdpSocket::bind((HERE, GROUP_AUDIO_PORT));
+    (tcp, udp.ok())
 }
 
 async fn serve(
@@ -602,6 +642,26 @@ mod tests {
         assert!(
             matches!(gone, Some(PeerEvent::Disconnected { connection: c, .. }) if c == connection)
         );
+    }
+
+    #[tokio::test]
+    async fn calls_come_from_ports_that_only_root_can_use() {
+        let mut port = port(|_| true).await;
+        // More than one at the same time, too.
+        for _ in 0..3 {
+            let mut stream = connect(port.address).await.unwrap();
+            let is_root = !cfg!(unix) || is_root();
+            assert_eq!(stream.local_addr().unwrap().port() < 1024, is_root);
+            introduce(&mut stream, &speaker("z")).await.unwrap();
+            assert!(port.events.recv().await.is_some());
+        }
+    }
+
+    fn is_root() -> bool {
+        #[cfg(unix)]
+        return unsafe { libc::geteuid() == 0 };
+        #[cfg(not(unix))]
+        true
     }
 
     #[cfg(target_os = "linux")]

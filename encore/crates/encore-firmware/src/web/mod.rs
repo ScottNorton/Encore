@@ -13,6 +13,7 @@ pub mod api;
 mod certstore;
 mod fallback;
 pub mod host;
+mod key;
 mod log_limit;
 pub mod tls;
 
@@ -81,6 +82,7 @@ pub struct Services {
     pub settings: Arc<SettingsFile>,
     /// For the page where Spotify is set up.
     pub spotify: mpsc::Sender<crate::spotify::SetupRequest>,
+    pub voice_key: Arc<crate::voice::key::KeyStore>,
 }
 
 /// Web server subsystem.
@@ -277,6 +279,10 @@ impl Subsystem for WebSubsystem {
             .route("/api/setup/complete", post(api::setup_complete_handler))
             .route("/api/logs", get(api::logs_handler))
             .nest("/api/ssh", ssh::router())
+            .nest(
+                "/api/voice/key",
+                key::router(state.services.voice_key.clone()),
+            )
             .route("/api/crashes", get(api::crashes_handler))
             .route(
                 "/api/crashes/{subsystem}",
@@ -693,6 +699,10 @@ async fn run_http_portal(
         .route("/api/setup/complete", post(api::setup_complete_handler))
         .route("/api/logs", get(api::logs_handler))
         .nest("/api/ssh", ssh::router())
+        .nest(
+            "/api/voice/key",
+            key::router(app_state.services.voice_key.clone()),
+        )
         .route("/api/crashes", get(api::crashes_handler))
         .route(
             "/api/crashes/{subsystem}",

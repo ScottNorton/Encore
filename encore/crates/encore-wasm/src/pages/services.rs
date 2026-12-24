@@ -7,6 +7,7 @@
 use super::assistant;
 use crate::components::{logo, section_header, toast};
 use crate::dom;
+use crate::press::{confirm_with_button, message_line, say};
 use crate::services::{self, change};
 use encore_common::config::parse_client_ip;
 use encore_common::service::{Change, Control, Service, Setting, Value};
@@ -229,6 +230,7 @@ fn row(setting: &Setting, service: &str) -> web_sys::Element {
                 });
                 field
             }
+            Control::Key => key(),
             Control::Unknown => {
                 let text = "Update this app to change it";
                 dom::el("span", "text-muted text-sm", Some(text))
@@ -236,6 +238,33 @@ fn row(setting: &Setting, service: &str) -> web_sys::Element {
         },
     );
     row
+}
+
+/// Asks the speaker for a new key, and shows it. It isn't kept anywhere, so once this page is closed,
+/// nobody can see it any more.
+fn key() -> web_sys::Element {
+    let all = dom::el("div", "service-key", None);
+    let button = dom::el("button", "btn", Some("Make a new key"));
+    let line = message_line();
+    let shown = dom::el("code", "", None);
+    for el in [&button, &line, &shown] {
+        dom::append(&all, el);
+    }
+    let buttons = [button.clone()];
+    dom::on_click(&button, move || {
+        let (line, shown, buttons) = (line.clone(), shown.clone(), buttons.clone());
+        dom::set_text(&shown, "");
+        wasm_bindgen_futures::spawn_local(async move {
+            let nothing = serde_json::json!({});
+            confirm_with_button("/api/voice/key", "", nothing, &line, &buttons, |key| {
+                let text = "Enter this in Home Assistant now. It won't be shown again.";
+                say(&line, "var(--green)", text);
+                dom::set_text(&shown, &key.unwrap_or_default());
+            })
+            .await;
+        });
+    });
+    all
 }
 
 /// A number between two buttons.

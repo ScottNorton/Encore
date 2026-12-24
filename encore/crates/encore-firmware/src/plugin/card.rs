@@ -71,6 +71,8 @@ pub enum Kind {
         get: fn(&Config) -> &str,
         set: fn(&mut Config, String),
     },
+    /// A key that the speaker makes. It isn't in the settings file.
+    Key { is_needed: fn(&Config) -> bool },
 }
 
 impl Card {
@@ -84,7 +86,11 @@ impl Card {
             has_logo: self.has_logo,
             has_page: self.has_page,
             is_assistant: self.manners == Manners::Voice,
-            settings: self.fields.iter().map(|f| f.describe(config)).collect(),
+            settings: self
+                .fields
+                .iter()
+                .filter_map(|f| f.describe(config))
+                .collect(),
             ..Default::default()
         }
     }
@@ -163,7 +169,7 @@ impl Card {
 }
 
 impl Field {
-    fn describe(&self, config: &Config) -> Setting {
+    fn describe(&self, config: &Config) -> Option<Setting> {
         let control = match &self.kind {
             Kind::Switch { get, .. } => Control::Switch { on: get(config) },
             Kind::Choice { options, get, .. } => Control::Choice {
@@ -192,13 +198,17 @@ impl Field {
             Kind::Address { get, .. } => Control::Address {
                 value: get(config).into(),
             },
+            Kind::Key { is_needed } => {
+                is_needed(config).then_some(())?;
+                Control::Key
+            }
         };
-        Setting {
+        Some(Setting {
             key: self.key.into(),
             name: self.name.into(),
             hint: self.hint.into(),
             control,
-        }
+        })
     }
 }
 
@@ -237,8 +247,18 @@ pub fn check(card: &Card) {
         assert!(tried(&mut config, Change::POWER, Value::Switch(on)));
         assert_eq!(card.describe(&config).on, on);
     }
-    for (i, field) in card.fields.iter().enumerate() {
-        let now = |config: &Config| card.describe(config).settings[i].control.clone();
+    for field in card.fields {
+        if let Kind::Key { .. } = field.kind {
+            // It isn't a setting, and nobody can bring one along.
+            for value in [Value::Choice("AAAA".into()), Value::Switch(true)] {
+                assert!(!tried(&mut config, field.key, value));
+            }
+            continue;
+        }
+        let now = |config: &Config| {
+            let mut settings = card.describe(config).settings.into_iter();
+            settings.find(|s| s.key == field.key).unwrap().control
+        };
         match now(&config) {
             Control::Switch { .. } => {
                 for on in [false, true] {
@@ -302,7 +322,7 @@ pub fn check(card: &Card) {
                     );
                 }
             }
-            Control::Unknown => panic!("{} can't be changed", field.key),
+            Control::Key | Control::Unknown => panic!("{} can't be changed", field.key),
         }
     }
     let before = toml::to_string(&config).unwrap();

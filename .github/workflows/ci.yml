@@ -63,7 +63,7 @@ jobs:
       - name: Play with Music Assistant's library
         run: make test-sendspin
 
-      - name: Talk with Home Assistant's library
+      - name: Talk with Home Assistant's libraries
         run: make test-voice
 
       - name: Lint (rustfmt + clippy)

@@ -15,6 +15,7 @@ mod crashlog;
 mod debug;
 mod debugger;
 mod entrance;
+mod esphome;
 mod group;
 mod home;
 #[cfg(target_os = "linux")]
@@ -296,10 +297,12 @@ async fn main() -> anyhow::Result<()> {
         // can broadcast from the very first event.
         let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (spotify_setup_tx, spotify_setup_rx) = mpsc::channel(4);
+        let voice_key = voice::key::KeyStore::open(voice::key::FILE.into(), &press::PRESS);
         let services = web::Services {
             desk: desk.clone(),
             settings: settings.clone(),
             spotify: spotify_setup_tx,
+            voice_key: voice_key.clone(),
         };
         let mut web = web::WebSubsystem::new(None, services);
         web.set_ws_tx(ws_tx.clone());
@@ -602,13 +605,26 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Voice assistant ──
         let (top, touches) = voice::Top::new();
+        let mac = home::mac_address().unwrap_or_else(|| {
+            warn!("Voice: the Wi-Fi has no address yet, so ESPHome can't tell two speakers apart");
+            "02:00:00:00:00:01".into()
+        });
         let parts = voice::Parts {
             microphone: microphone.clone(),
             muted: is_mic_muted,
             ring: voice_ring,
             touches,
-            announce: announcer(&network_cmd_tx, voice::ANNOUNCED_AS, |_| vec![]),
-            assistant: Arc::new(wyoming::Wyoming),
+            esphome: voice::Way {
+                assistant: Arc::new(esphome::Esphome { mac: mac.clone() }),
+                announce: announcer(&network_cmd_tx, esphome::ANNOUNCED_AS, move |name| {
+                    esphome::details(name, &mac)
+                }),
+            },
+            wyoming: voice::Way {
+                assistant: Arc::new(wyoming::Wyoming),
+                announce: announcer(&network_cmd_tx, wyoming::ANNOUNCED_AS, |_| vec![]),
+            },
+            key: voice_key.follow(),
         };
         mgr.start(Box::new(
             voice_plug.runner(|plug| voice::Voice::new(plug, &settings, parts)),
@@ -1109,7 +1125,7 @@ fn rand_u48() -> u64 {
 fn announcer(
     network: &tokio::sync::mpsc::Sender<network::NetworkCmd>,
     kind: &'static str,
-    details: fn(&str) -> Vec<String>,
+    details: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
 ) -> plugin::sign::Announce {
     let (latest, mut news) = tokio::sync::watch::channel(None);
     let network = network.clone();

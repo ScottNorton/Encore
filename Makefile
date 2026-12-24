@@ -51,7 +51,7 @@ help:
 	@echo "  make test-spotify-arm Run them on emulated 32-bit ARM (Linux)"
 	@echo "  make test-arm         Run the tests about numbers on emulated 32-bit ARM (Linux)"
 	@echo "  make test-sendspin    Play to two speakers with Music Assistant's library"
-	@echo "  make test-voice       Talk to a speaker with Home Assistant's library"
+	@echo "  make test-voice       Talk to a speaker with Home Assistant's libraries"
 	@echo "  make lint             rustfmt --check + clippy gate"
 	@echo "  make lint-app         Clippy gate for the desktop app"
 	@echo "  make app              Build desktop app"
@@ -110,9 +110,9 @@ test-sendspin:
 # The same for the voice assistant, with the library that Home Assistant talks to satellites with.
 test-voice:
 	python3 -m venv build/voice
-	build/voice/bin/pip install --quiet "wyoming==1.11.0"
+	build/voice/bin/pip install --quiet "wyoming==1.11.0" "aioesphomeapi==46.34.0"
 	cd encore && PYTHON=$(CURDIR)/build/voice/bin/python \
-		cargo test -p encore-firmware voice::tests::interop -- --ignored --nocapture
+		cargo test -p encore-firmware interop_with_the_library -- --ignored --nocapture
 
 # Format + lint gate: rustfmt --check first, then clippy. The -A lints are deferred
 # refactors, not bugs. encore-app is excluded (Tauri needs system GTK/webkit). encore-wasm

@@ -17,11 +17,13 @@
 pub mod protocol;
 
 use crate::plugin::lock;
-use crate::voice::{Assistant, Connection, Format, Line, News, Order};
+use crate::voice::{Assistant, Connection, Format, Host, Line, News, Order, Timers};
+
+/// What the speaker announces itself as.
+pub const ANNOUNCED_AS: &str = "_wyoming._tcp";
 use anyhow::{bail, Context, Result};
 use protocol::{read_event, write_event, WyomingEvent};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
@@ -45,8 +47,9 @@ pub struct Wyoming;
 
 #[async_trait::async_trait]
 impl Assistant for Wyoming {
-    async fn greet(&self, stream: TcpStream, name: &str) -> Result<Option<Box<dyn Connection>>> {
+    async fn greet(&self, stream: TcpStream, host: &Host) -> Result<Option<Box<dyn Connection>>> {
         stream.set_nodelay(true)?;
+        let name = host.name.as_str();
         let (reader, mut writer) = stream.into_split();
         let mut satellite = Satellite {
             name: name.to_string(),
@@ -130,7 +133,7 @@ async fn read(
     answers: mpsc::Sender<WyomingEvent>,
     run: &Run,
 ) -> Result<()> {
-    let mut timers = HashSet::new();
+    let mut timers = Timers::default();
     let mut has_pinged = false;
     loop {
         // Older ones don't ask.
@@ -158,7 +161,7 @@ async fn read(
     }
 }
 
-fn translate(event: WyomingEvent, timers: &mut HashSet<String>) -> Result<Option<News>> {
+fn translate(event: WyomingEvent, timers: &mut Timers) -> Result<Option<News>> {
     let text = |key: &str| event.data.get(key).and_then(Value::as_str);
     let number = |key: &str, usual| event.data.get(key).and_then(Value::as_u64).unwrap_or(usual);
     Ok(Some(match event.event_type.as_str() {
@@ -173,32 +176,9 @@ fn translate(event: WyomingEvent, timers: &mut HashSet<String>) -> Result<Option
         "audio-chunk" => News::Sound(event.payload),
         "audio-stop" => News::Received { asks: false },
         "run-pipeline" if text("start_stage") == Some("asr") => News::Asks,
-        "error" => {
-            // Only the code, because the text could repeat what was said.
-            let code = text("code").unwrap_or("no code");
-            if code == "duplicate_wake_up_detected" {
-                return Ok(Some(News::Ended)); // another speaker was faster
-            }
-            News::Failed {
-                no_wake_word: matches!(code, "wake-engine-missing" | "wake-provider-missing"),
-                why: code.to_string(),
-            }
-        }
-        "timer-finished" | "timer-cancelled" => {
-            let id = text("id").unwrap_or_default().to_string();
-            if event.event_type == "timer-cancelled" {
-                if !timers.remove(&id) {
-                    return Ok(None); // it is one that still runs
-                }
-                News::Timer(false)
-            } else {
-                if timers.len() >= 32 {
-                    timers.clear();
-                }
-                timers.insert(id);
-                News::Timer(true)
-            }
-        }
+        "error" => News::error(text("code").unwrap_or("no code")),
+        "timer-finished" => timers.is_over(text("id").unwrap_or_default()),
+        "timer-cancelled" => return Ok(timers.is_cancelled(text("id").unwrap_or_default())),
         _ => return Ok(None),
     }))
 }
@@ -275,6 +255,8 @@ async fn write(
             Order::StopListening => WyomingEvent::new("audio-stop", json!({})),
             Order::Heard => WyomingEvent::new("played", json!({})),
             Order::Cancel => bail!("somebody has interrupted it"),
+            // There is no way to say this. What still comes isn't heard.
+            Order::Enough | Order::Volume(_) => continue,
         };
         write_event(&mut writer, &event).await?;
     }

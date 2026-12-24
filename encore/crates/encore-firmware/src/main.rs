@@ -19,6 +19,7 @@ mod group;
 mod home;
 #[cfg(target_os = "linux")]
 mod homeassistant;
+mod http;
 #[cfg(target_os = "linux")]
 mod led;
 #[cfg(target_os = "linux")]

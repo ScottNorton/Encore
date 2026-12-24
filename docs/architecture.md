@@ -122,6 +122,15 @@ cleartext on the LAN. The API has no authentication, so browser requests from
 origins other than the device itself, the desktop app, or localhost are
 rejected, and CORS is limited to that same allowlist.
 
+Both servers also check the `Host` header of every request and only answer to names
+that can belong to the speaker: IP addresses, `localhost`, `tauri.localhost`, names
+without a dot, names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or
+`.fritz.box`, and the names in the `allowed_hosts` setting. Anything else gets a 403 that says to use
+the IP address. On the setup Wi-Fi, where every name leads to the speaker, pages opened
+under another name are redirected to `http://192.168.43.1/` instead. See
+[troubleshooting.md](troubleshooting.md#this-speaker-doesnt-answer-to-the-name-you-used)
+for networks with an unusual name.
+
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/api/system` | GET | System metrics (uptime, CPU, memory, firmware version) |

@@ -195,6 +195,24 @@ and [Music Assistant](sendspin.md#when-it-doesnt-work) explains it.
 2. The web server starts with Encore — if Encore is running, the dashboard should be available
 3. Try the AP: connect to `Invoke-XXXX` WiFi and access `https://encore.local` or `http://192.168.43.1`
 
+### "This speaker doesn't answer to the name you used"
+
+The dashboard only opens under names that can't belong to a website on the internet, so
+that no website can pass itself off as your speaker. Its IP address always works, and so do
+`encore.local`, names without a dot, and names ending in `.local`, `.lan`, `.home`,
+`.home.arpa`, `.internal` or `.fritz.box`.
+
+If your router gives devices another ending, or you use a domain of your own, either:
+
+- open the dashboard by the speaker's IP address, which your router's device list shows, or
+- open **Settings > System > Advanced** in the dashboard, enter the full name, such as
+  `speaker.example.com`, under **Extra Host Names**, and save. It works at once, without a
+  reboot. Each entry allows exactly that name, and wildcards aren't accepted. The setting
+  is `allowed_hosts` in [the configuration](config-reference.md#network).
+
+Only add names whose DNS you or your router control. The speaker's certificate doesn't
+cover them, so the browser keeps warning about it even with the CA installed.
+
 ### Can't SSH into device
 
 - Default credentials: `root` / `ridiculous`

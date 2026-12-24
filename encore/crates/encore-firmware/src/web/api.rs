@@ -135,6 +135,7 @@ pub async fn config_save_handler(
     State(state): State<Arc<super::AppState>>,
     Json(mut config): Json<EncoreConfigFile>,
 ) -> (StatusCode, Json<Value>) {
+    let host_names = config.network.allowed_hosts.clone();
     let saved = state.services.settings.replace(|existing| {
         // Absent keeps the stored address, as for the secrets below. Blank clears it.
         let allowed_ip = &mut config.wyoming.allowed_ip;
@@ -160,6 +161,7 @@ pub async fn config_save_handler(
     });
     match saved {
         Ok(_) => {
+            crate::web::host::HOST_NAMES.set_extra(&host_names);
             info!("API: config saved to {}", CONFIG_PATH);
             // Refresh open dashboards: they save their whole copy of the config,
             // so an old one would undo this save.

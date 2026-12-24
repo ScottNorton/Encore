@@ -868,6 +868,8 @@ async fn main() -> anyhow::Result<()> {
                             if let Err(e) = saved {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
+                                web::host::HOST_NAMES
+                                    .set_extra(&settings.read().network.allowed_hosts);
                                 info!("ClientMsg: config saved");
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));

@@ -389,6 +389,24 @@ pub struct NetworkConfig {
     pub ap_ssid: Option<String>,
     /// Custom AP password override. If unset, defaults to `ridiculous`.
     pub ap_password: Option<String>,
+    /// Extra host names the dashboard may be opened under, each as a whole
+    /// (e.g. ["speaker.example.com"]). Names home networks use always work.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Normalize one host name: lower case, without a trailing dot. Wildcards, bare
+/// endings, ports and URLs are rejected, so an entry can only ever mean one name.
+pub fn parse_host_name(text: &str) -> Option<String> {
+    let name = text.trim().to_ascii_lowercase();
+    let name = name.strip_suffix('.').unwrap_or(&name);
+    let valid = name.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    valid.then(|| name.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1085,6 +1103,36 @@ loudness = "deafening"
         let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
         assert!(cfg.spotify.enabled); // field-level default kicks in
         assert_eq!(cfg.spotify.loudness(), "auto", "nothing else gets through");
+    }
+
+    #[test]
+    fn network_section_from_before_allowed_hosts_still_loads() {
+        let cfg: EncoreConfigFile = toml::from_str("[network]\nwifi_ssid = \"MyWifi\"\n").unwrap();
+        assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("MyWifi"));
+        assert!(cfg.network.allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn a_host_name_entry_means_exactly_one_name() {
+        assert_eq!(
+            parse_host_name(" Speaker.Example.com. ").as_deref(),
+            Some("speaker.example.com")
+        );
+        for bad in [
+            "",
+            ".",
+            "*",
+            "*.example.com",
+            ".example.com",
+            "speaker..example.com",
+            "speaker.example.com:443",
+            "https://speaker.example.com",
+            "speaker.example.com/",
+            "a.example b.example",
+            "[::1]",
+        ] {
+            assert_eq!(parse_host_name(bad), None, "accepted {bad:?}");
+        }
     }
 
     #[test]

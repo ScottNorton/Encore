@@ -12,6 +12,8 @@
 pub mod api;
 mod certstore;
 mod fallback;
+pub mod host;
+mod log_limit;
 pub mod tls;
 
 pub mod log_layer;
@@ -313,12 +315,16 @@ impl Subsystem for WebSubsystem {
             .layer(axum::middleware::from_fn(origin_gate))
             .layer(cors_layer());
 
-        // Read device name from config for TLS cert generation
-        let device_name = std::fs::read_to_string(CONFIG_PATH)
-            .ok()
-            .and_then(|s| toml::from_str::<encore_common::config::EncoreConfigFile>(&s).ok())
-            .map(|c| c.device.name)
-            .unwrap_or_else(|| "Encore".into());
+        let config =
+            encore_common::config::EncoreConfigFile::load(CONFIG_PATH.as_ref()).unwrap_or_default();
+        host::HOST_NAMES.set_extra(&config.network.allowed_hosts);
+        // For TLS cert generation
+        let device_name = config.device.name;
+
+        // Outermost, so nothing above answers to a name that isn't the speaker's.
+        let app = app.layer(axum::middleware::from_fn(|req, next| {
+            host::host_gate(&host::HOST_NAMES, req, next)
+        }));
 
         // Build TLS config: try the runtime CA-signed cert, then the build-provided
         // pair, then a throwaway in-memory cert
@@ -688,7 +694,10 @@ async fn run_http_portal(
             http_local_gate(req, next, https_port)
         }))
         .layer(axum::middleware::from_fn(origin_gate))
-        .layer(cors_layer());
+        .layer(cors_layer())
+        .layer(axum::middleware::from_fn(|req, next| {
+            host::host_gate(&host::HOST_NAMES, req, next)
+        }));
 
     let socket = tokio::net::TcpSocket::new_v4().context("create HTTP portal socket")?;
     socket.set_reuseaddr(true).ok();
@@ -773,20 +782,20 @@ async fn portal_fallback(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     req: axum::extract::Request,
 ) -> Response {
-    let from_ap =
-        matches!(addr.ip(), std::net::IpAddr::V4(v4) if v4.octets()[..3] == [192, 168, 43]);
-    if from_ap && is_captive_portal_probe(req.uri().path()) {
-        return axum::response::Redirect::temporary("http://192.168.43.1/").into_response();
+    if host::on_setup_wifi(addr.ip()) && is_captive_portal_probe(req.uri().path()) {
+        return axum::response::Redirect::temporary(host::AP_DASHBOARD).into_response();
     }
     static_handler(req.uri().clone()).await
 }
 
 // ── Cross-origin policy ─────────────────────────────────────────────────
 //
-// The API has no auth — LAN reachability is the trust boundary — so the one
-// control against a hostile web page riding the user's browser is the Origin
-// header: attacker-visible but not forgeable from a page. Two pieces:
+// The API has no auth — LAN reachability is the trust boundary — so what keeps
+// a hostile web page from riding the user's browser are the Host and Origin
+// headers: attacker-visible but not forgeable from a page. Three pieces:
 //
+// - `host::host_gate` runs first and refuses host names that can't belong to
+//   the speaker. The other two rely on it: they trust the request's own Host.
 // - `origin_gate` rejects browser requests from unknown origins server-side.
 //   This is what actually protects /ws (WebSocket upgrades ignore CORS) and
 //   state-changing simple POSTs like /api/update (CORS never blocks the
@@ -838,7 +847,11 @@ async fn origin_gate(req: axum::extract::Request, next: axum::middleware::Next) 
             .get(header::HOST)
             .and_then(|v| v.to_str().ok());
         if !origin_allowed(origin, host) {
-            warn!("Web: rejected cross-origin request from {}", origin);
+            static REJECTED: log_limit::LogLimit = log_limit::LogLimit::new();
+            REJECTED.warn(&format!(
+                "Web: rejected cross-origin request from {}",
+                origin
+            ));
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
     }

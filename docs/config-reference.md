@@ -90,6 +90,7 @@ enabled = false
 # wifi_password = "secret"
 # ap_ssid = "Invoke-XXXX"     # override auto-generated AP SSID
 # ap_password = "ridiculous"   # override default AP password
+# allowed_hosts = ["speaker.example.com"]   # extra names for the dashboard
 
 [vpn]
 enabled = false
@@ -331,6 +332,7 @@ WiFi client and access point configuration.
 | `wifi_password` | string or null | *unset* | WiFi network password (WPA2). |
 | `ap_ssid`       | string or null | *auto*  | Override the AP SSID. Defaults to `Invoke-XXXX` (last 4 hex of WiFi MAC). |
 | `ap_password`   | string or null | `"ridiculous"` | Override the AP password. |
+| `allowed_hosts` | array of strings | `[]`  | Extra host names the dashboard may be opened under, each a full name such as `"speaker.example.com"`. IP addresses, `.local` and the usual home network names always work. Changes saved from the dashboard or the API take effect immediately. See [troubleshooting](troubleshooting.md#this-speaker-doesnt-answer-to-the-name-you-used). |
 
 When `wifi_ssid` is unset, the device stays in AP mode (SSID `Invoke-XXXX` where XXXX
 is derived from the WiFi MAC, password `ridiculous`). When WiFi credentials are set, the device connects to WiFi on boot. Once

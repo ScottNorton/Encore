@@ -30,7 +30,7 @@ On launch, the app shows a **Connect** screen:
 3. In the Tauri app (not browser), you can also tap **Scan Network** to discover speakers
    via mDNS. Discovered speakers appear as clickable items.
 
-Once connected, you get the full dashboard -- the same 8 tab pages, gear menu, setup wizard,
+Once connected, you get the full dashboard -- the same pages, settings, setup wizard,
 and real-time WebSocket telemetry as the browser version.
 
 On desktop, the standard title bar is replaced with custom window controls (minimize,
@@ -39,11 +39,12 @@ for a phone-like layout but freely resizable.
 
 ## TLS Certificates
 
-The speaker generates a self-signed CA on first boot and serves HTTPS on port 443. The
-app's webview accepts self-signed certificates automatically, so TLS works out of the box
-with no setup.
+The app doesn't use HTTPS. It connects to the speaker without encryption on port 80, and the
+firmware currently accepts that only over the speaker's own WiFi (`Invoke-XXXX`,
+`192.168.43.1`) and over USB (`10.55.55.1`). It sends every other device to HTTPS, so the app
+can't connect over your home network. There, open `https://encore.local` in a browser instead.
 
-For browser-based access where you want a trusted green padlock, see the
+For a trusted green padlock in the browser, see the
 [HTTPS / TLS Setup](troubleshooting.md#https--tls-setup) section in troubleshooting.
 
 ## Building from Source

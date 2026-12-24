@@ -125,8 +125,8 @@ channels to form pairs. See [docs/groups.md](docs/groups.md).
 > Proof-of-concept stage: tested against a live Home Assistant instance with a single
 > speaker. The group-related entities have not been tested. Feedback is welcome.
 
-MQTT integration with auto-discovery. The speaker registers as a media player, light
-(LED ring), and sensors in Home Assistant. See [docs/home-assistant.md](docs/home-assistant.md).
+MQTT integration with auto-discovery. The speaker shows up as a light (the LED ring), a volume
+control, and sensors in Home Assistant. See [docs/home-assistant.md](docs/home-assistant.md).
 
 ### Wyoming Voice Satellite (experimental)
 
@@ -197,6 +197,7 @@ on top of that while Spotify is set up.
 | LED | Ring animations at 30 fps, MCU button events | |
 | Group | Multi-speaker synchronized playback | |
 | Wake Word | Detection framework (stub detector, needs an engine) | |
+| Sense | Optional: reports to Home Assistant whether the room is quiet, active, or loud | |
 
 Subsystems marked auto-restart recover from crashes automatically. The audio mixer is
 lock-free (ring buffers, no mutexes on the real-time path) and mixes four sources with
@@ -265,7 +266,7 @@ which is not distributed in this repo. The [flashing guide](docs/flashing.md) ex
 to get it and how to set up the `uboot/` directory. After the first flash, updates are over
 the air:
 
-1. Open the dashboard's Update tab
+1. In the dashboard, open **Settings > System > Firmware update**
 2. Upload `rootfs.squashfs` for a full system update, or just the Encore binary for a
    firmware-only update
 3. The speaker flashes itself and reboots

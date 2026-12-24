@@ -761,6 +761,7 @@ async fn main() -> anyhow::Result<()> {
                 let mut ha_sub =
                     homeassistant::HomeAssistantSubsystem::new(host, port, user, pass, Some(ha_tx));
                 ha_sub.set_ws_rx(ws_tx.subscribe());
+                ha_sub.set_speaker_id(load_ha_speaker_id().as_deref());
                 if let Some(sense_rx) = sense_rx_for_ha {
                     ha_sub.set_sense_rx(sense_rx, &sense_device_name);
                 }
@@ -1293,6 +1294,14 @@ fn load_ha_config() -> Option<(String, Option<u16>, Option<String>, Option<Strin
     parse_ha_config(&content)
 }
 
+/// The speaker's own name on the MQTT broker, if one is set.
+#[cfg(target_os = "linux")]
+fn load_ha_speaker_id() -> Option<String> {
+    let path = std::path::Path::new("/lsync/encore/config.toml");
+    let config = encore_common::config::EncoreConfigFile::load(path).ok()?;
+    config.homeassistant.speaker_id
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>, Option<String>)> {
     let table: toml::Table = content.parse().ok()?;
@@ -1303,8 +1312,10 @@ fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>
             return Some((
                 settings.mqtt_host.filter(|host| !host.trim().is_empty())?,
                 settings.mqtt_port,
-                settings.mqtt_user,
-                settings.mqtt_password,
+                settings.mqtt_user.filter(|user| !user.is_empty()),
+                settings
+                    .mqtt_password
+                    .filter(|password| !password.is_empty()),
             ));
         }
         if settings.mqtt_host.is_some() {
@@ -1355,6 +1366,21 @@ mod tests {
 
         content.push_str("\n[mqtt]\nhost = \"legacy.example\"\n");
         assert_eq!(parse_ha_config(&content).unwrap().0, "broker.example");
+    }
+
+    #[test]
+    fn an_empty_mqtt_login_counts_as_none() {
+        let content = r#"
+[homeassistant]
+enabled = true
+mqtt_host = "broker.example"
+mqtt_user = ""
+mqtt_password = ""
+"#;
+        assert_eq!(
+            parse_ha_config(content),
+            Some(("broker.example".into(), None, None, None))
+        );
     }
 
     #[test]

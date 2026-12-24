@@ -482,7 +482,8 @@ impl Subsystem for NetworkSubsystem {
         loop {
             tokio::select! {
                 _ = firewall_check.tick() => {
-                    let _ = tokio::task::spawn_blocking(firewall::keep_block).await;
+                    // This can wait for others, so nothing here waits for it.
+                    tokio::task::spawn_blocking(firewall::look_after);
                 }
                 _ = ticker.tick() => {
                     // Heartbeat

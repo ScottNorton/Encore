@@ -218,6 +218,16 @@ async fn main() -> anyhow::Result<()> {
         web.set_ap_active(ap_active.clone());
         web.set_safe_mode(safe_mode);
         web.set_boot_source(boot_source.clone());
+        // Who may use the voice satellite. Every way of saving settings updates it.
+        let (voice_access_tx, voice_access_rx) = tokio::sync::watch::channel(
+            encore_common::config::EncoreConfigFile::load(std::path::Path::new(
+                "/lsync/encore/config.toml",
+            ))
+            .unwrap_or_default()
+            .wyoming
+            .allowed_client(),
+        );
+        web.set_voice_access_tx(voice_access_tx.clone());
         let debug_state = Arc::new(debug::DebugState::new());
         web.set_debug_state(debug_state);
         let client_rx = web.take_client_rx();
@@ -249,7 +259,15 @@ async fn main() -> anyhow::Result<()> {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
             ))
-            .unwrap_or_default();
+            .unwrap_or_else(|e| {
+                tracing::error!(
+                    "Config: /lsync/encore/config.toml can't be used, starting with the \
+                     default settings: {}. Fix the file and reboot. Saving settings before \
+                     that starts a new file and keeps this one as config.toml.bad.",
+                    e
+                );
+                Default::default()
+            });
             audio.apply_power_config(&cfg.audio);
             audio.apply_eq_config(&cfg.eq);
             audio.apply_drc_config(&cfg.drc);
@@ -284,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
         let sense_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
         let playback_flag = audio.playback_active_flag();
         let mic_test_active = audio.mic_test_flag();
+        let mic_mute = audio.mic_mute(audio_cmd_tx.clone());
         let thermal_flag = audio.thermal_flag();
 
         mgr.start(Box::new(audio));
@@ -364,26 +383,19 @@ async fn main() -> anyhow::Result<()> {
         mgr.start(Box::new(wdt));
 
         // ── Resolve group peer_id early (before mDNS starts advertising) ──
-        let group_peer_id = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            cfg.group.peer_id.clone().unwrap_or_else(|| {
-                let id = format!(
+        let group_peer_id = encore_common::config::EncoreConfigFile::ensure_peer_id(
+            std::path::Path::new("/lsync/encore/config.toml"),
+            || {
+                format!(
                     "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
                     rand_u32(),
                     rand_u16(),
                     rand_u16(),
                     rand_u16(),
                     rand_u48()
-                );
-                let mut save_cfg = cfg;
-                save_cfg.group.peer_id = Some(id.clone());
-                let _ = save_cfg.save(std::path::Path::new("/lsync/encore/config.toml"));
-                id
-            })
-        };
+                )
+            },
+        );
 
         // ── Network ──
         let (network_cmd_tx, network_cmd_rx) = mpsc::channel::<network::NetworkCmd>(32);
@@ -650,6 +662,7 @@ async fn main() -> anyhow::Result<()> {
 
         {
             let mut wyoming_sub = wyoming::WyomingSubsystem::new(
+                voice_access_rx,
                 wyoming_slot,
                 wyoming_mic,
                 Some(voice_cmd_tx),
@@ -717,6 +730,7 @@ async fn main() -> anyhow::Result<()> {
                 let mut ha_sub =
                     homeassistant::HomeAssistantSubsystem::new(host, port, user, pass, Some(ha_tx));
                 ha_sub.set_ws_rx(ws_tx.subscribe());
+                ha_sub.set_speaker_id(load_ha_speaker_id().as_deref());
                 if let Some(sense_rx) = sense_rx_for_ha {
                     ha_sub.set_sense_rx(sense_rx, &sense_device_name);
                 }
@@ -787,11 +801,10 @@ async fn main() -> anyhow::Result<()> {
         // ── Button routing task ──
         if let Some(mut button_rx) = button_rx {
             let spotify_tx_btn = spotify_cmd_tx.clone();
-            let audio_tx_btn = audio_cmd_tx.clone();
+            let mic_mute_btn = mic_mute.clone();
             let led_tx_btn = led_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
-            let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
                 use encore_common::protocol::SpotifyAction;
                 while let Some(action) = button_rx.recv().await {
@@ -814,12 +827,8 @@ async fn main() -> anyhow::Result<()> {
                             let _ = wyoming_trigger_tx.try_send(());
                         }
                         led::ButtonAction::MicToggle => {
-                            let current = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
-                            let toggled = !current;
-                            mic_muted.store(toggled, std::sync::atomic::Ordering::Relaxed);
-                            info!("Button: mic mute = {}", toggled);
-                            let _ = audio_tx_btn
-                                .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
+                            let muted = mic_mute_btn.toggle();
+                            info!("Button: mic mute = {}", muted);
                         }
                         led::ButtonAction::WifiSetup => {
                             info!("Button: WiFi setup requested");
@@ -912,6 +921,7 @@ async fn main() -> anyhow::Result<()> {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
                                 info!("ClientMsg: config saved");
+                                wyoming::publish_access(&voice_access_tx, &cfg.wyoming);
                                 broadcast_config(&ws_tx_route);
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));
@@ -1014,8 +1024,7 @@ async fn main() -> anyhow::Result<()> {
                                 audio_tx.try_send(audio::subsystem::AudioCmd::SetDspVolume(level));
                         }
                         ClientMsg::SetMicMute(muted) => {
-                            let _ =
-                                audio_tx.try_send(audio::subsystem::AudioCmd::SetMicMute(muted));
+                            mic_mute.set(muted);
                         }
                         // Hardware explorer: DAC register read (async with oneshot reply)
                         ClientMsg::DacRegRead { page, reg } => {
@@ -1249,18 +1258,49 @@ fn mic_compute_levels(samples: &[i16]) -> (f32, f32) {
     ((sum_sq / n).sqrt() as f32, peak as f32)
 }
 
-/// Load Home Assistant MQTT config from /lsync/encore/config.toml.
-/// Returns None if file missing or [mqtt] section absent.
+/// Load the dashboard's MQTT settings, with a fallback for older [mqtt] files.
 #[cfg(target_os = "linux")]
 fn load_ha_config() -> Option<(String, Option<u16>, Option<String>, Option<String>)> {
     let content = std::fs::read_to_string("/lsync/encore/config.toml").ok()?;
+    parse_ha_config(&content)
+}
+
+/// The speaker's own name on the MQTT broker, if one is set.
+#[cfg(target_os = "linux")]
+fn load_ha_speaker_id() -> Option<String> {
+    let path = std::path::Path::new("/lsync/encore/config.toml");
+    let config = encore_common::config::EncoreConfigFile::load(path).ok()?;
+    config.homeassistant.speaker_id
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_ha_config(content: &str) -> Option<(String, Option<u16>, Option<String>, Option<String>)> {
     let table: toml::Table = content.parse().ok()?;
+    if let Some(settings) = table.get("homeassistant") {
+        let settings: encore_common::config::HomeAssistantConfig =
+            settings.clone().try_into().ok()?;
+        if settings.enabled {
+            return Some((
+                settings.mqtt_host.filter(|host| !host.trim().is_empty())?,
+                settings.mqtt_port,
+                settings.mqtt_user.filter(|user| !user.is_empty()),
+                settings
+                    .mqtt_password
+                    .filter(|password| !password.is_empty()),
+            ));
+        }
+        if settings.mqtt_host.is_some() {
+            return None;
+        }
+        // An unconfigured dashboard table can coexist with a legacy MQTT setup.
+    }
+
     let mqtt = table.get("mqtt")?.as_table()?;
     let host = mqtt.get("host")?.as_str()?.to_string();
     let port = mqtt
         .get("port")
         .and_then(|v| v.as_integer())
-        .map(|v| v as u16);
+        .and_then(|v| u16::try_from(v).ok());
     let user = mqtt
         .get("user")
         .and_then(|v| v.as_str())
@@ -1270,4 +1310,75 @@ fn load_ha_config() -> Option<(String, Option<u16>, Option<String>, Option<Strin
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     Some((host, port, user, password))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ha_config;
+
+    #[test]
+    fn uses_dashboard_mqtt_settings_after_save() {
+        let mut config = encore_common::config::EncoreConfigFile::default();
+        config.homeassistant.enabled = true;
+        config.homeassistant.mqtt_host = Some("broker.example".into());
+        config.homeassistant.mqtt_port = Some(1884);
+        config.homeassistant.mqtt_user = Some("example-user".into());
+        config.homeassistant.mqtt_password = Some("example-password".into());
+        let mut content = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(
+            parse_ha_config(&content),
+            Some((
+                "broker.example".into(),
+                Some(1884),
+                Some("example-user".into()),
+                Some("example-password".into()),
+            ))
+        );
+
+        content.push_str("\n[mqtt]\nhost = \"legacy.example\"\n");
+        assert_eq!(parse_ha_config(&content).unwrap().0, "broker.example");
+    }
+
+    #[test]
+    fn an_empty_mqtt_login_counts_as_none() {
+        let content = r#"
+[homeassistant]
+enabled = true
+mqtt_host = "broker.example"
+mqtt_user = ""
+mqtt_password = ""
+"#;
+        assert_eq!(
+            parse_ha_config(content),
+            Some(("broker.example".into(), None, None, None))
+        );
+    }
+
+    #[test]
+    fn respects_disabled_dashboard_mqtt_settings() {
+        let content = r#"
+[homeassistant]
+enabled = false
+mqtt_host = "broker.example"
+
+[mqtt]
+host = "legacy.example"
+"#;
+        assert_eq!(parse_ha_config(content), None);
+    }
+
+    #[test]
+    fn supports_legacy_mqtt_with_unconfigured_dashboard_settings() {
+        let content = r#"
+[homeassistant]
+enabled = false
+
+[mqtt]
+host = "legacy.example"
+"#;
+        assert_eq!(
+            parse_ha_config(content),
+            Some(("legacy.example".into(), None, None, None))
+        );
+    }
 }

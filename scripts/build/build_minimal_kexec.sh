@@ -1,10 +1,10 @@
 #!/bin/bash
-# scripts/build_minimal_kexec.sh — Build absolutely minimal kernel for kexec boot testing
+# scripts/build/build_minimal_kexec.sh — Build absolutely minimal kernel for kexec boot testing
 # Uses embedded initramfs, CONFIG_SMP=n, minimal drivers
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 BUSYBOX="$REPO_ROOT/tools/busybox-1.36.1/busybox"
 TINY="$REPO_ROOT/firmware/initramfs_tiny"

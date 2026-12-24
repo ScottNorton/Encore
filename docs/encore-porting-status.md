@@ -8,7 +8,7 @@ against Encore's Rust implementation status.
 **Encore source**: `encore/crates/` (Rust workspace), `rootfs/` (overlay)
 
 > **Note (snapshot):** This audit is a point-in-time cross-reference (see the date at the
-> bottom). Some items listed below as not-yet-ported have since landed in Encore — most
+> bottom), and so is the scorecard in section 13. Some items listed below as not-yet-ported have since landed in Encore — most
 > notably native microphone capture (`audio/capture.rs`, replacing `arecord`) and DSP event
 > handling (bootup, version, mic mute) in `mcu/dsp.rs`. When a row disagrees with the
 > source tree, trust the source tree.
@@ -53,8 +53,8 @@ Encore hooks in at `mount_partition.sh`, replacing Podium and all downstream dae
 ### Boot chain porting gaps
 
 1. **WiFi module loading** — `wpa_supplicant_setup.sh` loads `mlan.ko` + `sd8xxx.ko`. Still required as shell (kernel module loading can't be done from userspace Rust without `init_module` syscall, which isn't worth the complexity).
-2. **AP mode** — `start_ap.sh` configures hostapd + dnsmasq. Could be ported to Rust but low priority since it works.
-3. **Firewall** — `iptables` binary is missing on device. Encore's `network/firewall.rs` exists but can't apply rules without it.
+2. **AP mode** — done. Encore runs hostapd + dnsmasq itself (`network/ap.rs`). `start_ap.sh` remains for safe mode, when Encore isn't running.
+3. **Firewall** — done. `iptables` is part of the stock rootfs, and `network/firewall.rs` sets the rules at startup: incoming connections only from the local network. The kernel has no `conntrack` module, so Encore uses the older `state` module.
 
 ---
 
@@ -78,7 +78,7 @@ via its `SubsystemManager`.
 | `visual-ui` | `/usr/bin/visual-ui` | 651 KB | :no_entry: | — (LED visual feedback; Encore has `led.rs`) |
 | `factory-test` | `/usr/bin/factory-test` | 1.1 MB | :no_entry: | — (factory testing; not needed) |
 | `crash-uploader-HK.sh` | `/usr/bin/crash-uploader-HK.sh` | script | :no_entry: | — (Harman telemetry; removed) |
-| `device_auto_recovery.sh` | script | script | :red_circle: | — Not ported. Encore's `watchdog.rs` handles process hangs only, NOT the stock overheat-protection reboot (90/95 C). See [feature-and-hardware-gaps.md](feature-and-hardware-gaps.md) finding 2. |
+| `device_auto_recovery.sh` | script | script | :red_circle: | — Script not ported. Encore has its own overheat protection: it mutes the amp at 95 C and unmutes it at 85 C, instead of rebooting. See [feature-and-hardware-gaps.md](feature-and-hardware-gaps.md) finding 2. |
 
 ---
 
@@ -130,8 +130,8 @@ Ghidra decompilation of `mcu-interface` (2,624 functions) revealed:
 | Firmware upload (SPI) | :white_check_mark: | `mcu/dsp.rs` | 160 KB, bit-reversed, 1 MHz, 4-byte chunks |
 | IO Expander DSP reset | :white_check_mark: | `mcu/io_expander.rs` | Toggle bit 0 |
 | Volume command | :white_check_mark: | `mcu/dsp.rs` | Message type 0x0000, data `[0x04, level]` |
-| Mic mute command | :red_circle: | — | Message type 0x0000, data `[0x09, 0/1]` — decoded via Ghidra |
-| Get version command | :red_circle: | — | Message type 0x0000, data `[0x08]` — response: 4 bytes (V.X.X.X) |
+| Mic mute command | :white_check_mark: | `mcu/dsp.rs` | Message type 0x0000, data `[0x09, 0/1]` — decoded via Ghidra |
+| Get version command | :white_check_mark: | `mcu/dsp.rs` | Message type 0x0000, data `[0x08]` — response: 4 bytes (V.X.X.X) |
 | HW test command | :no_entry: | — | Message type 0x0002, data `[0x03, param]` — factory only |
 | Memory dump command | :no_entry: | — | Message type 0x0000, data `[0x0c, addr_lo, addr_hi]` — debug only |
 | DSP firmware internals | :red_circle: | — | ADSP-21489 SHARC ISA; beamforming/AEC/EQ baked into firmware |
@@ -272,11 +272,11 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 |--------|---------|-----------|----------------------|
 | `wpa_supplicant` | WiFi 802.11 association | Boot script + Encore network | No — kernel requires it |
 | `wpa_cli` | WiFi management commands | Boot scripts, Encore `wpa.rs` | No — talks to wpa_supplicant |
-| `hostapd` | WiFi AP mode | `start_ap.sh` | No — kernel requires it |
-| `dnsmasq` | DNS/DHCP for AP mode | `start_ap.sh` | Not worth it |
-| `arecord` | Mic capture (16kHz S16_LE) | Encore `wyoming/` | :white_check_mark: Yes — direct PCM ioctls like `pcm.rs` |
+| `hostapd` | WiFi AP mode | Encore `ap.rs`, `start_ap.sh` | No — kernel requires it |
+| `dnsmasq` | DNS/DHCP for AP mode and USB | Encore `ap.rs`, `start_ap.sh`, `usb_gadget.sh` | Not worth it |
+| `arecord` | Mic capture (16kHz S16_LE) | Removed | :white_check_mark: Already replaced by `audio/capture.rs` |
 | `ifconfig` | Get interface IP | Encore `network/mod.rs` | :white_check_mark: Yes — parse `/proc/net/fib_trie` or netlink |
-| `iptables` | Firewall rules | `S01firewall` | :large_orange_diamond: Missing on device; needs cross-compile or netlink |
+| `iptables` | Firewall rules | `S01firewall` | Not needed — the stock binary (`/usr/sbin/iptables`) works |
 | `insmod` | Load kernel modules | Boot scripts | No — need `init_module` syscall |
 | `i2c_mute` | Boot-time I2C mute | `S00audiomute` | :white_check_mark: Static C binary (9.5 KB), runs before Encore starts |
 | `amixer` | ALSA mixer control | Removed | :white_check_mark: Already replaced by `alsa_ctl.rs` |
@@ -309,6 +309,8 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 | Firewall | `iptables` | :red_circle: Missing | `network/firewall.rs` exists but can't run |
 | mDNS (Spotify discovery) | `mdnsd` (stock) + librespot | :white_check_mark: | librespot handles mDNS |
 | DNS resolution fix | `auto_wifi_firewall.sh` | :red_circle: Shell | Writes gateway IP to `/etc/resolv.conf` |
+
+**Correction to the table**: the firewall is not missing. `iptables` comes with the stock rootfs, and Encore's rules have been checked on a real speaker.
 
 ### USB RNDIS network gadget — :white_check_mark: Working (verified on hardware 2026-06-17)
 
@@ -471,20 +473,12 @@ Output in `vendor/ghidra_output/`.
 
 ### What's Left to Port
 
-**High priority** (functionality gaps):
-1. `arecord` replacement — Direct PCM capture ioctls for Wyoming mic input
-2. `ifconfig` replacement — Parse procfs for IP detection
-3. iptables cross-compile — Or use Rust netfilter crate for firewall
-
 **Medium priority** (improvements):
-5. DSP mic mute command — Add `[0x09, 0/1]` for privacy button (protocol decoded)
-6. DSP version query — Add `[0x08]` for diagnostics (protocol decoded)
-7. DSP event handling — Read GPIO 3 interrupt + SPI responses (bootup, version, errors)
+1. `ifconfig` replacement — Parse procfs for IP detection
+2. DSP event handling — The code is there but off by default. Set `ENCORE_DSP_EVENTS=1` to write the events to the log
 
 **Low priority** (works as shell):
-8. AP mode setup — hostapd/dnsmasq shell scripts work fine
-9. WiFi module loading — insmod in shell is fine
-10. DNS fix — Shell resolv.conf write is fine
+3. WiFi module loading — insmod in shell is fine
 
 **Resolved** (no longer needed):
 - ~~I2C 0x10 / 0x64 initialization~~ — 0x10 is a bitmask, 0x64 is unused
@@ -492,7 +486,11 @@ Output in `vendor/ghidra_output/`.
 - ~~MCU undocumented commands~~ — All commands now documented
 
 **Resolved**:
-11. ~~Bluetooth A2DP~~ — Works; was startup ordering bug, fixed by managing full lifecycle in Encore
+- ~~Microphone capture~~ — `audio/capture.rs`
+- ~~DSP mic mute and version query~~ — `mcu/dsp.rs`
+- ~~AP mode setup~~ — `network/ap.rs`
+- ~~Firewall~~ — the stock `iptables` works
+- ~~Bluetooth A2DP~~ — Works; was startup ordering bug, fixed by managing full lifecycle in Encore
 
 ---
 
@@ -508,7 +506,7 @@ From vendor source and U-Boot environment:
 | 3 | — | ~6.6 MB | CPIO | — | Recovery kernel (EBE480) |
 | 4 | — | varies | YAFFS2 | `/factory_setting` | Factory data (MAC, certs) |
 | 5-10 | — | varies | — | — | Unknown / reserved |
-| 11 | — | ~4 MB | YAFFS2 | `/lsync` | Writable config/data |
+| 11 | — | 123 MB | YAFFS2 | `/lsync` | Writable config/data |
 | 12+ | — | ~78 MB | SquashFS | `/` (rootfs) | Stock rootfs (121E680) |
 
 ---
@@ -556,7 +554,7 @@ User volume (0-100) → ALSA mixer → snd_mixer_selem_set_playback_volume_all()
 ```
 
 ### Encore Equivalent
-Encore's volume path: MCU volume ring event → `AudioCmd::SetVolume` → DAC register write + DSP volume command. Simpler than stock (no ducking/fading), but functional. Ducking could be added later if needed for Wyoming voice overlay.
+Encore's volume path: MCU volume ring event → `AudioCmd::SetVolume` → DAC register write + DSP volume command. The mixer lowers the music while a voice answer plays (`tts_duck_percent`).
 
 ---
 

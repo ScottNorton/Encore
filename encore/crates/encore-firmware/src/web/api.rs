@@ -4,11 +4,13 @@
 //! These endpoints work independently of inter-subsystem channels.
 
 use axum::body::Bytes;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 const CONFIG_PATH: &str = "/lsync/encore/config.toml";
@@ -101,6 +103,15 @@ fn keep_existing_secret(incoming: &mut Option<String>, existing: &Option<String>
     }
 }
 
+/// The config without its secrets. Only settings Encore knows are included: a table or
+/// key it doesn't expect, such as a misspelled password field, would get past the
+/// redaction.
+fn readable_config(path: &std::path::Path) -> anyhow::Result<toml::Value> {
+    let mut val = toml::Value::try_from(EncoreConfigFile::load(path)?)?;
+    redact_secrets(&mut val);
+    Ok(val)
+}
+
 /// GET /api/config — read config file, with secrets redacted.
 ///
 /// The API has no auth, so the WiFi/AP/MQTT passwords and VPN keys must never
@@ -109,22 +120,11 @@ fn keep_existing_secret(incoming: &mut Option<String>, existing: &Option<String>
 /// secret field comes back absent or blank.
 pub async fn config_handler() -> Json<Value> {
     debug!("API: /api/config");
-    match std::fs::read_to_string(CONFIG_PATH) {
-        Ok(content) => match toml::from_str::<toml::Value>(&content) {
-            Ok(mut val) => {
-                redact_secrets(&mut val);
-                Json(json!({ "config": val }))
-            }
-            Err(e) => {
-                // Don't echo the parse error: toml renders a snippet of the
-                // offending line, which could be a password line.
-                warn!("API: config parse error: {}", e);
-                Json(json!({ "error": "config parse error (see log)" }))
-            }
-        },
-        Err(_) => {
-            // No config file yet — return defaults
-            Json(json!({ "config": {} }))
+    match readable_config(std::path::Path::new(CONFIG_PATH)) {
+        Ok(val) => Json(json!({ "config": val })),
+        Err(e) => {
+            warn!("API: config can't be read: {}", e);
+            Json(json!({ "error": "config parse error (see log)" }))
         }
     }
 }
@@ -135,10 +135,14 @@ pub async fn config_handler() -> Json<Value> {
 /// back absent (or blanked). Absent/blank means "unchanged", not "clear" —
 /// clearing a stored secret requires editing config.toml directly.
 pub async fn config_save_handler(
+    State(state): State<Arc<super::AppState>>,
     Json(mut config): Json<EncoreConfigFile>,
 ) -> (StatusCode, Json<Value>) {
     let path = std::path::Path::new(CONFIG_PATH);
     if let Ok(existing) = EncoreConfigFile::load(path) {
+        // Absent keeps the stored address, as for the secrets below. Blank clears it.
+        let allowed_ip = &mut config.wyoming.allowed_ip;
+        *allowed_ip = allowed_ip.take().or(existing.wyoming.allowed_ip);
         keep_existing_secret(
             &mut config.network.wifi_password,
             &existing.network.wifi_password,
@@ -160,6 +164,13 @@ pub async fn config_save_handler(
     match config.save(path) {
         Ok(()) => {
             info!("API: config saved to {}", CONFIG_PATH);
+            crate::wyoming::publish_access(&state.voice_access_tx, &config.wyoming);
+            // Refresh open dashboards: they save their whole copy of the config,
+            // so an old one would undo this save.
+            let refresh = encore_common::protocol::ClientMsg::RequestConfig;
+            if let Err(e) = state.client_tx.try_send(refresh) {
+                warn!("API: could not refresh open dashboards: {}", e);
+            }
             (StatusCode::OK, Json(json!({ "status": "saved" })))
         }
         Err(e) => {
@@ -679,6 +690,10 @@ pub async fn factory_reset_handler() -> impl axum::response::IntoResponse {
     use std::process::Command;
 
     let _ = std::fs::remove_file("/lsync/encore/config.toml");
+    // These hold passwords too.
+    for copy in EncoreConfigFile::damaged_copies(std::path::Path::new(CONFIG_PATH)) {
+        let _ = std::fs::remove_file(copy);
+    }
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
     let _ = Command::new("sync").output();
 
@@ -996,7 +1011,35 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_existing_secret, redact_secrets, validate_arm_elf};
+    use super::{keep_existing_secret, readable_config, redact_secrets, validate_arm_elf};
+
+    #[test]
+    fn readable_config_never_shows_a_password() {
+        let path = std::env::temp_dir().join("encore_test_readable_config.toml");
+        for (content, readable) in [
+            (
+                "[network]\nwifi_ssid = \"Home\"\nwifi_password = \"hunter2\"\n",
+                true,
+            ),
+            (
+                "[network]\nwifi_ssid = \"Home\"\nwifi_pasword = \"hunter2\"\n",
+                true,
+            ),
+            ("[netwrok]\nwifi_password = \"hunter2\"\n", true),
+            ("[[network]]\nwifi_password = \"hunter2\"\n", false),
+            ("[network]\nwifi_password = \"hunter2\n", false),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let result = readable_config(&path);
+            assert_eq!(result.is_ok(), readable, "{content}");
+            assert!(!format!("{result:?}").contains("hunter2"), "{content}");
+            if let Ok(val) = result {
+                let ssid = val["network"].get("wifi_ssid").and_then(|v| v.as_str());
+                assert_eq!(ssid, content.contains("Home").then_some("Home"));
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn redact_strips_every_secret_and_keeps_the_rest() {

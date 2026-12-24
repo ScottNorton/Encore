@@ -16,10 +16,10 @@ The Encore integrates with Home Assistant via MQTT auto-discovery and the Wyomin
 
 ## Setup
 
-1. Open the Encore web dashboard (http://device-ip)
-2. Go to Settings
-3. Enter your MQTT broker IP address
-4. Click Save — the HA bridge restarts automatically
+1. Open the Encore web dashboard (`https://encore.local` or `https://<device-ip>`)
+2. Go to **Settings > Integrations**
+3. Under **Home Assistant (MQTT)**, turn on **Enabled** and enter the address of your MQTT broker, plus the user name and password if it needs them
+4. Click **Save**, then restart the speaker (**Settings > System > Reboot**)
 
 ## Auto-Discovered Entities
 
@@ -37,26 +37,36 @@ Encore's MQTT bridge registers entities via MQTT Discovery. These appear automat
 | `sensor.encore_group_peers` | Sensor | Connected peer count |
 | `number.encore_group_volume` | Number | Volume control for group audio |
 
+The light, both volume controls, and the WiFi signal don't report their current value yet. You can
+set the light and the volume from Home Assistant, but it won't show changes made on the speaker.
+
+All speakers use the same entity names and topics, so connect only one speaker to a broker.
+
 ## Template Media Player
 
-Since Home Assistant has no native MQTT media_player platform, you need a template media player. See [ha-config-example.yaml](ha-config-example.yaml) for the complete configuration including:
+The speaker does not appear as a media player. It doesn't report over MQTT what it is playing, and it can't play a URL or a text-to-speech message sent that way. What works is sending play, pause, next, and previous to Spotify. See [ha-config-example.yaml](ha-config-example.yaml) for:
 
-- Template media_player entity
-- TTS and audio playback scripts
-- Example automations (doorbell alert, volume ring, touch toggle, night light)
+- Scripts for the playback commands and the LED color
+- Example automations (doorbell light, night light, high CPU alert)
 
 Copy the relevant sections into your HA `configuration.yaml`.
 
 ## Wyoming Voice Satellite
 
-The Encore runs a Wyoming protocol satellite on port 10700, enabling voice assistant pipelines through Home Assistant.
+The Encore can run a Wyoming protocol satellite on port 10700, enabling voice assistant pipelines through Home Assistant. It is off by default, and only the Home Assistant address you enter can connect.
 
 ### Setup
 
-1. In Home Assistant, go to Settings → Devices & Services
-2. Add integration: **Wyoming Protocol**
-3. Host: your device IP
-4. Port: 10700
+1. In the Encore dashboard, open the Wyoming Voice Satellite settings
+2. Enter your **Home Assistant IP Address**, turn on **Enabled**, and save
+3. In Home Assistant, go to Settings → Devices & Services
+4. Add integration: **Wyoming Protocol**
+5. Host: your device IP
+6. Port: 10700
+
+Give Home Assistant a fixed IP address in your router, because voice stops working if it changes. If Home Assistant can't connect, the speaker's Logs page shows the address that was refused.
+
+The address check is not a password. The dashboard has no login, so anyone who can open it can change this setting. While voice is on, Home Assistant receives microphone audio continuously. Muting the mic replaces that audio with silence.
 
 ### Features
 
@@ -64,6 +74,18 @@ The Encore runs a Wyoming protocol satellite on port 10700, enabling voice assis
 - Speech-to-text via HA pipeline
 - Text-to-speech playback through the speaker
 - LED ring feedback during voice interaction
+
+## More Than One Speaker
+
+All speakers use the same topics and entity IDs by default, so two of them on one broker get in each other's way. Give each additional speaker an ID of its own: add this line to the `[homeassistant]` section of its `/lsync/encore/config.toml`, then restart it.
+
+```toml
+speaker_id = "kitchen"
+```
+
+Use letters and digits, and a different ID for each speaker. This speaker then appears in Home Assistant as a device of its own, "Encore kitchen", with topics that start with `encore/kitchen/` instead of `encore/`. The `sense` topics move too, from `encore/<device name>/sense/` to `encore/<id>/sense/`, and the old values stay on the broker until somebody deletes them.
+
+Speakers without a `speaker_id` keep the names they have always had. Leave it unset on the speaker your automations already use. Setting it there creates new entities, and the old ones stay behind as unavailable until you delete them.
 
 ## MQTT Topics
 
@@ -73,28 +95,28 @@ For advanced use or custom automations:
 |-------|-----------|-------------|
 | `encore/status` | → HA | Online/offline availability |
 | `encore/light/ring/set` | ← HA | LED ring control (JSON: state, color, brightness, effect) |
-| `encore/light/ring/state` | → HA | Current LED state |
+| `encore/light/ring/state` | → HA | Reserved, not sent yet |
 | `encore/number/volume/set` | ← HA | Volume control (integer 0-100) |
-| `encore/number/volume/state` | → HA | Current volume |
+| `encore/number/volume/state` | → HA | Reserved, not sent yet |
 | `encore/select/effect/set` | ← HA | LED effect selection |
 | `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous) |
 | `encore/sensor/cpu/state` | → HA | CPU usage percentage |
 | `encore/sensor/memory/state` | → HA | Memory usage percentage |
-| `encore/sensor/wifi/state` | → HA | WiFi signal strength (dBm) |
+| `encore/sensor/wifi/state` | → HA | Reserved, not sent yet |
 | `encore/switch/group/set` | ← HA | Group mode on/off control |
 | `encore/switch/group/state` | → HA | Group mode state |
 | `encore/sensor/group_role/state` | → HA | Leader/follower/standalone role |
 | `encore/sensor/group_peers/state` | → HA | Connected peer count |
 | `encore/number/group_volume/set` | ← HA | Group volume control (0-100) |
-| `encore/number/group_volume/state` | → HA | Current group volume |
+| `encore/number/group_volume/state` | → HA | Reserved, not sent yet |
+| `encore/<name>/sense/state` | → HA | `quiet` or `activity`, if [`[sense]`](config-reference.md#sense) is on. `<name>` is the device name in lower case, with `_` for other characters |
+| `encore/<name>/sense/level` | → HA | Sound level that goes with the state |
+| `encore/<name>/sense/event` | → HA | Loud sound (JSON: event, level) |
 
 ## Example Automations
 
 See [ha-config-example.yaml](ha-config-example.yaml) for ready-to-use automations:
 
-- **Doorbell alert**: Flash LED blue + play sound
-- **Volume ring**: Map physical ring to HA volume
-- **Touch toggle**: Short press toggles LED on/off
-- **Long press**: Announce the time via TTS
+- **Doorbell alert**: Turn the LED ring blue for five seconds
 - **Night light**: LED ring on motion after sunset
 - **High CPU alert**: Notification on sustained high usage

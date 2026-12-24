@@ -352,6 +352,7 @@ fn save_config() {
             s.config.as_ref().and_then(|c| c.wyoming_host.clone())
         }),
         wyoming_port: crate::state::with(|s| s.config.as_ref().and_then(|c| c.wyoming_port)),
+        wyoming_allowed_ip: None, // edited on the Assistant page; None keeps it
         wifi_ssid: {
             let v = get_input_value("cfg-wifi-ssid");
             if v.is_empty() {

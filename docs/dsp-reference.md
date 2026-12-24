@@ -850,9 +850,9 @@ The application firmware follows a classic DSP interrupt-driven pattern:
 
 1. Write firmware in C using CCES on Windows/Linux
 2. Compile to ELF, convert to `.ldr` with `elfloader.exe`
-3. Copy `.ldr` to device (SSH, web UI upload, or USB)
-4. Encore uploads it at boot (or hot-reload via web API — reset + re-upload takes ~2s)
-5. If it doesn't work → reboot → stock firmware loads automatically
+3. Build it into your own image ([how](dsp-tools.md#uploading-to-the-device)) and install that
+4. Encore uploads it at boot
+5. If it doesn't work → install an image with the stock `.ldr`
 6. Iterate
 
 ### Alternative Approaches (No Custom DSP Firmware)
@@ -878,12 +878,14 @@ The SRAM dump and firmware disassembly confirmed that:
 
 ## Firmware Search Paths
 
-Encore (like the stock client before it) checks these locations in order when uploading
-DSP firmware, which is what makes custom-firmware testing safe and reversible:
+Encore checks these locations in order and uploads the first file it finds:
 
-1. `/media/usb/dsp-img.ldr` (USB override)
-2. `/data/test/dsp-img.ldr` (test override, writable)
-3. `/usr/share/dsp/dsp-img.ldr` (production, read-only rootfs)
+1. `/usr/share/dsp/dsp-img.ldr` (production, read-only rootfs)
+2. `/media/usb/dsp-img.ldr`
+3. `/data/test/dsp-img.ldr` (writable)
+
+The first one is always there on a normal image, so the other two are not used. See
+[dsp-tools.md](dsp-tools.md#uploading-to-the-device) for how to test custom firmware.
 
 ## Stock Software Notes
 
@@ -1044,8 +1046,9 @@ What works:
 
 - Firmware upload over SPI, following the stock register and GPIO sequence
 - Commands: volume, mic mute, version query, memory dump
-- Event reception by polling (200 ms interval): the `DSP_BOOTUP` event gates the unmute
-  sequence at boot, and version and memory-dump responses arrive the same way
+- Version and memory-dump responses
+- Event reception by polling, off by default. Set `ENCORE_DSP_EVENTS=1` to write the events
+  to the log. The amp is unmuted after the upload without waiting for `DSP_BOOTUP`
 
 The stock firmware's wake word events (`TRIGGER_FOUND` and friends) can arrive through the
 same polling path, but Encore does not act on them: the voice pipeline captures the DSP's

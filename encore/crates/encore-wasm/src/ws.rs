@@ -248,9 +248,11 @@ fn dispatch(msg: ServerMsg) {
             });
         }
         ServerMsg::SubsystemStatus(snap) => {
+            let name = snap.name.clone();
             crate::state::with_mut(|s| {
-                s.subsystems.insert(snap.name.clone(), snap);
+                s.subsystems.insert(name.clone(), snap);
             });
+            crate::panels::health::refresh_health(&name);
         }
         ServerMsg::TrackChanged(track) => {
             crate::state::with_mut(|s| s.track = Some(track));

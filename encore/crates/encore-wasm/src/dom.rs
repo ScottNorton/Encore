@@ -159,6 +159,67 @@ pub fn canvas(width: u32, height: u32) -> (HtmlCanvasElement, web_sys::CanvasRen
     (canvas, ctx)
 }
 
+/// A link that opens beside the dashboard. Without a page to lead to it is only text, see
+/// [`set_link`].
+pub fn link(class: &str, text: &str, to: &str) -> Element {
+    let a = el("a", class, Some(text));
+    set_attr(&a, "target", "_blank");
+    set_attr(&a, "rel", "noopener noreferrer");
+    set_link(&a, to);
+    a
+}
+
+/// Addresses can come from a speaker, so nothing but pages on the web is accepted.
+pub fn set_link(a: &Element, to: &str) {
+    if to.starts_with("https://") {
+        set_attr(a, "href", to);
+    } else {
+        let _ = a.remove_attribute("href");
+    }
+}
+
+pub fn show(id: &str, on: bool) {
+    if let Some(el) = get_el(id) {
+        set_style(&el, "display", if on { "" } else { "none" });
+    }
+}
+
+pub fn enable(id: &str, on: bool) {
+    if let Some(el) = get_el(id) {
+        if on {
+            let _ = el.remove_attribute("disabled");
+        } else {
+            set_attr(&el, "disabled", "");
+        }
+    }
+}
+
+/// Moves a slider or fills in a field.
+pub fn set_value(id: &str, value: &str) {
+    if let Some(input) = get_el(id).and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+        input.set_value(value);
+    }
+}
+
+/// Writes only what is different, or screen readers would read it out again.
+pub fn set_text_of(id: &str, text: &str) {
+    if let Some(el) = get_el(id) {
+        if el.text_content().as_deref() != Some(text) {
+            set_text(&el, text);
+        }
+    }
+}
+
+/// Opens a page of the dashboard, such as "settings/services".
+pub fn go_to(place: &str) {
+    window().location().set_hash(place).ok();
+}
+
+/// The time of day in milliseconds.
+pub fn time_of_day() -> f64 {
+    js_sys::Date::now()
+}
+
 /// Create a styled element with class and optional text
 pub fn el(tag: &str, class: &str, text: Option<&str>) -> Element {
     let e = create_el(tag);

@@ -1,4 +1,4 @@
-//! Assistant page — Wyoming Voice + Home Assistant config.
+//! Voice and Home Assistant, the lower half of the Services page.
 
 use crate::components::section_header;
 use crate::components::TextField;
@@ -12,7 +12,10 @@ pub fn render(container: &web_sys::Element) {
 
     let cfg = crate::state::with(|s| s.config.clone().unwrap_or_default());
 
-    dom::append(container, &section_header("Voice and home"));
+    let header = section_header("Voice and home ");
+    let badge = dom::el("span", "badge-experimental", Some("experimental"));
+    dom::append(&header, &badge);
+    dom::append(container, &header);
 
     // ── Wyoming Voice Satellite card ──
     let wy_card = dom::create_div();
@@ -238,5 +241,5 @@ fn save_assistant_config() {
         cfg
     });
     crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(config)));
-    crate::components::toast::success("Integration settings saved");
+    crate::components::toast::success("Voice and home settings saved");
 }

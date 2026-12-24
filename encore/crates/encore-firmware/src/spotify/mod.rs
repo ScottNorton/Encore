@@ -57,7 +57,7 @@ pub const FOLDER: &str = "/lsync/encore/spotify";
 pub static CARD: Card = Card {
     id: "spotify",
     name: "Spotify",
-    about: "Choose this speaker in the Spotify app. You need Spotify Premium.",
+    about: "Choose this speaker in the Spotify app, where you also set the sound quality. You need Spotify Premium.",
     has_logo: true,
     has_page: true,
     manners: Manners {

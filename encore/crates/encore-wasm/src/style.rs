@@ -64,7 +64,6 @@ const CSS: &str = r#"
     --success: #7fb86a;
     --warning: #e6a23c;
     --danger: #f0584d;
-    --spotify: #1ed760;
     --focus-ring-inner: #14110d;
     --focus-ring-outer: var(--accent);
     /* Legacy aliases — let call sites migrate incrementally. */
@@ -124,7 +123,6 @@ const CSS: &str = r#"
     --success: #33682f;
     --warning: #b07d1c;
     --danger: #b32d24;
-    --spotify: #1db954;
     --focus-ring-inner: #fffaf0;
     --focus-ring-outer: var(--accent);
     --bg: var(--stage);
@@ -166,7 +164,6 @@ const CSS: &str = r#"
         --success: #33682f;
         --warning: #b07d1c;
         --danger: #b32d24;
-        --spotify: #1db954;
         --focus-ring-inner: #fffaf0;
         --focus-ring-outer: var(--accent);
         --bg: var(--stage);
@@ -475,7 +472,7 @@ html, body {
     .card-grid .card-wide { grid-column: span 2; }
 }
 
-/* ── Volume Row (master knob + source sliders side by side) ── */
+/* ── Volume Row (knob and details side by side) ── */
 .vol-row {
     display: grid;
     gap: 12px;
@@ -780,33 +777,15 @@ label {
     margin: 4px 0;
 }
 
-/* ── Spotify Glass Card ── */
-.glass-card {
-    /* Flat scrim by default — cheap on the device, and blur near the bloom would
-       force a compositor reblur every paint. Opt into blur only where supported
-       and cheap. Center Stage: a warm surface, not the old Spotify-green wash. */
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 20px;
-}
-@supports (backdrop-filter: blur(8px)) {
-    .glass-card {
-        background: var(--surface);
-        backdrop-filter: blur(8px);
-        -webkit-backdrop-filter: blur(8px);
-    }
-}
-
-/* ── Spotify Transport Controls ── */
-.sp-transport {
+/* ── Player: transport ── */
+.player-transport {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 16px;
     padding: 8px 0;
 }
-.sp-btn {
+.player-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -824,18 +803,18 @@ label {
     outline: none;
     -webkit-tap-highlight-color: transparent;
 }
-.sp-btn:hover { opacity: 0.8; color: var(--accent); }
-.sp-btn:active { transform: scale(0.92); }
-/* What Spotify doesn't allow right now must not look as if it worked. */
-.sp-btn:disabled, .sp-btn-skip:disabled, .sp-btn-play:disabled {
+.player-btn:hover { opacity: 0.8; color: var(--accent); }
+.player-btn:active { transform: scale(0.92); }
+/* What the service doesn't allow right now must not look as if it worked. */
+.player-btn:disabled, .player-skip:disabled, .player-play:disabled {
     opacity: 0.2;
     pointer-events: none;
     box-shadow: none;
 }
 /* Jumps in podcasts: the number of seconds inside the arrow. */
-.sp-jump { position: relative; opacity: 0.8; }
-.sp-jump svg { width: 30px; height: 30px; }
-.sp-jump::after {
+.player-jump { position: relative; opacity: 0.8; }
+.player-jump svg { width: 30px; height: 30px; }
+.player-jump::after {
     content: attr(data-step);
     position: absolute;
     top: 50%; left: 50%;
@@ -843,19 +822,19 @@ label {
     font-size: 9px;
     font-weight: 700;
 }
-.sp-transport button:focus-visible, .sp-range:focus-visible, .ovation-art:focus-visible,
-.sp-meta a:focus-visible, .sp-credit a:focus-visible {
+.player-transport button:focus-visible, .player-range:focus-visible, .ovation-art:focus-visible,
+.player-words a:focus-visible, .player-credit a:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 3px;
 }
-/* Active ghost button (shuffle/repeat) goes gold, not Spotify green. */
-.sp-btn.active {
+/* Active ghost button (shuffle/repeat) goes gold. */
+.player-btn.active {
     opacity: 1.0;
     color: var(--accent);
     background: var(--accent-soft);
 }
 /* Play/pause: the gold spotlight button with a small glow. */
-.sp-btn-play {
+.player-play {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -872,13 +851,13 @@ label {
     outline: none;
     -webkit-tap-highlight-color: transparent;
 }
-.sp-btn-play:hover {
+.player-play:hover {
     background: var(--accent-hover);
     transform: scale(1.05);
     box-shadow: var(--glow-md);
 }
-.sp-btn-play:active { transform: scale(0.95); }
-.sp-btn-skip {
+.player-play:active { transform: scale(0.95); }
+.player-skip {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -895,41 +874,10 @@ label {
     outline: none;
     -webkit-tap-highlight-color: transparent;
 }
-.sp-btn-skip:hover { color: var(--accent); }
-.sp-btn-skip:active { transform: scale(0.92); }
-/* Spotify settings */
-.sp-settings { margin-top: 16px; }
-.sp-settings-btn {
-    display: block;
-    padding: 8px 16px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    color: var(--text-secondary);
-    font-size: 13px;
-    font-weight: 500;
-    text-align: center;
-    cursor: pointer;
-    transition: all .15s;
-    list-style: none;
-}
-.sp-settings-btn::-webkit-details-marker { display: none; }
-.sp-settings-btn:hover { color: var(--accent); background: var(--surface-hover); }
-.sp-settings p { margin: 12px 0 0; }
-.sp-setting {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-top: 16px;
-    font-size: 14px;
-}
-.sp-setting .input { width: 130px; flex-shrink: 0; }
-.sp-settings-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-.sp-settings-buttons .btn { padding: 8px 12px; font-size: 12px; }
-/* Stage player volume — the single horizontal slider (the now-playing volume,
-   matching the preview): speaker icon + gold-filled track + % readout. The gold
-   fill is a left→right gradient driven inline by --sp-vol-fill (0..100). */
-.sp-vol-row {
+.player-skip:hover { color: var(--accent); }
+.player-skip:active { transform: scale(0.92); }
+/* The volume of the speaker: icon, slider, and percent. */
+.player-volume {
     display: flex;
     align-items: center;
     gap: 10px;
@@ -938,7 +886,7 @@ label {
     margin-left: auto;
     margin-right: auto;
 }
-.sp-vol-icon {
+.player-volume-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -947,10 +895,10 @@ label {
     height: 20px;
     color: var(--text-secondary);
 }
-.sp-vol-icon svg { width: 20px; height: 20px; }
-.sp-vol-label { min-width: 36px; text-align: right; }
-/* Position and volume. --sp-fill says how far the gold goes. */
-.sp-range[type="range"] {
+.player-volume-icon svg { width: 20px; height: 20px; }
+.player-volume-label { min-width: 36px; text-align: right; }
+/* Position and volume. --fill says how far the gold goes. */
+.player-range[type="range"] {
     -webkit-appearance: none;
     appearance: none;
     flex: 1;
@@ -958,14 +906,14 @@ label {
     height: 5px;
     background: linear-gradient(
         to right,
-        var(--accent) var(--sp-fill, 0%),
-        var(--sunken) var(--sp-fill, 0%)
+        var(--accent) var(--fill, 0%),
+        var(--sunken) var(--fill, 0%)
     );
     border-radius: 3px;
     outline: none;
     cursor: pointer;
 }
-.sp-range[type="range"]::-webkit-slider-thumb {
+.player-range[type="range"]::-webkit-slider-thumb {
     -webkit-appearance: none;
     width: 16px; height: 16px;
     border-radius: 50%;
@@ -974,20 +922,20 @@ label {
     box-shadow: 0 1px 4px rgba(0,0,0,0.3);
     transition: transform .1s ease, box-shadow .15s;
 }
-.sp-range[type="range"]::-moz-range-thumb {
+.player-range[type="range"]::-moz-range-thumb {
     width: 12px; height: 12px;
     border-radius: 50%;
     background: var(--accent);
     border: 2px solid var(--text-on-accent);
 }
-.sp-range[type="range"]:hover::-webkit-slider-thumb, .sp-range[type="range"]:active::-webkit-slider-thumb {
+.player-range[type="range"]:hover::-webkit-slider-thumb, .player-range[type="range"]:active::-webkit-slider-thumb {
     transform: scale(1.18);
     box-shadow: var(--glow-sm);
 }
 /* Only for information: a bar without a handle. */
-.sp-range[type="range"]:disabled { cursor: default; opacity: 1; }
-.sp-range[type="range"]:disabled::-webkit-slider-thumb { visibility: hidden; }
-.sp-range[type="range"]:disabled::-moz-range-thumb { visibility: hidden; }
+.player-range[type="range"]:disabled { cursor: default; opacity: 1; }
+.player-range[type="range"]:disabled::-webkit-slider-thumb { visibility: hidden; }
+.player-range[type="range"]:disabled::-moz-range-thumb { visibility: hidden; }
 
 /* ── Canvas ── */
 canvas {
@@ -1365,7 +1313,6 @@ canvas {
 }
 .settings-row:hover { background: var(--bg-card-hover); }
 .settings-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.settings-row-topline { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .settings-row-label { font-size: 15px; }
 .settings-row-desc { font-size: 12px; color: var(--text-secondary); }
 .settings-row-chev { color: var(--text-muted); font-size: 20px; }
@@ -1462,7 +1409,7 @@ canvas {
     object-fit: contain; flex-shrink: 0; background: var(--surface-2);
 }
 .mini-meta { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
-.mini-source { color: var(--accent); font-size: 16px; flex-shrink: 0; }
+.mini-source { font-size: 11px; flex-shrink: 0; }
 .mini-text { min-width: 0; }
 .mini-title {
     font-size: 13px; font-weight: 500; color: var(--text);
@@ -1543,24 +1490,30 @@ canvas {
     gap: var(--space-2);
 }
 
-/* Source-icon row: three small icons mirroring the stations, active one gold. */
+/* A small symbol above each station: it plays, waits, or is off. The active one is gold. */
 .tuner-icons {
     display: flex;
     justify-content: space-around;
-    padding: 0 12px;
 }
+.tuner-icon svg { width: 17px; height: 17px; }
 .tuner-icon {
-    font-size: 15px;
-    line-height: 1;
+    display: flex;
+    justify-content: center;
+    flex: 1;
     color: var(--text-muted);
     opacity: 0.55;
-    transition: color .2s, opacity .2s, text-shadow .2s;
+    transition: color .2s, opacity .2s, filter .2s;
 }
 .tuner-icon.active {
     color: var(--accent);
     opacity: 1;
-    text-shadow: var(--glow-sm);
+    filter: drop-shadow(var(--glow-sm));
 }
+/* Three bars that dance while something plays. */
+.tuner-plays rect { transform-box: fill-box; transform-origin: bottom; animation: tuner-dance 1.1s ease-in-out infinite; }
+.tuner-plays rect:nth-child(2) { animation-delay: -.7s; }
+.tuner-plays rect:nth-child(3) { animation-delay: -.35s; }
+@keyframes tuner-dance { 0%, 100% { transform: scaleY(.35); } 50% { transform: scaleY(1); } }
 
 /* The dial bar itself: a backlit rounded-rect with an inset warm gradient. */
 .tuner-bar {
@@ -1589,7 +1542,7 @@ canvas {
     mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
 }
 /* The glowing gold needle, centered over the active station band. The left
-   position is set inline by tuner::render; the transition does the glide. */
+   position is set inline by tuner::update; the transition does the glide. */
 .tuner-needle {
     position: absolute;
     top: 4px;
@@ -1614,6 +1567,10 @@ canvas {
 }
 .tuner-station {
     flex: 1;
+    min-width: 0;
+    padding: 0 4px;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
     background: none;
     border: none;
     height: 100%;
@@ -1679,26 +1636,12 @@ canvas {
     .ovation-disc, .ovation-art { border-radius: 8px; }
 }
 
-/* ── Now-playing card on the Stage (the Ovation column) ── */
-/* spotify::render builds a `.card.glass-card.sp-card`; on the Stage it should be
-   transparent so the theatre reads as one column, not a boxed card. */
-.sp-card {
-    background: transparent;
-    border: none;
-    box-shadow: none;
-    padding: 0;
-}
-.sp-card:hover { background: transparent; box-shadow: none; }
-@supports (backdrop-filter: blur(8px)) {
-    .sp-card { backdrop-filter: none; -webkit-backdrop-filter: none; }
-}
-/* Nothing playing: the time says nothing, so it steps back. What can't be used is
-   disabled one by one, because play and the volume work without a song too. */
-.sp-card.sp-idle .sp-time-row { opacity: 0.4; }
+/* ── Player: what plays, and where it comes from ── */
+.player { margin-bottom: 12px; animation: fadeInCard 0.25s ease both; }
 
 /* Title, artist and album, always in full: they wrap instead of being cut off. */
-.sp-meta { margin: var(--space-3) auto 0; max-width: 420px; overflow-wrap: anywhere; }
-.sp-title {
+.player-words { margin: var(--space-3) auto 0; max-width: 420px; overflow-wrap: anywhere; }
+.player-title {
     display: block;
     font-size: 18px;
     font-weight: 600;
@@ -1706,17 +1649,17 @@ canvas {
     line-height: 1.3;
     text-decoration: none;
 }
-.sp-title[href]:hover { text-decoration: underline; }
-.sp-artist-line {
+.player-title[href]:hover { text-decoration: underline; }
+.player-artist-line {
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
     margin-top: 4px;
 }
-.sp-artist { font-size: 14px; color: var(--text-secondary); line-height: 1.45; }
-.sp-album { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
-.sp-explicit {
+.player-artist { font-size: 14px; color: var(--text-secondary); line-height: 1.45; }
+.player-album { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
+.player-explicit {
     flex-shrink: 0;
     padding: 1px 5px;
     border-radius: 3px;
@@ -1725,13 +1668,13 @@ canvas {
     font-size: 10px;
     font-weight: 600;
 }
-.sp-prompt-buttons { display: flex; flex-direction: column; align-items: center; gap: 6px; }
-.sp-prompt-buttons:not(:empty) { margin-top: var(--space-4); }
-.sp-prompt-buttons .btn { min-height: 44px; padding: 10px 24px; font-size: 14px; }
-.sp-quiet-btn { background: transparent; border-color: transparent; color: var(--text-secondary); }
+.player-prompt-buttons { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.player-prompt-buttons:not(:empty) { margin-top: var(--space-4); }
+.player-prompt-buttons .btn { min-height: 44px; padding: 10px 24px; font-size: 14px; }
+.player-quiet-btn { background: transparent; border-color: transparent; color: var(--text-secondary); }
 
 /* Time on both sides of the position. */
-.sp-time-row {
+.player-time {
     display: flex;
     align-items: center;
     gap: 12px;
@@ -1742,12 +1685,12 @@ canvas {
     font-variant-numeric: tabular-nums;
     color: var(--text-tertiary);
 }
-.sp-transport { margin-top: 12px; }
-.sp-vol-row { margin-top: 12px; }
+.player-transport { margin-top: 12px; }
+.player-volume { margin-top: 12px; }
 
-/* Where it comes from: Spotify's logo and a way there. The logo keeps its shape, its colour and
-   some air around it, and is never narrower than 70px (the icon: 21px). */
-.sp-credit {
+/* The service, and a way to what it plays. A logo keeps its shape, its colour and some air around
+   it. Spotify's is never narrower than 70px (the icon: 21px). */
+.player-credit {
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1756,21 +1699,105 @@ canvas {
     font-size: 12px;
     color: var(--text-secondary);
 }
-.sp-quality:empty { display: none; }
-.sp-open { color: var(--text); font-weight: 600; letter-spacing: 0.04em; text-decoration: none; }
-.sp-open:hover { color: var(--accent); }
-.spotify-logo { display: inline-flex; flex-shrink: 0; }
-.spotify-logo.full img { width: 84px; height: auto; margin: 8px 0; }
-/* Spotify wants half the icon's height kept free on every side. */
-.spotify-logo.icon img { width: 24px; height: 24px; margin: 0 2px; }
-.spotify-logo .on-light { display: none; }
-[data-theme='light'] .spotify-logo .on-light { display: block; }
-[data-theme='light'] .spotify-logo .on-dark { display: none; }
-@media (prefers-color-scheme: light) {
-    :root:not([data-theme]) .spotify-logo .on-light { display: block; }
-    :root:not([data-theme]) .spotify-logo .on-dark { display: none; }
+.player-note:empty { display: none; }
+.player-open { color: var(--text); font-weight: 600; letter-spacing: 0.04em; text-decoration: none; }
+.player-open:not([href]) { display: none; }
+.player-open:hover { color: var(--accent); }
+.player-settings {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    margin: 0 auto;
+    padding: 0 16px;
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 12px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
 }
-.spotify-name { font-weight: 600; color: var(--text); }
+.player-settings:hover { color: var(--accent); }
+.service-logo { display: inline-flex; flex-shrink: 0; }
+.service-logo.full img { width: 84px; height: auto; margin: 8px 0; }
+/* Spotify wants half the icon's height kept free on every side. */
+.service-logo.icon img { width: 24px; height: 24px; margin: 0 2px; }
+.service-logo .on-light { display: none; }
+[data-theme='light'] .service-logo .on-light { display: block; }
+[data-theme='light'] .service-logo .on-dark { display: none; }
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme]) .service-logo .on-light { display: block; }
+    :root:not([data-theme]) .service-logo .on-dark { display: none; }
+}
+.service-name { font-weight: 600; color: var(--text); }
+
+/* ── Services page ── */
+.service { scroll-margin-top: 72px; }
+.service p { font-size: 13px; line-height: 1.5; margin: 6px 0 0; }
+.service-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
+.service-head .service-name { font-size: 17px; }
+.service .service-status { color: var(--text); overflow-wrap: anywhere; }
+.service-status::before {
+    content: "";
+    display: inline-block;
+    width: 7px; height: 7px;
+    margin-right: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    vertical-align: 1px;
+}
+.service-status:empty { display: none; }
+.service .service-restart {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--warning-soft);
+}
+.service-restart a { display: inline-block; color: var(--accent); font-weight: 600; }
+.service-setting {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 16px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    font-size: 14px;
+}
+.service-setting .input { width: 130px; min-height: 44px; flex-shrink: 0; }
+.service-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 16px; }
+.service-foot .btn { min-height: 44px; }
+/* A switch that keyboards and screen readers know as one. It looks like `.toggle`, with room
+   around it for a finger. */
+.switch {
+    position: relative;
+    flex-shrink: 0;
+    width: 52px; height: 44px;
+    border: none;
+    background: none;
+    cursor: pointer;
+    border-radius: var(--radius-sm);
+}
+.switch::before {
+    content: "";
+    position: absolute;
+    inset: 10px 4px;
+    border-radius: 12px;
+    background: var(--border-strong);
+    transition: background .2s;
+}
+.switch::after {
+    content: "";
+    position: absolute;
+    top: 12px; left: 6px;
+    width: 20px; height: 20px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+    transition: transform .2s;
+}
+.switch[aria-checked="true"]::before { background: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(20px); }
 
 /* ── Setting Spotify up ── */
 .sp-form { max-width: 480px; margin: 0 auto; }
@@ -1810,6 +1837,10 @@ canvas {
 .sp-form-buttons { display: flex; justify-content: space-between; gap: 12px; margin: var(--space-4) 0; }
 .sp-form-buttons .btn { min-height: 44px; padding: 10px 20px; font-size: 14px; }
 
+.sp-removal { max-width: 480px; margin: var(--space-6) auto var(--space-4); padding-top: var(--space-5); border-top: 1px solid var(--border); }
+.sp-removal p { font-size: 13px; color: var(--text-secondary); margin: 0 0 12px; }
+.sp-removal .btn { min-height: 44px; }
+
 /* ── Status / quick strip ── */
 .stage-strip {
     margin-top: var(--space-4);
@@ -1838,6 +1869,7 @@ canvas {
     border-color: var(--accent);
     background: var(--surface-hover);
 }
+.stage-master-chip:disabled { opacity: 0.5; pointer-events: none; }
 .stage-master-chip:active { transform: scale(0.97); }
 
 /* ── Inline help marker ── */
@@ -1863,7 +1895,7 @@ canvas {
     box-shadow: inset 0 0 0 2px var(--focus-ring-inner) !important;
 }
 /* Let the ring escape containers that own the active controls. */
-.seg-control, .sp-transport { overflow: visible; }
+.seg-control, .player-transport { overflow: visible; }
 /* Tactile press feedback (disabled under reduced-motion below). */
 .btn:active, .seg-btn:active, .settings-row:active, .nav-item:active, .home-glance-link:active {
     transform: scale(0.97);

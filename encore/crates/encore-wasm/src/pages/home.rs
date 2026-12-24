@@ -1,165 +1,72 @@
-//! Home — the landing surface. A device-glance strip plus the now-playing card
-//! (reused from the Spotify page; the standalone Spotify tab folds into Home).
+//! The Stage: what plays, on whichever service, and the things people need most often.
 
+use super::player;
 use crate::dom;
-use encore_common::protocol::{BtAction, ClientMsg, LedAnimation};
+use crate::graphics::tuner;
+use encore_common::protocol::{ClientMsg, LedAnimation};
 
 pub fn render(container: &web_sys::Element) {
-    // Pull current BT status so the Stage BT card resolves immediately.
-    crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::RequestStatus));
-
-    // Single centered theatre column (CSS .stage caps width on desktop).
+    // One centered column, whose width the stylesheet limits.
     let stage = dom::el("div", "stage", None);
-    stage.set_id("stage");
-
-    // ── Source Tuner: backlit dial, active source derived from playback. ──
-    // Indicator + navigation, not a switch (no source-switch protocol message).
-    let tuner_wrap = crate::components::section_header::section_header("Source");
-    let tuner_host = dom::el("div", "stage-tuner", None);
-    tuner_host.set_id("stage-tuner");
-    crate::graphics::tuner::render(&tuner_host);
-    dom::append(&stage, &tuner_wrap);
-    dom::append(&stage, &tuner_host);
-
-    // ── Ovation now-playing (rings + transport + player volume + settings). ──
-    // spotify::render builds the rings and keeps every sp-* id update() drives.
-    // Wrap the Spotify card so it can yield to the BT now-playing card when
-    // Bluetooth is the active source.
-    let sp_wrap = dom::el("div", "", None);
-    sp_wrap.set_id("stage-spotify-wrap");
-    dom::append(&stage, &sp_wrap);
-
-    // ── Bluetooth now-playing — shown when BT is the active source. ──
-    render_bt_nowplaying(&stage);
-
-    // ── Slim status / quick strip. ──
-    render_status_quick(&stage);
-
     dom::append(container, &stage);
-    crate::pages::spotify::render(&sp_wrap);
+
+    let source = dom::el("div", "stage-tuner", None);
+    source.set_id("stage-tuner");
+    dom::append(
+        &source,
+        &crate::components::section_header::section_header("Source"),
+    );
+    tuner::render(&source);
+    dom::append(&stage, &source);
+
+    player::render(&stage);
+    render_status_quick(&stage);
     update();
 }
 
-thread_local! {
-    /// Someone wants to see Spotify although a phone is connected.
-    static SPOTIFY_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// Shows a service although another one is in front.
+pub fn show_service(id: &str) {
+    crate::state::with_mut(|s| s.services.pick(id));
+    update();
+    crate::app::mini_update();
 }
 
-/// Shows Spotify, or goes back to whatever is the active source.
-pub fn show_spotify(asked: bool) {
-    SPOTIFY_ASKED.set(asked);
-    if dom::get_el("stage").is_some() {
-        update();
-    }
+/// The next time, the Stage shows whatever is in front again.
+pub fn leave() {
+    crate::state::with_mut(|s| s.services.put_back());
 }
 
 pub fn update() {
-    // When Bluetooth is the active source, surface its now-playing card and let
-    // the Spotify card step aside.
-    let bt_active =
-        crate::state::with(crate::state::active_source) == "bluetooth" && !SPOTIFY_ASKED.get();
-    if let Some(w) = dom::get_el("stage-spotify-wrap") {
-        dom::set_style(&w, "display", if bt_active { "none" } else { "" });
-    }
-    if !bt_active {
-        crate::pages::spotify::update();
-    }
-    update_bt_nowplaying(bt_active);
+    dom::show(
+        "stage-tuner",
+        crate::state::with(|s| s.services.list().is_some()),
+    );
+    tuner::update();
+    player::update();
     refresh_glance();
+    show_master_chip(crate::state::with(|s| s.master_volume));
+}
 
-    // Master quick-chip caption tracks live master volume.
+/// Changes the volume of the speaker, and shows it at once.
+pub fn set_volume(level: u8) {
+    crate::state::with_mut(|s| s.master_volume = Some(level));
+    crate::ws::send_msg(&ClientMsg::SetMasterVolume(level));
+    player::show_volume(Some(level));
+    show_master_chip(Some(level));
+}
+
+fn show_master_chip(level: Option<u8>) {
+    dom::enable("stage-master-chip", level.is_some());
+    dom::set_text_of("stage-master-chip", &master_chip_label(level));
     if let Some(chip) = dom::get_el("stage-master-chip") {
-        let v = crate::state::with(|s| s.master_volume);
-        dom::set_text(&chip, &master_chip_label(v));
-        dom::set_attr(&chip, "aria-valuenow", &v.to_string());
-        dom::set_attr(&chip, "aria-valuetext", &format!("{v}%"));
-    }
-}
-
-/// Build the Stage Bluetooth now-playing card (hidden until BT is active).
-fn render_bt_nowplaying(container: &web_sys::Element) {
-    let card = dom::el("div", "card", None);
-    card.set_id("stage-bt-np");
-    dom::set_style(&card, "display", "none");
-    dom::append(&card, &dom::el("div", "card-title", Some("Bluetooth")));
-    let title = dom::el("div", "", None);
-    title.set_id("stage-bt-title");
-    dom::set_style(&title, "font-size", "1.15rem");
-    dom::set_style(&title, "font-weight", "600");
-    dom::append(&card, &title);
-    let artist = dom::el("div", "text-muted", None);
-    artist.set_id("stage-bt-artist");
-    dom::append(&card, &artist);
-
-    crate::components::nowplaying::render(&card, "stage-bt");
-
-    let controls = dom::el("div", "", None);
-    dom::set_style(&controls, "margin-top", "12px");
-    dom::set_style(&controls, "display", "flex");
-    dom::set_style(&controls, "gap", "8px");
-    let prev = dom::el("button", "btn", Some("\u{23EE}"));
-    dom::set_attr(&prev, "aria-label", "Previous track");
-    dom::on_click(&prev, || send_bt_transport("prev"));
-    dom::append(&controls, &prev);
-    let pp = dom::el("button", "btn", Some("\u{25B6}"));
-    pp.set_id("stage-bt-playpause");
-    dom::set_attr(&pp, "aria-label", "Play or pause");
-    dom::on_click(&pp, || {
-        let playing = crate::state::with(|s| s.bt_status.as_ref().is_some_and(|st| st.playing));
-        send_bt_transport(if playing { "pause" } else { "play" });
-    });
-    dom::append(&controls, &pp);
-    let next = dom::el("button", "btn", Some("\u{23ED}"));
-    dom::set_attr(&next, "aria-label", "Next track");
-    dom::on_click(&next, || send_bt_transport("next"));
-    dom::append(&controls, &next);
-    dom::append(&card, &controls);
-    dom::append(container, &card);
-}
-
-fn send_bt_transport(key: &str) {
-    crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::Transport {
-        key: key.into(),
-    }));
-}
-
-/// Show and populate the Stage BT now-playing card when BT is the active source.
-fn update_bt_nowplaying(bt_active: bool) {
-    let Some(card) = dom::get_el("stage-bt-np") else {
-        return;
-    };
-    if !bt_active {
-        dom::set_style(&card, "display", "none");
-        return;
-    }
-    dom::set_style(&card, "display", "");
-    crate::state::with(|s| {
-        let (title, artist) = match s.bt_track.as_ref() {
-            Some(t) if !t.title.is_empty() => (t.title.clone(), t.artist.clone()),
-            _ => {
-                // Connected but no metadata yet — name the device instead.
-                let name = s
-                    .bt_status
-                    .as_ref()
-                    .and_then(|st| st.connected.as_ref())
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "Bluetooth audio".to_string());
-                (name, String::new())
+        match level {
+            Some(level) => {
+                dom::set_attr(&chip, "aria-valuenow", &level.to_string());
+                dom::set_attr(&chip, "aria-valuetext", &format!("{level}%"));
             }
-        };
-        if let Some(el) = dom::get_el("stage-bt-title") {
-            dom::set_text(&el, &title);
+            None => dom::set_attr(&chip, "aria-valuetext", "not known yet"),
         }
-        if let Some(el) = dom::get_el("stage-bt-artist") {
-            dom::set_text(&el, &artist);
-            dom::set_style(&el, "display", if artist.is_empty() { "none" } else { "" });
-        }
-        if let Some(el) = dom::get_el("stage-bt-playpause") {
-            let playing = s.bt_status.as_ref().is_some_and(|st| st.playing);
-            dom::set_text(&el, if playing { "\u{23F8}" } else { "\u{25B6}" });
-        }
-        crate::components::nowplaying::update("stage-bt", s.bt_playstatus.as_ref());
-    });
+    }
 }
 
 fn render_status_quick(container: &web_sys::Element) {
@@ -171,58 +78,33 @@ fn render_status_quick(container: &web_sys::Element) {
     chips.set_id("home-glance-chips");
     dom::append(&glance, &chips);
     let status_link = dom::el("button", "home-glance-link", Some("Status \u{203a}"));
-    dom::on_click(&status_link, || {
-        dom::window()
-            .location()
-            .set_hash("settings/system/status")
-            .ok();
-    });
+    dom::on_click(&status_link, || dom::go_to("settings/system/status"));
     dom::append(&glance, &status_link);
     dom::append(&card, &glance);
 
     // Master quick-chip: the everyday "make it louder" without leaving Stage.
     // Canonical master control still lives on Sound; this is the quick affordance.
-    let vol = crate::state::with(|s| s.master_volume);
-    let chip = dom::el("button", "stage-master-chip", Some(&master_chip_label(vol)));
+    let chip = dom::el("button", "stage-master-chip", None);
     chip.set_id("stage-master-chip");
     dom::set_attr(&chip, "role", "slider");
     dom::set_attr(&chip, "aria-label", "Master volume");
     dom::set_attr(&chip, "aria-valuemin", "0");
     dom::set_attr(&chip, "aria-valuemax", "100");
-    dom::set_attr(&chip, "aria-valuenow", &vol.to_string());
-    dom::set_attr(&chip, "aria-valuetext", &format!("{vol}%"));
     dom::on_click(&chip, || {
-        let next = crate::state::with(|s| {
-            let v = s.master_volume;
-            if v >= 100 {
-                0
-            } else {
-                (v / 10 + 1) * 10
-            }
-        });
-        crate::state::with_mut(|s| s.master_volume = next);
-        crate::ws::send_msg(&ClientMsg::SetMasterVolume(next));
-        if let Some(el) = dom::get_el("stage-master-chip") {
-            dom::set_text(&el, &master_chip_label(next));
-            dom::set_attr(&el, "aria-valuenow", &next.to_string());
-            dom::set_attr(&el, "aria-valuetext", &format!("{next}%"));
+        if let Some(level) = crate::state::with(|s| s.master_volume) {
+            set_volume(next_step(level));
         }
     });
     // Arrow-key fine control on the chip (keyboard parity with a slider).
     dom::on_keydown(&chip, |e| {
-        let delta: i32 = match e.key().as_str() {
+        let delta: i8 = match e.key().as_str() {
             "ArrowUp" | "ArrowRight" => 5,
             "ArrowDown" | "ArrowLeft" => -5,
             _ => return,
         };
         e.prevent_default();
-        let next = crate::state::with(|s| (s.master_volume as i32 + delta).clamp(0, 100) as u8);
-        crate::state::with_mut(|s| s.master_volume = next);
-        crate::ws::send_msg(&ClientMsg::SetMasterVolume(next));
-        if let Some(el) = dom::get_el("stage-master-chip") {
-            dom::set_text(&el, &master_chip_label(next));
-            dom::set_attr(&el, "aria-valuenow", &next.to_string());
-            dom::set_attr(&el, "aria-valuetext", &format!("{next}%"));
+        if let Some(level) = crate::state::with(|s| s.master_volume) {
+            set_volume(level.saturating_add_signed(delta).min(100));
         }
     });
     dom::append(&card, &chip);
@@ -306,12 +188,21 @@ fn add_chip(parent: &web_sys::Element, text: &str) {
     dom::append(parent, &chip);
 }
 
-/// Caption for the Stage master-volume quick chip. Pure so it is unit-tested.
-fn master_chip_label(vol: u8) -> String {
-    if vol == 0 {
-        "Master muted".to_string()
+/// What the chip says. `None` while the speaker hasn't said how loud it is.
+fn master_chip_label(level: Option<u8>) -> String {
+    match level {
+        None => "Master \u{2013}".to_string(),
+        Some(0) => "Master muted".to_string(),
+        Some(level) => format!("Master {level}%"),
+    }
+}
+
+/// Where a tap on the chip leads: up in tens, and from the top back to silence.
+fn next_step(level: u8) -> u8 {
+    if level >= 100 {
+        0
     } else {
-        format!("Master {}%", vol)
+        (level / 10 + 1) * 10
     }
 }
 
@@ -321,9 +212,14 @@ mod tests {
 
     #[test]
     fn master_chip_label_formats() {
-        assert_eq!(master_chip_label(0), "Master muted");
-        assert_eq!(master_chip_label(1), "Master 1%");
-        assert_eq!(master_chip_label(30), "Master 30%");
-        assert_eq!(master_chip_label(100), "Master 100%");
+        assert_eq!(master_chip_label(Some(0)), "Master muted");
+        assert_eq!(master_chip_label(Some(30)), "Master 30%");
+        assert_eq!(master_chip_label(Some(100)), "Master 100%");
+        assert_eq!(master_chip_label(None), "Master \u{2013}");
+    }
+
+    #[test]
+    fn taps_go_around_in_tens() {
+        assert_eq!([0, 34, 90, 100].map(next_step), [10, 40, 100, 0]);
     }
 }

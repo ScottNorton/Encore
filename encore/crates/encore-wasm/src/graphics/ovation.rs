@@ -37,8 +37,8 @@ thread_local! {
     static LOW_SINCE_MS: Cell<f64> = const { Cell::new(0.0) };
     static LAST_PAINT_MS: Cell<f64> = const { Cell::new(0.0) };
     static LAST_FLASH_MS: Cell<f64> = const { Cell::new(0.0) };
-    /// How far the arc goes when it shows something else than the song.
-    static RING: Cell<Option<f64>> = const { Cell::new(None) };
+    /// How far the arc goes, from 0 to 1.
+    static RING: Cell<f64> = const { Cell::new(0.0) };
 }
 
 /// Where a ray at this angle starts: around the square cover with a gap, but early enough at the
@@ -149,14 +149,14 @@ pub fn render(container: &web_sys::Element, on_seek: impl Fn(f64) + 'static) {
     dom::set_attr(&disc, "aria-hidden", "true");
     dom::append(&stack, &disc);
 
-    // The cover, whole and on top. It leads to the song on Spotify.
-    let link = dom::el("a", "ovation-art", None);
-    link.set_id("sp-art-link");
-    dom::set_attr(&link, "target", "_blank");
-    dom::set_attr(&link, "rel", "noopener noreferrer");
+    // The cover, whole and on top. It leads to where the song is on the web.
+    let link = dom::link("ovation-art", "", "");
+    link.set_id("ovation-art");
     dom::set_style(&link, "display", "none");
     let img = dom::create_el("img");
-    img.set_id("sp-art-img");
+    img.set_id("ovation-art-img");
+    // The note behind it is better than a broken picture.
+    dom::on_error(&img, || dom::show("ovation-art", false));
     dom::append(&link, &img);
     dom::append(&stack, &link);
 
@@ -164,15 +164,27 @@ pub fn render(container: &web_sys::Element, on_seek: impl Fn(f64) + 'static) {
     refresh();
 }
 
-/// Let the arc show `part` (0..1) instead of how far the song has got.
-pub fn set_ring(part: Option<f64>) {
+/// Shows how far something has got, from 0 to 1.
+pub fn set_ring(part: f64) {
     if RING.replace(part) != part {
         refresh();
     }
 }
 
+/// Whether tapping the arc does something.
+pub fn can_seek(yes: bool) {
+    if let Some(ring) = crate::dom::get_el("ovation-ring") {
+        let class = if yes {
+            "ovation-ring can-seek"
+        } else {
+            "ovation-ring"
+        };
+        crate::dom::set_class(&ring, class);
+    }
+}
+
 /// Paint the arc again, unless the reactive loop does that anyway.
-pub fn refresh() {
+fn refresh() {
     if !RUNNING.get() {
         if let Some(ctx) = canvas_ctx() {
             paint_static(&ctx);
@@ -197,16 +209,7 @@ fn paint_static(ctx: &CanvasRenderingContext2d) {
     ctx.stroke();
 
     // Progress arc from 12 o'clock.
-    let song = || {
-        crate::state::with(|s| {
-            s.spotify_status
-                .as_ref()
-                .filter(|st| st.duration_ms > 0)
-                .map(|st| st.position_ms as f64 / st.duration_ms as f64)
-                .unwrap_or(0.0)
-        })
-    };
-    let frac = RING.get().unwrap_or_else(song).clamp(0.0, 1.0);
+    let frac = RING.get().clamp(0.0, 1.0);
     if frac > 0.0 {
         let start = -PI / 2.0;
         ctx.set_stroke_style_str(&super::rgb_str(ar, ag, ab));

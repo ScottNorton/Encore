@@ -1,4 +1,4 @@
-//! Audio page — master volume knob, per-source sliders, EQ, DRC, DSP engine.
+//! Audio page — volume, EQ, DRC, DSP engine.
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -6,9 +6,7 @@ use wasm_bindgen::JsCast;
 use crate::components::section_header;
 use crate::components::{SegmentedControl, SegmentedMode};
 use crate::dom;
-use encore_common::protocol::{
-    ClientMsg, DrcBand, DrcBandConfig, DrcPreset, EqPreset, FilterType, SourceId,
-};
+use encore_common::protocol::{ClientMsg, DrcBand, DrcBandConfig, DrcPreset, EqPreset, FilterType};
 
 fn freq_display(hz: u16) -> String {
     if hz >= 1000 {
@@ -33,12 +31,12 @@ fn gain_label(cb: i16) -> String {
 }
 
 pub fn render(container: &web_sys::Element) {
-    // ── Master + Sources ──
-    dom::append(container, &section_header("Master and sources"));
+    // ── Volume ──
+    dom::append(container, &section_header("Volume"));
     let vol_row = dom::create_div();
     dom::set_class(&vol_row, "vol-row");
     render_volume_knob(&vol_row);
-    render_source_volumes(&vol_row);
+    render_volume_details(&vol_row);
     dom::append(container, &vol_row);
 
     // ── Enhanced Bass (one-tap tone fix) ──
@@ -75,9 +73,9 @@ fn render_volume_knob(container: &web_sys::Element) {
     let title = dom::el("div", "card-title", Some("Master Volume"));
     dom::append(&card, &title);
 
-    let (knob_canvas, knob_ctx) = crate::graphics::create_canvas(180, 180);
+    let (knob_canvas, _) = crate::graphics::create_canvas(180, 180);
     knob_canvas.set_id("vol-knob");
-    let knob_el: web_sys::Element = knob_canvas.clone().into();
+    let knob_el: web_sys::Element = knob_canvas.into();
     dom::set_attr(&knob_el, "aria-hidden", "true");
     dom::set_style(&knob_el, "pointer-events", "none");
 
@@ -89,15 +87,12 @@ fn render_volume_knob(container: &web_sys::Element) {
     dom::set_style(&stack, "margin", "0 auto");
     dom::append(&stack, &knob_el);
 
-    let vol = crate::state::with(|s| s.config.as_ref().map(|c| c.master_volume).unwrap_or(70));
-
     let overlay = dom::create_div();
     overlay.set_id("vol-knob-overlay");
     dom::set_attr(&overlay, "role", "slider");
     dom::set_attr(&overlay, "aria-label", "Master volume");
     dom::set_attr(&overlay, "aria-valuemin", "0");
     dom::set_attr(&overlay, "aria-valuemax", "100");
-    dom::set_attr(&overlay, "aria-valuenow", &vol.to_string());
     dom::set_attr(&overlay, "tabindex", "0");
     dom::set_style(&overlay, "position", "absolute");
     dom::set_style(&overlay, "inset", "0");
@@ -105,25 +100,30 @@ fn render_volume_knob(container: &web_sys::Element) {
     dom::append(&stack, &overlay);
     dom::append(&card, &stack);
 
-    crate::graphics::knob::draw(&knob_ctx, 180.0, vol, "VOL");
-
-    crate::graphics::knob::make_interactive(&overlay, move |new_vol| {
-        crate::ws::send_msg(&ClientMsg::SetMasterVolume(new_vol));
-        if let Some(ov) = dom::get_el("vol-knob-overlay") {
-            dom::set_attr(&ov, "aria-valuenow", &new_vol.to_string());
-            dom::set_attr(&ov, "aria-valuetext", &volume_valuetext(new_vol));
-        }
-        if let Some(canvas) = dom::get_el("vol-knob") {
-            if let Some(canvas) = canvas.dyn_ref::<web_sys::HtmlCanvasElement>() {
-                if let Ok(Some(ctx)) = canvas.get_context("2d") {
-                    let ctx: web_sys::CanvasRenderingContext2d = ctx.unchecked_into();
-                    crate::graphics::knob::draw(&ctx, 180.0, new_vol, "VOL");
-                }
-            }
-        }
+    crate::graphics::knob::make_interactive(&overlay, |level| {
+        crate::ws::send_msg(&ClientMsg::SetMasterVolume(level));
+        show_volume(Some(level));
     });
 
     dom::append(container, &card);
+}
+
+/// `None` while the speaker hasn't said how loud it is.
+fn show_volume(level: Option<u8>) {
+    if let Some(overlay) = dom::get_el("vol-knob-overlay") {
+        match level {
+            Some(level) => dom::set_attr(&overlay, "aria-valuenow", &level.to_string()),
+            None => overlay.remove_attribute("aria-valuenow").unwrap_or(()),
+        }
+        let words = level.map_or("not known yet".to_string(), volume_valuetext);
+        dom::set_attr(&overlay, "aria-valuetext", &words);
+    }
+    let canvas =
+        dom::get_el("vol-knob").and_then(|c| c.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+    let ctx = canvas.and_then(|c| c.get_context("2d").ok().flatten());
+    if let Some(ctx) = ctx {
+        crate::graphics::knob::draw(ctx.unchecked_ref(), 180.0, level, "VOL");
+    }
 }
 
 /// Build the `aria-valuetext` for a volume slider, including the loud tier so a
@@ -140,70 +140,16 @@ fn volume_valuetext(v: u8) -> String {
     }
 }
 
-// ─────────────────────── Source Volumes ───────────────────────
+// ─────────────────────── Announcements and Ring ───────────────────────
 
-fn render_source_volumes(container: &web_sys::Element) {
+fn render_volume_details(container: &web_sys::Element) {
     let card = dom::create_div();
     dom::set_class(&card, "card");
 
-    let title = dom::el("div", "card-title", Some("Source Volumes"));
+    let title = dom::el("div", "card-title", Some("Announcements and Ring"));
     dom::append(&card, &title);
 
-    for (name, id, source) in [
-        ("Spotify", "spotify", SourceId::Spotify),
-        ("Bluetooth", "bluetooth", SourceId::Bluetooth),
-        ("Voice", "wyoming", SourceId::Wyoming),
-    ] {
-        let row = dom::create_div();
-        row.set_id(&format!("mix-row-{}", id));
-        dom::set_class(&row, "mb-12");
-        dom::set_style(&row, "display", "none");
-
-        let label = dom::create_div();
-        dom::set_class(&label, "flex justify-between mb-8");
-        let name_el = dom::el("span", "stat-label", Some(name));
-        let val_el = dom::el("span", "stat-value text-sm", None);
-        val_el.set_id(&format!("vol-{}-val", id));
-        dom::append(&label, &name_el);
-        dom::append(&label, &val_el);
-        dom::append(&row, &label);
-
-        let slider = dom::create_el("input");
-        dom::set_attr(&slider, "type", "range");
-        dom::set_attr(&slider, "min", "0");
-        dom::set_attr(&slider, "max", "100");
-        dom::set_attr(&slider, "value", "70");
-        slider.set_id(&format!("vol-{}", id));
-
-        let val_id = format!("vol-{}-val", id);
-        let cb = Closure::wrap(Box::new(move |e: web_sys::Event| {
-            if let Some(input) = e
-                .target()
-                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-            {
-                let val: u8 = input.value().parse().unwrap_or(70);
-                if let Some(el) = dom::get_el(&val_id) {
-                    dom::set_text(&el, &format!("{}%", val));
-                }
-                crate::ws::send_msg(&ClientMsg::SetVolume { source, level: val });
-            }
-        }) as Box<dyn FnMut(_)>);
-        slider
-            .add_event_listener_with_callback("input", cb.as_ref().unchecked_ref())
-            .ok();
-        cb.forget();
-
-        dom::append(&row, &slider);
-        dom::append(&card, &row);
-    }
-
-    // TTS Volume Ducking (inline in source card)
-    let duck_sep = dom::create_div();
-    duck_sep.set_id("tts-duck-sep");
-    dom::set_style(&duck_sep, "border-top", "1px solid var(--border)");
-    dom::set_style(&duck_sep, "margin", "12px 0 8px");
-    dom::append(&card, &duck_sep);
-
+    // How far music steps back while the assistant speaks
     let duck_header = dom::create_div();
     dom::set_class(&duck_header, "flex justify-between mb-4");
     let duck_name = dom::el("span", "stat-label", Some("TTS Duck Level"));
@@ -1321,47 +1267,9 @@ fn render_dsp(container: &web_sys::Element) {
 
 pub fn update() {
     crate::state::with(|s| {
-        // Master volume knob
-        if let Some(canvas) = dom::get_el("vol-knob") {
-            if let Some(canvas) = canvas.dyn_ref::<web_sys::HtmlCanvasElement>() {
-                if let Ok(Some(ctx)) = canvas.get_context("2d") {
-                    let ctx: web_sys::CanvasRenderingContext2d = ctx.unchecked_into();
-                    crate::graphics::knob::draw(&ctx, 180.0, s.master_volume, "VOL");
-                }
-            }
-        }
-        if let Some(ov) = dom::get_el("vol-knob-overlay") {
-            dom::set_attr(&ov, "aria-valuenow", &s.master_volume.to_string());
-        }
-
-        // Show/hide source volume rows
-        for (row_id, subsystem_name) in [
-            ("mix-row-spotify", "spotify"),
-            ("mix-row-bluetooth", "bluetooth"),
-            ("mix-row-wyoming", "wyoming"),
-        ] {
-            let active = s
-                .subsystems
-                .get(subsystem_name)
-                .map(|snap| matches!(snap.state, encore_common::protocol::SubsystemState::Running))
-                .unwrap_or(false);
-            if let Some(el) = dom::get_el(row_id) {
-                dom::set_style(&el, "display", if active { "block" } else { "none" });
-            }
-        }
+        show_volume(s.master_volume);
 
         if let Some(ref cfg) = s.config {
-            for (id, val) in [
-                ("vol-spotify", cfg.spotify_volume),
-                ("vol-bluetooth", cfg.bluetooth_volume),
-            ] {
-                if let Some(el) = dom::get_el(id) {
-                    dom::set_attr(&el, "value", &val.to_string());
-                }
-                if let Some(el) = dom::get_el(&format!("{}-val", id)) {
-                    dom::set_text(&el, &format!("{}%", val));
-                }
-            }
             if let Some(el) = dom::get_el("tts-duck") {
                 dom::set_attr(&el, "value", &cfg.tts_duck_percent.to_string());
             }

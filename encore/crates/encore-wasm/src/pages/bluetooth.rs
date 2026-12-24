@@ -43,66 +43,6 @@ pub fn render(container: &web_sys::Element) {
 
     dom::append(container, &conn_card);
 
-    // Now-playing card (AVRCP metadata). Hidden until a track arrives.
-    let np_card = dom::create_div();
-    np_card.set_id("bt-nowplaying");
-    dom::set_class(&np_card, "card");
-    dom::set_style(&np_card, "display", "none");
-    let np_title = dom::el("div", "card-title", Some("Now Playing"));
-    dom::append(&np_card, &np_title);
-    let np_track = dom::create_div();
-    np_track.set_id("bt-np-title");
-    dom::set_style(&np_track, "font-size", "1.1rem");
-    dom::set_style(&np_track, "font-weight", "600");
-    dom::append(&np_card, &np_track);
-    let np_artist = dom::create_div();
-    np_artist.set_id("bt-np-artist");
-    dom::set_class(&np_artist, "text-muted");
-    dom::append(&np_card, &np_artist);
-    let np_album = dom::create_div();
-    np_album.set_id("bt-np-album");
-    dom::set_class(&np_album, "text-muted text-sm");
-    dom::append(&np_card, &np_album);
-
-    // Playback progress (position / duration).
-    crate::components::nowplaying::render(&np_card, "bt-np");
-
-    // Transport controls (AVRCP passthrough to the source).
-    let np_controls = dom::create_div();
-    dom::set_style(&np_controls, "margin-top", "12px");
-    dom::set_style(&np_controls, "display", "flex");
-    dom::set_style(&np_controls, "gap", "8px");
-    let prev_btn = dom::el("button", "btn", Some("\u{23EE}")); // ⏮
-    dom::set_attr(&prev_btn, "aria-label", "Previous track");
-    dom::on_click(&prev_btn, || {
-        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::Transport {
-            key: "prev".into(),
-        }));
-    });
-    dom::append(&np_controls, &prev_btn);
-    let pp_btn = dom::el("button", "btn", Some("\u{25B6}")); // ▶
-    pp_btn.set_id("bt-np-playpause");
-    dom::set_attr(&pp_btn, "aria-label", "Play or pause");
-    dom::on_click(&pp_btn, || {
-        let playing = crate::state::with(|s| s.bt_status.as_ref().is_some_and(|st| st.playing));
-        let key = if playing { "pause" } else { "play" };
-        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::Transport {
-            key: key.into(),
-        }));
-    });
-    dom::append(&np_controls, &pp_btn);
-    let next_btn = dom::el("button", "btn", Some("\u{23ED}")); // ⏭
-    dom::set_attr(&next_btn, "aria-label", "Next track");
-    dom::on_click(&next_btn, || {
-        crate::ws::send_msg(&ClientMsg::BluetoothControl(BtAction::Transport {
-            key: "next".into(),
-        }));
-    });
-    dom::append(&np_controls, &next_btn);
-    dom::append(&np_card, &np_controls);
-
-    dom::append(container, &np_card);
-
     // Group activity — so the user can see how playback is spread across speakers.
     let group_card = dom::create_div();
     dom::set_class(&group_card, "card");
@@ -199,47 +139,9 @@ pub fn render(container: &web_sys::Element) {
     update();
 }
 
-/// Update only the now-playing card + the "Visible as" field — the incremental
-/// parts (set_text / set_value, no DOM rebuild, no click closures), safe to run
-/// on every ~1Hz play-status / volume tick without leaking.
-pub fn update_now_playing() {
+/// The "Visible as" field.
+fn update_name() {
     crate::state::with(|s| {
-        // ── Now playing: show whenever a device is connected, so the transport
-        // controls stay reachable even when the source sends no AVRCP metadata.
-        // Title falls back to the device name (mirrors the Stage card). ──
-        if let Some(card) = dom::get_el("bt-nowplaying") {
-            let conn = s.bt_status.as_ref().and_then(|st| st.connected.as_ref());
-            if let Some(dev) = conn {
-                dom::set_style(&card, "display", "");
-                let track = s.bt_track.as_ref();
-                let title = match track {
-                    Some(t) if !t.title.is_empty() => t.title.as_str(),
-                    _ if !dev.name.is_empty() => dev.name.as_str(),
-                    _ => "Bluetooth audio",
-                };
-                let artist = track.map(|t| t.artist.as_str()).unwrap_or("");
-                let album = track.map(|t| t.album.as_str()).unwrap_or("");
-                if let Some(el) = dom::get_el("bt-np-title") {
-                    dom::set_text(&el, title);
-                }
-                if let Some(el) = dom::get_el("bt-np-artist") {
-                    dom::set_text(&el, artist);
-                    dom::set_style(&el, "display", if artist.is_empty() { "none" } else { "" });
-                }
-                if let Some(el) = dom::get_el("bt-np-album") {
-                    dom::set_text(&el, album);
-                    dom::set_style(&el, "display", if album.is_empty() { "none" } else { "" });
-                }
-                if let Some(el) = dom::get_el("bt-np-playpause") {
-                    let playing = s.bt_status.as_ref().is_some_and(|st| st.playing);
-                    dom::set_text(&el, if playing { "\u{23F8}" } else { "\u{25B6}" });
-                }
-                crate::components::nowplaying::update("bt-np", s.bt_playstatus.as_ref());
-            } else {
-                dom::set_style(&card, "display", "none");
-            }
-        }
-
         // Reflect the current "Visible as" name unless the user is editing it
         // (focused), so an external rename shows up without clobbering typing.
         // When meshed, `name` is the shared group name — make the field read-only
@@ -279,7 +181,7 @@ pub fn update_now_playing() {
             dom::set_text(
                 &hint,
                 if meshed {
-                    "Showing the group (mesh) name. Turn off Mesh Mode to rename this speaker."
+                    "Showing the name of the group. To rename this speaker, turn off \u{201c}Appear as one with the group\u{201d} on the Services page."
                 } else {
                     "The name this speaker shows on phones when pairing."
                 },
@@ -288,12 +190,9 @@ pub fn update_now_playing() {
     });
 }
 
-/// Full refresh: the now-playing card plus the connection / group / paired /
-/// discovered list sections. The list sections clear+rebuild DOM and register
-/// click closures, so this runs only for list-changing messages — never the
-/// ~1Hz play-status / volume ticks (those route to update_now_playing).
+/// The lists are built again each time, so this only runs for messages that change them.
 pub fn update() {
-    update_now_playing();
+    update_name();
     crate::state::with(|s| {
         // ── Group activity: show how playback is spread across speakers ──
         if let Some(el) = dom::get_el("bt-group") {

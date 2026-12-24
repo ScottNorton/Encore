@@ -2,8 +2,8 @@
 
 pub mod async_state;
 pub mod collapsible;
+pub mod logo;
 pub mod modal;
-pub mod nowplaying;
 pub mod section_header;
 pub mod segmented;
 pub mod slider;
@@ -14,6 +14,7 @@ pub mod toggle;
 
 #[allow(unused_imports)]
 pub use collapsible::collapsible;
+pub use logo::logo;
 pub use section_header::section_header;
 pub use segmented::{SegmentedControl, SegmentedMode};
 pub use slider::Slider;

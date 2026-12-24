@@ -160,5 +160,5 @@ key. Everything else works as for [all services](plugins.md#what-the-dashboard-a
 - `make test-spotify-arm` does the same on emulated 32-bit ARM with the libraries from Debian.
 
 To see the dashboard in every state without a speaker, serve `encore/web` and open it with
-`?demo=` and a stage or a problem, for example `?demo=needs_key`, `?demo=downloading` or
-`?demo=key`.
+`?demo=` and the name of a scene, for example `?demo=needs_key`, `?demo=downloading` or
+`?demo=problem`. They are listed in `encore-wasm/src/demo.rs`.

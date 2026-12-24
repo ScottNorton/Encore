@@ -83,6 +83,7 @@ pub struct Services {
     /// For the page where Spotify is set up.
     pub spotify: mpsc::Sender<crate::spotify::SetupRequest>,
     pub voice_access: Arc<crate::voice::access::Access>,
+    pub mic_mute: crate::audio::mute::MicMute,
 }
 
 /// Web server subsystem.

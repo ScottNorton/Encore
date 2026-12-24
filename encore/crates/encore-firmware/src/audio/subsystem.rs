@@ -8,6 +8,7 @@ use crate::audio::alsa_ctl::AlsaCtl;
 use crate::audio::capture::Capture;
 use crate::audio::microphone::Microphone;
 use crate::audio::mixer::{MixerSlot, Rhythm};
+use crate::audio::mute::{MicMute, Mute};
 use crate::audio::pcm::{AlsaPcm, PcmConfig};
 use crate::mcu::dac::Dac;
 use crate::mcu::dsp::Dsp;
@@ -220,9 +221,6 @@ pub enum AudioCmd {
     SetDrcPreset(encore_common::protocol::DrcPreset),
     // DSP
     SetDspVolume(u8),
-    /// Bring the DSP, ring and dashboard in line with the mic mute flag.
-    /// Sent by [`MicMute`], which has already changed the flag.
-    ApplyMicMute,
     // Explorer (oneshot reply channels for async responses)
     DacRegRead {
         page: u8,
@@ -255,36 +253,6 @@ pub enum AudioCmd {
     BroadcastState,
 }
 
-/// The mic mute switch, for the button and the dashboard.
-///
-/// It changes the flag the capture thread reads, so the mic goes silent at once
-/// even while the audio subsystem is busy.
-#[derive(Clone)]
-pub struct MicMute {
-    flag: Arc<AtomicBool>,
-    audio_tx: mpsc::Sender<AudioCmd>,
-}
-
-impl MicMute {
-    pub fn set(&self, muted: bool) {
-        self.flag.store(muted, Ordering::Release);
-        self.apply();
-    }
-
-    /// Flip the live state, whoever set it last. Returns the new state.
-    pub fn toggle(&self) -> bool {
-        let muted = !self.flag.fetch_xor(true, Ordering::AcqRel);
-        self.apply();
-        muted
-    }
-
-    /// Waits for room in the queue, so the ring can't keep showing the old state.
-    fn apply(&self) {
-        let tx = self.audio_tx.clone();
-        tokio::spawn(async move { tx.send(AudioCmd::ApplyMicMute).await });
-    }
-}
-
 /// Handles returned when registering an audio source.
 pub struct AudioSource {
     pub slot: Arc<MixerSlot>,
@@ -298,14 +266,11 @@ pub struct AudioSubsystem {
     microphone: Microphone,
     eq_state: encore_common::protocol::EqState,
     drc_state: encore_common::protocol::DrcState,
-    /// Mic mute, shared with the capture thread, which silences the samples.
-    /// Changed through [`MicMute`].
-    mic_muted: Arc<AtomicBool>,
+    /// Read by the capture thread, which silences the samples.
+    mic_mute: MicMute,
     dsp_volume: u8,
     dsp_version: String,
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
-    /// LED command channel — drives the ring for the mic-mute indicator.
-    led_tx: Option<mpsc::Sender<crate::led::LedCmd>>,
     shared_drc: Arc<SharedDrcParams>,
     /// Shared software-EQ state published to the mixer thread.
     shared_eq: Arc<SharedEq>,
@@ -340,7 +305,7 @@ pub struct AudioSubsystem {
 }
 
 impl AudioSubsystem {
-    pub fn new(cmd_rx: mpsc::Receiver<AudioCmd>) -> Self {
+    pub fn new(cmd_rx: mpsc::Receiver<AudioCmd>, mic_mute: MicMute) -> Self {
         Self {
             cmd_rx,
             sources: Vec::new(),
@@ -348,11 +313,10 @@ impl AudioSubsystem {
             microphone: Microphone::default(),
             eq_state: encore_common::protocol::EqState::default(),
             drc_state: encore_common::protocol::DrcState::default(),
-            mic_muted: Arc::new(AtomicBool::new(false)),
+            mic_mute,
             dsp_volume: 50,
             dsp_version: String::new(),
             ws_tx: None,
-            led_tx: None,
             shared_drc: SharedDrcParams::new(),
             shared_eq: SharedEq::new(),
             network_tap: None,
@@ -447,11 +411,6 @@ impl AudioSubsystem {
         self.ws_tx = Some(tx);
     }
 
-    /// Set the LED command channel (for the mic-mute ring indicator).
-    pub fn set_led_tx(&mut self, tx: mpsc::Sender<crate::led::LedCmd>) {
-        self.led_tx = Some(tx);
-    }
-
     /// Register an audio source and get a MixerSlot for pushing samples.
     pub fn add_source(&mut self) -> AudioSource {
         let slot = MixerSlot::new();
@@ -462,19 +421,6 @@ impl AudioSubsystem {
     /// What everyone listens through who wants to hear something.
     pub fn microphone(&self) -> Microphone {
         self.microphone.clone()
-    }
-
-    /// Get the mic mute switch. `audio_tx` is this subsystem's command channel.
-    pub fn mic_mute(&self, audio_tx: mpsc::Sender<AudioCmd>) -> MicMute {
-        MicMute {
-            flag: self.mic_muted.clone(),
-            audio_tx,
-        }
-    }
-
-    /// Whether the microphones are switched off, for the voice assistant.
-    pub fn is_mic_muted(&self) -> Arc<AtomicBool> {
-        self.mic_muted.clone()
     }
 
     /// Get a clone of the playback-active flag (shared with the sense idle gate).
@@ -563,12 +509,7 @@ impl AudioSubsystem {
                 self.bridge.unpark();
                 // Give DSP time to sync to restored I2S clocks
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                // Set the DSP's own mic mute again too.
-                if self.mic_muted.load(Ordering::Acquire) {
-                    if let Err(e) = dsp.set_mic_mute(true) {
-                        warn!("Audio: DSP mic mute after reload failed: {}", e);
-                    }
-                }
+                self.tell_dsp_if_muted(dsp);
             }
 
             // Unmute DAC after DSP restore
@@ -587,13 +528,25 @@ impl AudioSubsystem {
         self.broadcast_power_state();
     }
 
+    /// The DSP has a mute of its own, which it forgets when it starts. What counts is the capture
+    /// thread.
+    fn tell_dsp_if_muted(&self, dsp: &mut Dsp) {
+        if *self.mic_mute.follow().borrow() != Mute::Off {
+            if let Err(e) = dsp.set_mic_mute(true) {
+                warn!("Audio: DSP mic mute after a start failed: {}", e);
+            }
+        }
+    }
+
     /// Broadcast current DSP info to dashboard.
     fn broadcast_dsp(&self) {
+        let mute = *self.mic_mute.follow().borrow();
         self.broadcast(&encore_common::protocol::ServerMsg::DspInfo(
             encore_common::protocol::DspInfo {
                 version: self.dsp_version.clone(),
                 hybridflow: 1, // DAC stays on Program 1 (reconstruction only); EQ is software. Legacy field name.
-                mic_muted: self.mic_muted.load(Ordering::Acquire),
+                mic_muted: mute != Mute::Off,
+                muted_at_the_speaker: mute == Mute::AtTheSpeaker,
                 dsp_volume: self.dsp_volume,
             },
         ));
@@ -671,6 +624,8 @@ impl Subsystem for AudioSubsystem {
         if let Err(e) = dsp.set_volume(100) {
             warn!("Audio: initial DSP volume set failed (non-fatal): {}", e);
         }
+        let mut mic_mute = self.mic_mute.follow();
+        self.tell_dsp_if_muted(&mut dsp);
 
         io.unmute()?;
         info!("Audio: hardware initialized, unmuted (DSP volume=100)");
@@ -769,7 +724,7 @@ impl Subsystem for AudioSubsystem {
             .context("failed to spawn mixer thread")?;
 
         // Listens only while someone wants to hear something.
-        let capture = Capture::start(1, 0, self.microphone.clone(), self.mic_muted.clone());
+        let capture = Capture::start(1, 0, self.microphone.clone(), self.mic_mute.is_muted());
         let capture = capture.inspect_err(|e| warn!("Audio: no microphones: {e:#}"));
 
         // Power state management
@@ -786,6 +741,14 @@ impl Subsystem for AudioSubsystem {
         // Command loop
         loop {
             tokio::select! {
+                Ok(()) = mic_mute.changed() => {
+                    let muted = *mic_mute.borrow_and_update() != Mute::Off;
+                    if let Err(e) = dsp.set_mic_mute(muted) {
+                        warn!("Audio: DSP mic mute failed: {}", e);
+                    }
+                    self.broadcast_dsp();
+                    ctx.health.inc_msg();
+                }
                 _ = power_tick.tick() => {
                     // Drain any unsolicited DSP events (opt-in; see ENCORE_DSP_EVENTS).
                     if dsp_events_enabled {
@@ -941,30 +904,6 @@ impl Subsystem for AudioSubsystem {
                             self.dsp_volume = level;
                             if let Err(e) = dsp.set_volume(level) {
                                 warn!("Audio: DSP volume failed: {}", e);
-                            }
-                            self.broadcast_dsp();
-                            ctx.health.inc_msg();
-                        }
-                        Some(AudioCmd::ApplyMicMute) => {
-                            let muted = self.mic_muted.load(Ordering::Acquire);
-                            if let Err(e) = dsp.set_mic_mute(muted) {
-                                warn!("Audio: DSP mic mute failed: {}", e);
-                            }
-                            // Mirror stock's "microphone:mute" UI state on the ring: hold the
-                            // mic-off animation while muted, clear it on unmute. Covers both
-                            // the hardware mic button and the dashboard toggle (both land here).
-                            if let Some(ref led) = self.led_tx {
-                                let cmd = if muted {
-                                    crate::led::LedCmd::PlayBin {
-                                        name: "L_301_d_micoff".into(),
-                                        repeat: true,
-                                    }
-                                } else {
-                                    crate::led::LedCmd::Animate(
-                                        encore_common::protocol::LedAnimation::Off,
-                                    )
-                                };
-                                let _ = led.try_send(cmd);
                             }
                             self.broadcast_dsp();
                             ctx.health.inc_msg();
@@ -1656,32 +1595,4 @@ fn mixer_thread(
         p.drop_pcm().ok();
     }
     info!("Mixer thread stopped");
-}
-
-#[cfg(test)]
-mod mic_mute_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn mic_mute_is_immediate_shared_and_never_dropped() {
-        let (tx, rx) = mpsc::channel(1);
-        let audio = AudioSubsystem::new(rx);
-        let button = audio.mic_mute(tx.clone());
-        let dashboard = button.clone();
-        // The queue is full and nothing is reading it.
-        tx.try_send(AudioCmd::Mute).unwrap();
-
-        assert!(button.toggle());
-        assert!(audio.mic_muted.load(Ordering::Acquire));
-        dashboard.set(false);
-        assert!(!audio.mic_muted.load(Ordering::Acquire));
-        // The button follows the dashboard's change.
-        assert!(button.toggle());
-
-        let mut rx = audio.cmd_rx;
-        assert!(matches!(rx.recv().await, Some(AudioCmd::Mute)));
-        for _ in 0..3 {
-            assert!(matches!(rx.recv().await, Some(AudioCmd::ApplyMicMute)));
-        }
-    }
 }

@@ -691,6 +691,10 @@ pub async fn factory_reset_handler(
         let why = json!({ "error": "Could not reset the voice assistant, try again" });
         return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
     }
+    // Nobody may listen any more, so the next owner doesn't need the last one's mute.
+    if let Err(e) = state.services.mic_mute.forget() {
+        warn!("Factory reset: the microphones stay muted: {e}");
+    }
     state.services.settings.erase();
 
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");

@@ -289,6 +289,9 @@ pub struct DspInfo {
     pub version: String,
     pub hybridflow: u8,
     pub mic_muted: bool,
+    /// With the button there, so only that switches them on again.
+    #[serde(default)]
+    pub muted_at_the_speaker: bool,
     pub dsp_volume: u8,
 }
 
@@ -1267,6 +1270,7 @@ mod tests {
                 version: "1.0".into(),
                 hybridflow: 1,
                 mic_muted: false,
+                muted_at_the_speaker: false,
                 dsp_volume: 80,
             }),
             ServerMsg::DacRegValue {
@@ -1875,6 +1879,7 @@ mod tests {
             version: "1.2.3".into(),
             hybridflow: 1,
             mic_muted: false,
+            muted_at_the_speaker: false,
             dsp_volume: 80,
         };
         let rt: DspInfo = rkyv_rt!(&info, DspInfo);

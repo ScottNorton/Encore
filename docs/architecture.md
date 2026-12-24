@@ -220,7 +220,7 @@ The microphones are off unless something needs them. `audio/microphone.rs` has t
 | Room sensor | `[sense]` is switched on in `config.toml`, which it isn't by default |
 | Microphone test | Someone runs the test on the Sound page. If that page is closed or in the background, it ends within 20 seconds |
 
-Whoever wants to listen gets a handle, and once the last handle is gone, the microphones are off again, also after a crash. The log says when the microphones go on, what for, and when they go off. It never repeats what was said. The room sensor keeps them on while music plays, but ignores what it hears then. The mute button on the back works on top of all that: while it is on, everyone gets silence.
+Whoever wants to listen gets a handle, and once the last handle is gone, the microphones are off again, also after a crash. The log says when the microphones go on, what for, and when they go off. It never repeats what was said. The room sensor keeps them on while music plays, but ignores what it hears then. The mute button on the back works on top of all that: while it is on, everyone gets silence. `audio/mute.rs` has the rules for it: what was muted with the button can only be undone with the button, also after a restart.
 
 "Off" means that the stream is stopped: nothing gets from the chip into memory. The sound device itself stays open, because closing and opening it again would do harm. The stock kernel's sound driver frees its buffer while a transfer is still running, and opening sets the clock that recording and playback share. Closing it wouldn't switch off any more than stopping does.
 

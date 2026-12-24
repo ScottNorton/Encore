@@ -166,6 +166,10 @@ fn build_header() -> web_sys::Element {
     let dot = dom::create_el("span");
     dot.set_id("conn-dot");
     dom::set_class(&dot, "conn-dot");
+    // At startup the connection is usually there before this dot is.
+    if crate::state::with(|s| s.connected) {
+        dom::add_class(&dot, "connected");
+    }
     dom::append(&right, &dot);
 
     // Gear button — stopPropagation prevents the document-level

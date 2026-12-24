@@ -19,6 +19,8 @@
 pub use encore_common::avrcp::*;
 
 #[cfg(target_os = "linux")]
+use super::knock::{Knocks, Wants};
+#[cfg(target_os = "linux")]
 use super::l2cap;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -87,12 +89,7 @@ pub enum News {
 
 /// Spawn the passive AVCTP accept loop on L2CAP PSM 23.
 #[cfg(target_os = "linux")]
-pub fn spawn_avctp(
-    listener: OwnedFd,
-    door: super::SharedDoor,
-    events: tokio::sync::mpsc::Sender<super::avdtp::AvdtpEvent>,
-    handles: AvrcpHandles,
-) {
+pub fn spawn_avctp(listener: OwnedFd, knocks: Knocks, handles: AvrcpHandles) {
     std::thread::Builder::new()
         .name("bt-avctp".into())
         .spawn(move || {
@@ -100,12 +97,10 @@ pub fn spawn_avctp(
             let lfd = listener.as_raw_fd();
             loop {
                 match l2cap::l2cap_accept(lfd) {
-                    Ok((_, addr)) if !door.lets_in(&addr) => {}
+                    Ok((_, addr)) if !knocks.lets_in(&addr, Wants::Remote) => {}
                     Ok((fd, addr)) => {
                         let addr_str = l2cap::bdaddr_to_string(&addr);
                         info!("AVRCP: AVCTP connection from {}", addr_str);
-                        let _ = events
-                            .blocking_send(super::avdtp::AvdtpEvent::RemoteConnected { addr });
                         run_avctp_session(fd, "inbound", &handles);
                     }
                     Err(e) => {
@@ -128,7 +123,12 @@ pub fn spawn_avctp(
 /// peer's PSM 23 so volume sync and track metadata still work with sources
 /// that expect the sink to open AVRCP.
 #[cfg(target_os = "linux")]
-pub fn spawn_avctp_initiator(bdaddr: [u8; 6], delay: Duration, handles: AvrcpHandles) {
+pub fn spawn_avctp_initiator(
+    bdaddr: [u8; 6],
+    delay: Duration,
+    knocks: Knocks,
+    handles: AvrcpHandles,
+) {
     std::thread::Builder::new()
         .name("bt-avctp-init".into())
         .spawn(move || {
@@ -142,6 +142,7 @@ pub fn spawn_avctp_initiator(bdaddr: [u8; 6], delay: Duration, handles: AvrcpHan
                 addr_str, PSM_AVCTP
             );
             match l2cap::l2cap_connect(&bdaddr, PSM_AVCTP) {
+                Ok(_) if !knocks.lets_in(&bdaddr, Wants::Remote) => {}
                 Ok(fd) => {
                     info!("AVRCP: outbound AVCTP connected to {}", addr_str);
                     run_avctp_session(fd, "outbound", &handles);

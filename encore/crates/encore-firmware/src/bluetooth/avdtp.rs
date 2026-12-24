@@ -14,10 +14,11 @@
 
 pub use encore_common::avdtp::*;
 
+use super::knock::{Knocks, Wants};
+use super::l2cap;
 use super::transport;
 use super::transport::ReaderHandle;
 use super::A2dpCodec;
-use super::{l2cap, SharedDoor};
 use crate::audio::mixer::MixerSlot;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::Ordering;
@@ -48,10 +49,6 @@ enum AvdtpState {
 /// main loop to update mixer-slot/group/UI state, never to stop the reader.
 #[derive(Debug)]
 pub enum AvdtpEvent {
-    /// A device has connected for sound, and proven that it is the paired one with this address.
-    Connected { addr: [u8; 6] },
-    /// The same, but only as a remote control so far.
-    RemoteConnected { addr: [u8; 6] },
     /// First START after OPEN — a reader thread is now producing audio.
     Streaming { codec: A2dpCodec },
     /// SUSPEND — source paused. The reader stays alive for an instant resume;
@@ -72,7 +69,7 @@ pub enum AvdtpEvent {
 /// same events) and the receiver for the main BT event loop.
 pub fn spawn_avdtp(
     listener: OwnedFd,
-    door: SharedDoor,
+    knocks: Knocks,
     slot: Arc<MixerSlot>,
     latency_target_ms: u32,
 ) -> (mpsc::Sender<AvdtpEvent>, mpsc::Receiver<AvdtpEvent>) {
@@ -83,7 +80,7 @@ pub fn spawn_avdtp(
         .name("bt-avdtp".into())
         .spawn(move || {
             info!("AVDTP: listening on PSM 25");
-            avdtp_loop(listener, door, slot, loop_tx, latency_target_ms);
+            avdtp_loop(listener, knocks, slot, loop_tx, latency_target_ms);
             info!("AVDTP: accept loop exited");
         })
         .expect("failed to spawn AVDTP thread");
@@ -102,7 +99,7 @@ pub fn spawn_avdtp(
 #[allow(unused_assignments, unused_variables, clippy::while_let_loop)]
 fn avdtp_loop(
     listener: OwnedFd,
-    door: SharedDoor,
+    knocks: Knocks,
     slot: Arc<MixerSlot>,
     tx: mpsc::Sender<AvdtpEvent>,
     latency_target_ms: u32,
@@ -132,14 +129,13 @@ fn avdtp_loop(
             }
         };
 
-        if !door.lets_in(&remote_addr) {
+        if !knocks.lets_in(&remote_addr, Wants::Sound) {
             continue; // which hangs up
         }
         info!(
             "AVDTP: signaling connection from {}",
             l2cap::bdaddr_to_string(&remote_addr)
         );
-        let _ = tx.blocking_send(AvdtpEvent::Connected { addr: remote_addr });
         sig_fd = Some(accepted_fd);
         state = AvdtpState::Connected;
 
@@ -254,7 +250,8 @@ fn avdtp_loop(
                             h.stop.store(true, Ordering::Relaxed);
                         }
                         if media_fd.is_none() {
-                            media_fd = accept_media_bounded(listener_fd, 2000, &remote_addr);
+                            media_fd =
+                                accept_media_bounded(listener_fd, 2000, &remote_addr, &knocks);
                         }
                         if let (Some(mfd), Some(c)) = (media_fd.take(), codec) {
                             let read_mtu = l2cap::l2cap_get_options(mfd.as_raw_fd())
@@ -356,7 +353,9 @@ fn avdtp_loop(
                 // Set listener to non-blocking for a quick check
                 l2cap::set_nonblocking(listener_fd).ok();
                 if let Ok((fd, addr)) = l2cap::l2cap_accept(listener_fd) {
-                    if addr == remote_addr {
+                    if addr == remote_addr && !knocks.lets_in(&addr, Wants::Media) {
+                        break 'session;
+                    } else if addr == remote_addr {
                         media_fd = Some(fd);
                         debug!("AVDTP: accepted media transport (post-OPEN)");
                     } else {
@@ -405,12 +404,20 @@ fn restore_blocking(fd: std::os::fd::RawFd) {
 /// up. START must never block here: on a SUSPEND→START resume the source
 /// reuses the existing transport and opens nothing, so a blocking accept would
 /// wedge the whole signaling channel (the original "no audio after pause" bug).
-fn accept_media_bounded(listener_fd: RawFd, max_ms: u64, expected: &[u8; 6]) -> Option<OwnedFd> {
+fn accept_media_bounded(
+    listener_fd: RawFd,
+    max_ms: u64,
+    expected: &[u8; 6],
+    knocks: &Knocks,
+) -> Option<OwnedFd> {
     l2cap::set_nonblocking(listener_fd).ok();
     let step = 20u64;
     let mut waited = 0u64;
     let result = loop {
         match l2cap::l2cap_accept(listener_fd) {
+            Ok((_, addr)) if addr == *expected && !knocks.lets_in(&addr, Wants::Media) => {
+                break None;
+            }
             Ok((fd, addr)) if addr == *expected => {
                 debug!("AVDTP: accepted media transport");
                 break Some(fd);
@@ -673,6 +680,7 @@ pub fn spawn_initiator(
     remote: [u8; 6],
     slot: Arc<MixerSlot>,
     tx: mpsc::Sender<AvdtpEvent>,
+    knocks: Knocks,
     latency_target_ms: u32,
 ) {
     std::thread::Builder::new()
@@ -680,7 +688,7 @@ pub fn spawn_initiator(
         .spawn(move || {
             let addr_str = l2cap::bdaddr_to_string(&remote);
             info!("AVDTP INT: connecting to {}", addr_str);
-            match initiator_session(remote, &slot, &tx, latency_target_ms) {
+            match initiator_session(remote, &slot, &tx, &knocks, latency_target_ms) {
                 Ok(()) => info!("AVDTP INT: session with {} ended", addr_str),
                 Err(e) => warn!("AVDTP INT: {}: {}", addr_str, e),
             }
@@ -692,11 +700,14 @@ fn initiator_session(
     remote: [u8; 6],
     slot: &Arc<MixerSlot>,
     tx: &mpsc::Sender<AvdtpEvent>,
+    knocks: &Knocks,
     latency_target_ms: u32,
 ) -> Result<(), String> {
     // Signaling channel. l2cap_connect pages the bonded link itself.
     let sig = l2cap::l2cap_connect(&remote, 25).map_err(|e| format!("signaling connect: {e}"))?;
-    let _ = tx.blocking_send(AvdtpEvent::Connected { addr: remote });
+    if !knocks.lets_in(&remote, Wants::Sound) {
+        return Err("it may not come in".into());
+    }
     let sig_fd = sig.as_raw_fd();
     let mut txn: u8 = 0;
     let mut next_txn = || {
@@ -743,6 +754,9 @@ fn initiator_session(
     request(sig_fd, next_txn(), AVDTP_SET_CONFIGURATION, &sc)?;
     request(sig_fd, next_txn(), AVDTP_OPEN, &[acp << 2])?;
     let media = l2cap::l2cap_connect(&remote, 25).map_err(|e| format!("media connect: {e}"))?;
+    if !knocks.lets_in(&remote, Wants::Media) {
+        return Err("it may not come in any more".into());
+    }
     request(sig_fd, next_txn(), AVDTP_START, &[acp << 2])?;
 
     let read_mtu = l2cap::l2cap_get_options(media.as_raw_fd())

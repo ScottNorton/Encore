@@ -244,6 +244,21 @@ impl MgmtSocket {
         }
     }
 
+    /// The next event that is already there, if any.
+    pub fn try_event(&self) -> Result<Option<MgmtEvent>> {
+        let mut buf = [0u8; 1024];
+        loop {
+            match l2cap::raw_read(self.fd.as_raw_fd(), &mut buf) {
+                Ok(n) if n >= 6 => return Ok(Some(parse_mgmt_event(&buf[..n]))),
+                Ok(0) => anyhow::bail!("the management socket is closed"),
+                Ok(_) => {} // runt packet
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// Send a management command (fire-and-forget).
     pub async fn send_cmd(&self, opcode: u16, index: u16, params: &[u8]) -> Result<()> {
         let msg = message(opcode, index, params);
@@ -367,6 +382,8 @@ impl MgmtSocket {
         if let Err(e) = self.send_cmd(MGMT_OP_UNPAIR_DEVICE, 0, &params).await {
             warn!("Bluetooth mgmt: UNPAIR_DEVICE failed: {}", e);
         }
+        // That does nothing for somebody without any key.
+        self.disconnect(addr);
         self.restore_keys().await;
     }
 

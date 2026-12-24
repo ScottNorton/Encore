@@ -11,6 +11,7 @@
 mod aptx;
 mod avdtp;
 mod avrcp;
+mod knock;
 mod l2cap;
 mod mgmt;
 mod phone;
@@ -29,6 +30,8 @@ use anyhow::{Context, Result};
 use encore_common::door::{self, Verdict};
 use encore_common::door::{Address, Door};
 use encore_common::protocol::SubsystemState;
+#[cfg(target_os = "linux")]
+use knock::{Knocks, Wants};
 use phone::Phone;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -113,13 +116,17 @@ fn save_paired_names(map: &std::collections::HashMap<String, String>) {
     }
 }
 
+/// Whoever causes more events than that at once is up to something, and doesn't get in.
+#[cfg(target_os = "linux")]
+const MOST_NEWS: usize = 500;
+
 /// More than that can wait at the door to be paired.
 #[cfg(target_os = "linux")]
 const MOST_STRANGERS: usize = 4;
 
-/// The [`Door`], for the threads that accept connections, too.
+/// The [`Door`], also for whoever closes it when all else fails.
 #[derive(Clone, Default)]
-pub struct SharedDoor(Arc<std::sync::Mutex<Door>>);
+struct SharedDoor(Arc<std::sync::Mutex<Door>>);
 
 /// Closes the [`Door`] when the Bluetooth part ends, even in a crash. The threads that accept
 /// connections go on.
@@ -134,23 +141,8 @@ impl Drop for ClosesDoor {
 impl SharedDoor {
     /// Nobody else gets at the door until `what` is done, and that can't be forgotten: a guard would
     /// last until the end of the statement it is used in, and could wait for itself there.
-    pub fn ask<T>(&self, what: impl FnOnce(&mut Door) -> T) -> T {
+    fn ask<T>(&self, what: impl FnOnce(&mut Door) -> T) -> T {
         what(&mut crate::plugin::lock(&self.0))
-    }
-
-    /// Whether this device may use the speaker. A phone that is just being paired may be quicker
-    /// than the news of that, so this can take a moment.
-    #[cfg(target_os = "linux")]
-    pub fn lets_in(&self, who: &Address) -> bool {
-        for _ in 0..40 {
-            let verdict = self.ask(|d| d.judge(who, Instant::now()));
-            match verdict {
-                Verdict::Welcome => return true,
-                Verdict::MayPair => std::thread::sleep(Duration::from_millis(50)),
-                Verdict::SendAway => return false,
-            }
-        }
-        false
     }
 }
 
@@ -565,7 +557,6 @@ impl Subsystem for BluetoothSubsystem {
         // Nothing is left of what was before a crash.
         let mut quiet = Quiet::new(&self.plug.sound, &self.plug.show, CARD.broken());
         (self.streaming, self.remote, self.cur_codec) = (false, None, None);
-        let _closes = ClosesDoor(self.door.clone());
 
         // ── Phase 1: Hardware setup ──
         // Load kernel module and wait for HCI adapter.
@@ -597,6 +588,9 @@ impl Subsystem for BluetoothSubsystem {
             info!("Bluetooth: management socket opened");
             m
         };
+        // This one goes first, while the other still says what happens.
+        #[cfg(target_os = "linux")]
+        let _closes = ClosesDoor(self.door.clone());
 
         #[cfg(target_os = "linux")]
         {
@@ -611,10 +605,8 @@ impl Subsystem for BluetoothSubsystem {
                     self.leaving.clear();
                     // Whoever is connected already may have made a key while nobody was watching.
                     // Paired phones come back with the right one.
-                    for addr in l2cap::everyone_linked().unwrap_or_else(|e| {
-                        warn!("Bluetooth: can't tell who is connected: {e}");
-                        Vec::new()
-                    }) {
+                    let linked = l2cap::everyone_linked().context("who is connected?")?;
+                    for addr in linked {
                         self.refuse(&mgmt, addr).await;
                     }
                     self.refresh_paired(&mgmt);
@@ -645,6 +637,8 @@ impl Subsystem for BluetoothSubsystem {
 
         // ── Phase 3: Open SDP and AVDTP sockets ──
         #[cfg(target_os = "linux")]
+        let (knocks, mut knock_rx) = Knocks::new();
+        #[cfg(target_os = "linux")]
         let (avdtp_tx, mut avdtp_rx, mut news_rx) = {
             // SDP server on L2CAP PSM 1
             let sdp_fd = l2cap::l2cap_socket().context("SDP: socket")?;
@@ -666,7 +660,7 @@ impl Subsystem for BluetoothSubsystem {
 
             let (avdtp_tx, rx) = avdtp::spawn_avdtp(
                 avdtp_fd,
-                self.door.clone(),
+                knocks.clone(),
                 self.plug.sound.clone(),
                 self.latency_target_ms,
             );
@@ -692,7 +686,7 @@ impl Subsystem for BluetoothSubsystem {
                 vol_registered: avrcp_vol_registered.clone(),
             };
             self.avrcp_handles = Some(handles.clone());
-            avrcp::spawn_avctp(avctp_fd, self.door.clone(), avdtp_tx.clone(), handles);
+            avrcp::spawn_avctp(avctp_fd, knocks.clone(), handles);
             info!(
                 "Bluetooth: AVCTP target listening on PSM {}",
                 avrcp::PSM_AVCTP
@@ -738,67 +732,21 @@ impl Subsystem for BluetoothSubsystem {
                         self.handle_mgmt_event(&mut mgmt, event).await;
                     }
 
+                    // Somebody wants to come in, and a thread waits for the answer.
+                    Some(knock) = knock_rx.recv() => {
+                        // The end of the last connection belongs before the start of this one.
+                        while let Ok(event) = avdtp_rx.try_recv() {
+                            self.handle_avdtp_event(&mgmt, &knocks, event).await;
+                        }
+                        let yes = self.may_come_in(&mut mgmt, knock.who, knock.wants).await;
+                        let _ = knock.answer.send(yes);
+                    }
+
                     // AVDTP events (start/pause/resume/stop/disconnect).
                     // The AVDTP loop owns the reader thread; these events only
                     // drive mixer-slot and UI state.
                     Some(event) = avdtp_rx.recv() => {
-                        match event {
-                            avdtp::AvdtpEvent::Connected { addr } => {
-                                // It may have been refused in the meantime.
-                                let verdict = self.door.ask(|d| d.judge(&addr, Instant::now()));
-                                let is_known = self.is_phone(&l2cap::bdaddr_to_string(&addr));
-                                if verdict == Verdict::Welcome && !is_known {
-                                    self.phone_is_here(&mgmt, addr).await;
-                                }
-                            }
-                            avdtp::AvdtpEvent::RemoteConnected { addr } => {
-                                // A second phone doesn't take the place of the one that plays,
-                                // nor does one that has left again by now.
-                                let is_free = matches!(self.state, BtState::Discoverable);
-                                let is_here = self.arriving.iter().any(|(a, _)| *a == addr);
-                                let verdict = self.door.ask(|d| d.judge(&addr, Instant::now()));
-                                if is_free && is_here && verdict == Verdict::Welcome {
-                                    self.phone_is_here(&mgmt, addr).await;
-                                }
-                            }
-                            avdtp::AvdtpEvent::Streaming { codec }
-                            | avdtp::AvdtpEvent::Resumed { codec } => {
-                                self.cur_codec = Some(codec);
-                                self.set_streaming(true);
-                                // A live stream proves the source is connected even
-                                // if mgmt's DeviceConnected was missed (e.g. an Encore
-                                // restart over a surviving ACL); cancel auto-reconnect.
-                                self.auto_reconnect_retries = 0;
-                                info!("Bluetooth: A2DP {} streaming", codec);
-                                self.report();
-                                self.reach_out();
-                            }
-                            // While paused, the reader stays alive for a fast resume.
-                            avdtp::AvdtpEvent::Paused | avdtp::AvdtpEvent::Stopped => {
-                                self.set_streaming(false);
-                                self.report();
-                            }
-                            avdtp::AvdtpEvent::Disconnected => {
-                                self.cur_codec = None;
-                                self.reached_out = false;
-                                self.set_streaming(false);
-                                self.plug.sound.clear();
-                                if let BtState::Connected { address, .. } = &self.state {
-                                    let addr = address.clone();
-                                    info!("Bluetooth: DISCONNECTED (AVDTP)");
-                                    self.broadcast_bt_event(
-                                        encore_common::protocol::BtEvent::DeviceDisconnected { addr },
-                                    );
-                                    self.state = BtState::Discoverable;
-                                    // Re-advertise here too: an AVDTP teardown can be
-                                    // the only disconnect we see, and once state has
-                                    // left Connected the mgmt DeviceDisconnected arm
-                                    // skips its own set_discoverable(true).
-                                    self.apply_door(&mgmt).await;
-                                }
-                                self.report();
-                            }
-                        }
+                        self.handle_avdtp_event(&mgmt, &knocks, event).await;
                     }
 
                     // Dashboard commands
@@ -865,6 +813,7 @@ impl Subsystem for BluetoothSubsystem {
                                         bdaddr,
                                         self.plug.sound.clone(),
                                         avdtp_tx.clone(),
+                                        knocks.clone(),
                                         self.latency_target_ms,
                                     );
                                 } else {
@@ -1047,7 +996,7 @@ impl BluetoothSubsystem {
     /// Connects to the source for AVRCP if it doesn't do that itself, so that the volume and the
     /// titles work. The speaker only does that once it streams, and never to a device that isn't
     /// paired: anyone nearby can connect.
-    fn reach_out(&mut self) {
+    fn reach_out(&mut self, knocks: &Knocks) {
         let (BtState::Connected { address, .. }, Some(handles)) =
             (&self.state, &self.avrcp_handles)
         else {
@@ -1059,7 +1008,8 @@ impl BluetoothSubsystem {
         };
         if !std::mem::replace(&mut self.reached_out, true) {
             // It gets this long to do it itself.
-            avrcp::spawn_avctp_initiator(address, Duration::from_millis(1500), handles.clone());
+            let (knocks, handles) = (knocks.clone(), handles.clone());
+            avrcp::spawn_avctp_initiator(address, Duration::from_millis(1500), knocks, handles);
         }
     }
 
@@ -1107,6 +1057,95 @@ impl BluetoothSubsystem {
                 let _ = tx.try_send(crate::group::GroupCmd::WaitForPhone);
             }
         }
+    }
+
+    /// Start, pause, resume, stop, and disconnect.
+    async fn handle_avdtp_event(
+        &mut self,
+        mgmt: &mgmt::MgmtSocket,
+        knocks: &Knocks,
+        event: avdtp::AvdtpEvent,
+    ) {
+        match event {
+            avdtp::AvdtpEvent::Streaming { codec } | avdtp::AvdtpEvent::Resumed { codec } => {
+                self.cur_codec = Some(codec);
+                self.set_streaming(true);
+                // A live stream proves the source is connected even
+                // if mgmt's DeviceConnected was missed (e.g. an Encore
+                // restart over a surviving ACL); cancel auto-reconnect.
+                self.auto_reconnect_retries = 0;
+                info!("Bluetooth: A2DP {} streaming", codec);
+                self.report();
+                self.reach_out(knocks);
+            }
+            // While paused, the reader stays alive for a fast resume.
+            avdtp::AvdtpEvent::Paused | avdtp::AvdtpEvent::Stopped => {
+                self.set_streaming(false);
+                self.report();
+            }
+            avdtp::AvdtpEvent::Disconnected => {
+                self.cur_codec = None;
+                self.reached_out = false;
+                self.set_streaming(false);
+                self.plug.sound.clear();
+                if let BtState::Connected { address, .. } = &self.state {
+                    let addr = address.clone();
+                    info!("Bluetooth: DISCONNECTED (AVDTP)");
+                    self.broadcast_bt_event(encore_common::protocol::BtEvent::DeviceDisconnected {
+                        addr,
+                    });
+                    self.state = BtState::Discoverable;
+                    // Re-advertise here too: an AVDTP teardown can be
+                    // the only disconnect we see, and once state has
+                    // left Connected the mgmt DeviceDisconnected arm
+                    // skips its own set_discoverable(true).
+                    self.apply_door(mgmt).await;
+                }
+                self.report();
+            }
+        }
+    }
+
+    /// The answer to a [`Knock`](knock::Knock).
+    async fn may_come_in(
+        &mut self,
+        mgmt: &mut mgmt::MgmtSocket,
+        who: Address,
+        wants: Wants,
+    ) -> bool {
+        // If this device has just made a key, the kernel has already said so.
+        let mut news = 0;
+        loop {
+            match mgmt.try_event() {
+                Ok(Some(event)) => self.handle_mgmt_event(mgmt, event).await,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("Bluetooth: can't tell who has made a key: {e:#}");
+                    return false;
+                }
+            }
+            news += 1;
+            if news == MOST_NEWS {
+                return false;
+            }
+        }
+        if self.door.ask(|d| d.judge(&who, Instant::now())) != Verdict::Welcome {
+            return false;
+        }
+        let is_new_here = match wants {
+            Wants::Sound => !self.is_phone(&l2cap::bdaddr_to_string(&who)),
+            // A second phone doesn't take the place of the one that plays, nor does one that has
+            // left again by now.
+            Wants::Remote => {
+                matches!(self.state, BtState::Discoverable)
+                    && self.arriving.iter().any(|(a, _)| *a == who)
+            }
+            Wants::Media => false,
+        };
+        if is_new_here {
+            self.phone_is_here(mgmt, who).await;
+        }
+        true
     }
 
     /// Turns a device away that has just made a key.
@@ -1237,7 +1276,8 @@ impl BluetoothSubsystem {
                 if let Err(e) = mgmt.store_key(&event).await {
                     warn!("Bluetooth: the new phone can't be saved: {e:#}");
                     self.problem = "The phone couldn't be paired, because the speaker can't save \
-                        that. It may be out of space."
+                        that. It may be out of space. If the phone lists the speaker, forget it \
+                        there before you try again."
                         .into();
                     self.refuse(mgmt, addr).await;
                     self.report();

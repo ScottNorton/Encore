@@ -14,11 +14,12 @@ use hyper_util::rt::TokioIo;
 use std::error::Error;
 use std::io;
 use std::time::Duration;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::timeout;
 
 /// More than the speaker's longest log.
 const MAX_ANSWER: usize = 16 * 1024 * 1024;
-/// How long the dashboard may leave an upload waiting for its next piece.
+/// How long either side of an upload may keep the other waiting for the next piece.
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 /// The speaker answers a firmware image only once it is written to flash.
 const MAX_FLASHING: Duration = Duration::from_secs(15 * 60);
@@ -85,7 +86,9 @@ where
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(broken)?;
-    tokio::spawn(connection);
+    // Ends the connection when nobody waits for the answer any more.
+    let mut task = JoinSet::new();
+    task.spawn(connection);
     let response = sender.send_request(request).await.map_err(broken)?;
     let status = response.status().as_u16();
     let body = Limited::new(response.into_body(), MAX_ANSWER)
@@ -123,7 +126,7 @@ impl Upload {
             if left == 0 {
                 return Ok(None);
             }
-            let piece = tokio::time::timeout(MAX_PAUSE, waiting.next()).await;
+            let piece = timeout(MAX_PAUSE, waiting.next()).await;
             let piece = piece.ok().flatten().ok_or(io::ErrorKind::UnexpectedEof)?;
             let left = left
                 .checked_sub(piece.len() as u64)
@@ -142,16 +145,22 @@ impl Upload {
     }
 
     /// Hands over the next piece, and waits while the network is behind. False if the speaker
-    /// takes no more; [`Upload::finish`] says why.
+    /// takes no more; [`Upload::finish`] says why. One that has gone silent is given up.
     pub async fn send(&mut self, piece: Vec<u8>) -> bool {
-        self.pieces.send(piece.into()).await.is_ok()
+        match timeout(MAX_PAUSE, self.pieces.send(piece.into())).await {
+            Ok(sent) => sent.is_ok(),
+            Err(_) => {
+                self.answer.abort();
+                false
+            }
+        }
     }
 
     /// Waits for the speaker's answer.
     pub async fn finish(self) -> Result<Answer, LinkError> {
         drop(self.pieces);
         let task = self.answer.abort_handle();
-        match tokio::time::timeout(MAX_FLASHING, self.answer).await {
+        match timeout(MAX_FLASHING, self.answer).await {
             Ok(Ok(answer)) => answer,
             _ => {
                 task.abort();

@@ -7,10 +7,13 @@ use futures::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{interval, timeout, Instant};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::{client_async_with_config, WebSocketStream};
 
 const QUEUE: usize = 256;
+/// The longest thing a speaker says is a batch of log lines, which stays well below 1 MB.
+const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// A speaker that loses its power says no goodbye. So the app asks for a sign of life, and
 /// gives up when nothing at all comes back.
 const PING: Duration = Duration::from_secs(5);
@@ -25,7 +28,11 @@ pub struct Socket {
 
 impl Socket {
     pub(crate) async fn open(stream: Stream, address: &Address) -> Result<Self, LinkError> {
-        let (socket, _) = tokio_tungstenite::client_async(format!("wss://{address}/ws"), stream)
+        let limits = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let url = format!("wss://{address}/ws");
+        let (socket, _) = client_async_with_config(url, stream, Some(limits))
             .await
             .map_err(|e| unreachable(&e.to_string()))?;
         let (outgoing, to_speaker) = mpsc::channel(QUEUE);

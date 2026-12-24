@@ -68,12 +68,25 @@ impl Memory {
 
     /// Expects this speaker at this address from now on. Only the owner may decide that.
     ///
-    /// The one expected here before stays remembered at its other addresses. All speakers
-    /// share one address on their own Wi-Fi, so it may well be a different, healthy one.
+    /// If the app has not used it at an address of its own yet, it takes the place of the one
+    /// expected here before. That one is forgotten everywhere, or whoever has a copy of its key
+    /// could go on using it. The worst that can happen is that the app asks once more.
+    ///
+    /// This doesn't hold for the addresses that all speakers share. There, the one before is
+    /// most likely another speaker that is still in use.
     pub fn replace(&self, address: &Address, identity: &Identity) -> Result<(), LinkError> {
         let _lock = self.lock();
         let mut speakers = self.read()?;
-        speakers.insert(address.to_string(), STANDARD.encode(identity.der()));
+        let new = STANDARD.encode(identity.der());
+        let is_in_use = speakers.iter().any(|(at, known)| {
+            let is_shared = Address::parse(at).is_ok_and(|at| at.is_shared());
+            *known == new && !is_shared
+        });
+        let old = speakers.insert(address.to_string(), new.clone());
+        let gone = old.filter(|old| *old != new && !is_in_use && !address.is_shared());
+        if let Some(gone) = gone {
+            speakers.retain(|_, known| *known != gone);
+        }
         self.write(&speakers)
     }
 
@@ -111,5 +124,89 @@ impl Memory {
         LinkError::Memory {
             detail: format!("{} ({what})", self.file.display()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = "192.168.1.5";
+    const HOME_BY_NAME: &str = "kitchen.local";
+    const SETUP: &str = "192.168.43.1";
+
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn memory(name: &str) -> (Memory, Folder) {
+        let folder = format!("encore-memory-{}-{name}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        (Memory::new(folder.join("speakers.json")), Folder(folder))
+    }
+
+    fn at(address: &str) -> Address {
+        Address::parse(address).unwrap()
+    }
+
+    fn speaker(name: &'static str) -> Identity {
+        Identity::new(name.as_bytes().into())
+    }
+
+    #[test]
+    fn a_replaced_certificate_is_forgotten_everywhere() {
+        let (memory, _folder) = memory("replaced");
+        let (old, new, other) = (speaker("old"), speaker("new"), speaker("other"));
+        for address in [HOME, HOME_BY_NAME, SETUP] {
+            memory.add(&at(address), &old).unwrap();
+        }
+        memory.add(&at("192.168.1.6"), &other).unwrap();
+
+        memory.replace(&at(HOME), &new).unwrap();
+        assert!(!memory.knows(&old).unwrap());
+        assert_eq!(memory.expected_at(&at(HOME)).unwrap(), Some(new));
+        assert_eq!(memory.expected_at(&at(HOME_BY_NAME)).unwrap(), None);
+        assert!(memory.knows(&other).unwrap());
+    }
+
+    #[test]
+    fn also_after_the_speaker_was_set_up_again() {
+        let (memory, _folder) = memory("set-up-again");
+        let (old, new) = (speaker("old"), speaker("new"));
+        for address in [HOME, HOME_BY_NAME, SETUP] {
+            memory.add(&at(address), &old).unwrap();
+        }
+        // On its own Wi-Fi it may be another speaker, so the old one stays for now.
+        memory.replace(&at(SETUP), &new).unwrap();
+        assert_eq!(memory.expected_at(&at(HOME)).unwrap(), Some(old.clone()));
+
+        memory.replace(&at(HOME), &new).unwrap();
+        assert!(!memory.knows(&old).unwrap());
+    }
+
+    #[test]
+    fn two_speakers_can_change_places() {
+        let (memory, _folder) = memory("change-places");
+        let (one, two) = (speaker("one"), speaker("two"));
+        let (here, there) = (at(HOME), at("192.168.1.6"));
+        memory.add(&here, &one).unwrap();
+        memory.add(&at(HOME_BY_NAME), &one).unwrap();
+        memory.add(&there, &two).unwrap();
+        memory.replace(&here, &two).unwrap();
+        assert!(memory.knows(&one).unwrap(), "it is still in use");
+        assert_eq!(memory.expected_at(&here).unwrap(), Some(two));
+    }
+
+    #[test]
+    fn accepting_the_same_one_again_changes_nothing() {
+        let (memory, _folder) = memory("same");
+        let one = speaker("one");
+        memory.add(&at(HOME), &one).unwrap();
+        memory.replace(&at(HOME), &one).unwrap();
+        assert_eq!(memory.expected_at(&at(HOME)).unwrap(), Some(one));
     }
 }

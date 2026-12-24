@@ -5,9 +5,7 @@
 //! while the speaker itself keeps confirming that it is waiting for this page's request.
 
 use crate::dom;
-use futures::future::{select, Either};
 use serde::Deserialize;
-use std::pin::pin;
 use std::rc::Rc;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -69,11 +67,9 @@ enum Progress {
 async fn call(path: &str, body: Option<serde_json::Value>, limit: i32) -> Result<String, String> {
     let method = if body.is_some() { "POST" } else { "GET" };
     let path = format!("/api/ssh{path}");
-    let request = crate::link::request(method, &path, body.map(|b| b.to_string()));
-    let answer = match select(pin!(request), pin!(sleep(limit))).await {
-        Either::Left((answer, _)) => answer.map_err(|_| UNREACHABLE.to_string())?,
-        Either::Right(_) => return Err(UNREACHABLE.into()),
-    };
+    let answer = crate::link::request_within(limit, method, &path, body.map(|b| b.to_string()))
+        .await
+        .map_err(|_| UNREACHABLE.to_string())?;
     if answer.ok() {
         return Ok(answer.body);
     }
@@ -377,13 +373,32 @@ pub fn card(container: &Element) {
     });
 }
 
+const WARNING: &str = "ssh-warning";
+
 /// A warning on the start page while the default password still works.
 pub fn warning(container: &Element) {
     let place = dom::create_div();
+    place.set_id(WARNING);
     dom::append(container, &place);
+    fill_warning(place);
+}
+
+/// Asks again after a reconnect, because the speaker may not have answered before.
+pub fn refresh_warning() {
+    if let Some(place) = dom::get_el(WARNING) {
+        fill_warning(place);
+    }
+}
+
+fn fill_warning(place: Element) {
     spawn_local(async move {
-        let shared = |s: Status| s.access == Some(Access::Shared);
-        if !status().await.is_some_and(shared) {
+        let Some(access) = status().await.and_then(|s| s.access) else {
+            return;
+        };
+        dom::clear(&place);
+        if access != Access::Shared {
+            let _ = place.remove_attribute("class");
+            let _ = place.remove_attribute("style");
             return;
         }
         dom::set_class(&place, "card flex justify-between items-center");

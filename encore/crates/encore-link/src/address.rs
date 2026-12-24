@@ -6,6 +6,10 @@ use std::net::Ipv6Addr;
 
 const HTTPS: u16 = 443;
 
+fn is_shared(host: &str) -> bool {
+    matches!(host, "192.168.43.1" | "10.55.55.1")
+}
+
 /// A checked host and port. As text it is the key a speaker is remembered under.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Address {
@@ -59,6 +63,12 @@ impl Address {
 
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Every speaker has these addresses on its own Wi-Fi and over USB, so they say nothing
+    /// about which one it is.
+    pub fn is_shared(&self) -> bool {
+        is_shared(&self.host)
     }
 
     pub fn port(&self) -> u16 {

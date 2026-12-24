@@ -1124,7 +1124,6 @@ dependencies = [
  "base64 0.22.1",
  "console_error_panic_hook",
  "encore-common",
- "futures",
  "js-sys",
  "serde",
  "serde_json",

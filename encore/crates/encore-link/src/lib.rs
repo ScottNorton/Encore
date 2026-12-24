@@ -36,7 +36,7 @@ use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longer than a Wi-Fi scan takes.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Stream = TlsStream<TcpStream>;
 
@@ -69,17 +69,21 @@ impl Link {
         within(CONNECT_TIMEOUT, Socket::open(stream, address)).await
     }
 
-    /// Sends one request to a speaker the app knows.
+    /// Sends one request to a speaker the app knows. After `limit` the connection is cut, so
+    /// that a request nobody waits for any more doesn't arrive late.
     pub async fn request(
         &self,
         address: &Address,
         method: Method,
         path: &str,
         json: Option<String>,
+        limit: Duration,
     ) -> Result<Answer, LinkError> {
-        let stream = self.connect(address, Newcomers::Refuse).await?;
-        let sent = http::request(stream, address, method, path, json);
-        within(ANSWER_TIMEOUT, sent).await
+        let work = async {
+            let stream = self.connect(address, Newcomers::Refuse).await?;
+            http::request(stream, address, method, path, json).await
+        };
+        within(limit, work).await
     }
 
     /// Gets a picture from a speaker the app knows, as a `data:` address.

@@ -203,6 +203,7 @@ fn opened() {
     send_msg(&ClientMsg::RequestConfig);
     send_msg(&ClientMsg::RequestNetworkState);
     send_msg(&ClientMsg::RequestAudioState);
+    crate::ssh::refresh_warning();
 }
 
 fn receive(text: &str) {

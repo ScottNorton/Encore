@@ -88,6 +88,15 @@ struct Served {
     ca_pem: String,
 }
 
+/// Notes when the request it belongs to has been given up.
+struct Gone(Arc<Mutex<Vec<(String, usize)>>>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push(("gone".into(), 0));
+    }
+}
+
 /// Something that answers at one address, and can be swapped for something else there.
 #[derive(Clone)]
 struct Speaker {
@@ -116,6 +125,7 @@ impl Speaker {
         let served = self.served.clone();
         let seen = self.seen.clone();
         let bodies = self.seen.clone();
+        let left = self.seen.clone();
         let echo = |upgrade: WebSocketUpgrade| async {
             upgrade.on_upgrade(|mut socket| async move {
                 while let Some(Ok(message)) = socket.recv().await {
@@ -145,6 +155,17 @@ impl Speaker {
             )
             .route("/api/config", post(|body: String| async { body }))
             .route("/api/update", post(receive))
+            .route(
+                "/api/slow",
+                get(move || async move {
+                    let _gone = Gone(left);
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .route(
+                "/api/deaf",
+                post(|_: axum::body::Body| std::future::pending::<()>()),
+            )
             .route(
                 "/api/picky",
                 post(|_: Bytes| async { (StatusCode::BAD_REQUEST, "not firmware") }),
@@ -233,7 +254,13 @@ impl App {
     }
 
     async fn asks(&self, speaker: &Speaker) -> Result<Answer, LinkError> {
-        let asked = (self.link).request(&speaker.address, Method::GET, "/api/setup", None);
+        let asked = (self.link).request(
+            &speaker.address,
+            Method::GET,
+            "/api/setup",
+            None,
+            ANSWER_TIMEOUT,
+        );
         asked.await
     }
 
@@ -436,25 +463,6 @@ async fn recognises_a_speaker_at_a_new_address() {
     app.opens(&bedroom, Newcomers::Refuse).await.unwrap();
 }
 
-/// Every speaker has the same address on its own Wi-Fi.
-#[tokio::test]
-async fn setting_up_another_speaker_leaves_the_first_one_alone() {
-    let app = App::new("shared-address");
-    let (ca, other) = (Ca::new(), Ca::new());
-    let setup = Speaker::start(&ca).await;
-    app.opens(&setup, Newcomers::WelcomeTheFirst).await.unwrap();
-    let home = Speaker::start(&ca).await;
-    app.opens(&home, Newcomers::Refuse).await.unwrap();
-
-    setup.becomes(other.sign(-1, 825), &other.pem);
-    app.accepts(&setup, &other).await.unwrap();
-    app.opens(&home, Newcomers::Refuse).await.unwrap();
-    let impostor = Ca::new();
-    home.becomes(impostor.sign(-1, 825), &impostor.pem);
-    let refused = app.opens(&home, Newcomers::WelcomeTheFirst).await;
-    assert!(matches!(refused, Err(LinkError::Changed { .. })));
-}
-
 #[tokio::test]
 async fn wrong_dates_are_refused_and_named() {
     let app = App::new("dates");
@@ -563,6 +571,7 @@ async fn requests_carry_their_json() {
         Method::POST,
         "/api/config",
         Some(json.clone()),
+        ANSWER_TIMEOUT,
     );
     assert_eq!(
         sent.await,
@@ -639,4 +648,37 @@ async fn pictures_come_over_the_checked_connection() {
         Err(LinkError::Changed { .. })
     ));
     assert_eq!(speaker.was_asked(), []);
+}
+
+#[tokio::test]
+async fn a_request_that_takes_too_long_is_called_off() {
+    let app = App::new("slow");
+    let speaker = Speaker::start(&Ca::new()).await;
+    app.opens(&speaker, Newcomers::WelcomeTheFirst)
+        .await
+        .unwrap();
+    let limit = Duration::from_millis(500);
+    let asked = (app.link).request(&speaker.address, Method::GET, "/api/slow", None, limit);
+    assert!(matches!(asked.await, Err(LinkError::Unreachable { .. })));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let gone = ("gone".to_string(), 0);
+    assert!(speaker.was_asked().contains(&gone), "it still goes on");
+}
+
+#[tokio::test]
+async fn an_upload_to_a_speaker_that_went_silent_ends() {
+    let app = App::new("deaf");
+    let speaker = Speaker::start(&Ca::new()).await;
+    app.opens(&speaker, Newcomers::WelcomeTheFirst)
+        .await
+        .unwrap();
+    let upload = app.link.upload(&speaker.address, "/api/deaf", 1 << 40);
+    let mut upload = upload.await.unwrap();
+
+    // The clock jumps ahead as soon as nothing moves any more.
+    tokio::time::pause();
+    let begin = tokio::time::Instant::now();
+    while upload.send(vec![7; 1_000_000]).await {}
+    assert!(upload.finish().await.is_err());
+    assert!(begin.elapsed() < Duration::from_secs(5 * 60));
 }

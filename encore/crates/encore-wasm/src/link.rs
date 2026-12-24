@@ -14,19 +14,35 @@ use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Blob, Headers, Request, RequestInit, Response, XmlHttpRequest};
+use web_sys::{AbortController, Blob, Headers, Request, RequestInit, Response, XmlHttpRequest};
 
 const UNREACHABLE: &str = "could not reach the speaker";
 /// How much of a file the app gets at a time.
 const PIECE: f64 = 512.0 * 1024.0;
 
+/// Longer than a Wi-Fi scan takes.
+const LIMIT_MS: i32 = 60_000;
+
 /// Sends a request, with JSON if there is any. The error is only for when no answer comes.
 pub async fn request(method: &str, path: &str, json: Option<String>) -> Result<Answer, String> {
+    request_within(LIMIT_MS, method, path, json).await
+}
+
+/// The same with a time limit of its own. When it is over, the request is called off, so it
+/// can't arrive later.
+pub async fn request_within(
+    limit_ms: i32,
+    method: &str,
+    path: &str,
+    json: Option<String>,
+) -> Result<Answer, String> {
     if dom::has_tauri() {
-        let args = json!({ "host": host(), "method": method, "path": path, "json": json });
+        let args = json!({
+            "host": host(), "method": method, "path": path, "json": json, "limitMs": limit_ms,
+        });
         return answer(invoke("speaker_request", &to_js(&args)).await);
     }
-    fetch(method, path, json)
+    fetch(limit_ms, method, path, json)
         .await
         .map_err(|_| UNREACHABLE.to_string())
 }
@@ -74,8 +90,17 @@ fn origin() -> String {
     }
 }
 
-async fn fetch(method: &str, path: &str, json: Option<String>) -> Result<Answer, JsValue> {
+async fn fetch(
+    limit_ms: i32,
+    method: &str,
+    path: &str,
+    json: Option<String>,
+) -> Result<Answer, JsValue> {
     let options = RequestInit::new();
+    let abort = AbortController::new()?;
+    options.set_signal(Some(&abort.signal()));
+    // Once the answer is there, this does nothing.
+    dom::set_timeout(move || abort.abort(), limit_ms);
     options.set_method(method);
     if let Some(json) = json {
         let headers = Headers::new()?;

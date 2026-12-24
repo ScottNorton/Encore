@@ -47,20 +47,22 @@ else at that address.
 
 If something else answers there later, the app sends it nothing and tells you:
 
-- **"This speaker's certificate has changed"** is normal if the speaker's storage was erased,
-  or if you connected a different speaker. Choose **Trust new certificate**. If nothing like
-  that happened, cancel: another device on your network may be posing as your speaker. On a
+- **"This speaker's certificate has changed"** is normal after a factory reset, or if you
+  connected a different speaker. Choose **Trust new certificate**. If nothing like that
+  happened, cancel: another device on your network may be posing as your speaker. On a
   speaker's own Wi-Fi (`192.168.43.1`) a different speaker is normal too, because they all
   use that address.
 - **"You have not used this speaker with the app before"** appears for every speaker after
-  the first. Choose **Use this speaker** if it is a new one. If you expected a speaker you
-  already use, cancel.
+  the first, and for one that has a new address since its reset. Choose **Use this speaker**.
+  If you expected a speaker you already use and haven't reset it, cancel.
 - **"Another of your speakers answers at this address now"** happens when your router hands
-  out new addresses. Choose **Use this speaker**.
+  out new addresses, or when you set a speaker up again after a reset. Choose **Use this
+  speaker**.
 
-Updates, a new name, a new address and the factory reset in the dashboard all keep the
-certificate. The first connection is the one the app can't check, so make it on a network you
-trust.
+A factory reset gives the speaker a new certificate, so that a former owner can't pose as it.
+Updates, a new name and a new address keep the old one. Once you trust a new certificate at
+your speaker's own address, the app forgets the old one everywhere. The first connection is the one the app can't check, so
+make it on a network you trust.
 
 For a trusted green padlock in the browser, see the
 [HTTPS / TLS Setup](troubleshooting.md#https--tls-setup) section in troubleshooting.

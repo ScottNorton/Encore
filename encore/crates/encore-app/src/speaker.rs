@@ -5,11 +5,12 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use encore_common::app_link::{Answer, LinkError, SocketEvent};
-use encore_link::{Address, Link, Newcomers, Upload};
+use encore_link::{Address, Link, Newcomers, Upload, ANSWER_TIMEOUT};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::State;
 use tokio::sync::mpsc;
@@ -133,11 +134,13 @@ pub async fn speaker_request(
     method: String,
     path: String,
     json: Option<String>,
+    limit_ms: Option<u64>,
 ) -> Result<Answer, LinkError> {
     let address = Address::parse(&host)?;
+    let limit = limit_ms.map_or(ANSWER_TIMEOUT, Duration::from_millis);
     let method = method.parse().map_err(|_| broken("not a method"))?;
     (connections.link)
-        .request(&address, method, &path, json)
+        .request(&address, method, &path, json, limit)
         .await
 }
 

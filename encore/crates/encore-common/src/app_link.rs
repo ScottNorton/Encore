@@ -66,19 +66,20 @@ impl fmt::Display for LinkError {
             LinkError::Unreachable { .. } => write!(f, "Could not reach speaker"),
             LinkError::NewSpeaker { .. } => write!(
                 f,
-                "You have not used this speaker with the app before. If you expected a speaker \
-                 you already use, cancel: another device on your network may be posing as it."
+                "You have not used this speaker with the app before, or you have just reset it. \
+                 If you expected a speaker you already use, cancel: another device on your \
+                 network may be posing as it."
             ),
             LinkError::Changed { known: true, .. } => write!(
                 f,
                 "Another of your speakers answers at this address now. That happens when the \
-                 router hands out new addresses."
+                 router hands out new addresses, or after a factory reset."
             ),
             LinkError::Changed { known: false, .. } => write!(
                 f,
-                "This speaker's certificate has changed. That is normal if its storage was \
-                 erased or it is a different speaker. If nothing like that happened, another \
-                 device on your network may be posing as your speaker."
+                "This speaker's certificate has changed. That is normal after a factory reset, \
+                 or if it is a different speaker. If nothing like that happened, cancel: \
+                 another device on your network may be posing as your speaker."
             ),
             LinkError::Dates => write!(
                 f,

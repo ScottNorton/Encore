@@ -112,7 +112,7 @@ fn chunk_rms_i16(samples: &[i16]) -> f32 {
 }
 
 /// Compute normalized speech envelope level (`0..=100`) from stereo 32-bit PCM
-/// samples (`i16 << 16`) for driving the voice-reactive `CortanaSpeaking` LED.
+/// samples (`i16 << 16`) for driving the ring while the assistant speaks.
 pub fn pcm_i32_speech_level(samples: &[i32]) -> u8 {
     if samples.is_empty() {
         return 0;

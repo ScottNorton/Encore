@@ -68,6 +68,13 @@ impl Door {
         self.paired = paired;
     }
 
+    /// Nobody watches any more who makes a key, so nobody gets in until the next
+    /// [`Door::set_paired`], not even with the address of a paired phone.
+    pub fn close(&mut self) {
+        self.set_paired(Vec::new(), false);
+        self.stop_waiting();
+    }
+
     pub fn set_elsewhere(&mut self, elsewhere: bool) {
         self.elsewhere = elsewhere;
         if elsewhere {
@@ -258,6 +265,28 @@ mod tests {
         assert_eq!(door.judge(&OLD, now), SendAway);
         assert!(door.forget_refused(now + REFUSED) && !door.forget_refused(now + REFUSED));
         assert_eq!(door.judge(&OLD, now), Welcome);
+    }
+
+    #[test]
+    fn nobody_gets_in_while_nobody_watches() {
+        for is_new in [false, true] {
+            let (mut door, now) = door();
+            door.wait(None, now);
+            if is_new {
+                door.set_paired(vec![], true);
+            }
+            door.close();
+            assert!(!door.is_open(now) && door.waits_for(now).is_none());
+            for who in [OLD, NEW] {
+                assert_eq!(door.judge(&who, now), SendAway);
+                assert!(!door.takes_key(&who, true, now));
+            }
+            // It starts over. Whoever has got a connection in the meantime has to prove itself.
+            door.refuse(OLD, now);
+            door.set_paired(vec![OLD, OTHER], false);
+            assert_eq!(door.judge(&OLD, now), SendAway);
+            assert_eq!(door.judge(&OTHER, now), Welcome);
+        }
     }
 
     #[test]

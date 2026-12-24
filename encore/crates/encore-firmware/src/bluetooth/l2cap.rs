@@ -221,20 +221,61 @@ pub fn l2cap_accept_anyone(fd: RawFd) -> io::Result<(OwnedFd, [u8; 6])> {
     Ok((unsafe { OwnedFd::from_raw_fd(new_fd) }, addr.l2_bdaddr))
 }
 
-/// What the kernel knows about a link: `struct hci_conn_info_req`, and the `struct hci_conn_info`
-/// that it fills in.
+/// What the kernel knows about a link: `struct hci_conn_info`.
 #[repr(C)]
-#[derive(Default)]
-struct ConnInfo {
-    asked_bdaddr: [u8; 6],
-    asked_type: u8,
-    _pad: u8,
+#[derive(Clone, Copy, Default)]
+struct Link {
     handle: u16,
     bdaddr: [u8; 6],
     link_type: u8,
     out: u8,
     state: u16,
     link_mode: u32,
+}
+
+/// Asks for one link: `struct hci_conn_info_req`.
+#[repr(C)]
+struct OneLink {
+    bdaddr: [u8; 6],
+    link_type: u8,
+    _pad: u8,
+    link: Link,
+}
+
+/// Asks for all links: `struct hci_conn_list_req`.
+#[repr(C)]
+struct AllLinks {
+    dev_id: u16,
+    /// How many fit in, and then how many there are.
+    count: u16,
+    links: [Link; 16],
+}
+
+const ACL_LINK: u8 = 0x01;
+
+/// Everyone who has a link right now, whatever kind it is.
+pub fn everyone_linked() -> io::Result<Vec<[u8; 6]>> {
+    // _IOR('H', 212, int)
+    const HCIGETCONNLIST: libc::c_int = 0x800448D4u32 as libc::c_int;
+    let fd = mgmt_socket()?;
+    let mut all = AllLinks {
+        dev_id: 0, // hci0
+        count: 16, // the controller can't have more than seven
+        links: Default::default(),
+    };
+    let ret = unsafe {
+        libc::ioctl(
+            fd.as_raw_fd(),
+            HCIGETCONNLIST as _,
+            &mut all as *mut AllLinks,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let links = all.links.iter().take(all.count.into());
+    let links = links.filter(|link| link.link_type == ACL_LINK);
+    Ok(links.map(|link| link.bdaddr).collect())
 }
 
 /// Whether the link to this device is encrypted right now, which only works with its key. Any doubt
@@ -257,7 +298,6 @@ fn is_secure(link_mode: u32) -> bool {
 fn link_mode(bdaddr: &[u8; 6]) -> io::Result<u32> {
     // _IOR('H', 213, int)
     const HCIGETCONNINFO: libc::c_int = 0x800448D5u32 as libc::c_int;
-    const ACL_LINK: u8 = 0x01;
     let fd = mgmt_socket()?;
     let hci0 = SockaddrHci {
         hci_family: AF_BLUETOOTH as u16,
@@ -274,22 +314,23 @@ fn link_mode(bdaddr: &[u8; 6]) -> io::Result<u32> {
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut info = ConnInfo {
-        asked_bdaddr: *bdaddr,
-        asked_type: ACL_LINK,
-        ..Default::default()
+    let mut one = OneLink {
+        bdaddr: *bdaddr,
+        link_type: ACL_LINK,
+        _pad: 0,
+        link: Link::default(),
     };
     let ret = unsafe {
         libc::ioctl(
             fd.as_raw_fd(),
             HCIGETCONNINFO as _,
-            &mut info as *mut ConnInfo,
+            &mut one as *mut OneLink,
         )
     };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(info.link_mode)
+    Ok(one.link.link_mode)
 }
 
 /// Set L2CAP link mode (e.g. AUTH | ENCRYPT for A2DP).
@@ -409,11 +450,13 @@ mod key_tests {
 
     #[test]
     fn the_kernel_and_the_speaker_mean_the_same_bytes() {
-        assert_eq!(offset_of!(ConnInfo, handle), 8);
-        assert_eq!(offset_of!(ConnInfo, bdaddr), 10);
-        assert_eq!(offset_of!(ConnInfo, state), 18);
-        assert_eq!(offset_of!(ConnInfo, link_mode), 20);
-        assert_eq!(size_of::<ConnInfo>(), 24);
+        assert_eq!(offset_of!(Link, bdaddr), 2);
+        assert_eq!(offset_of!(Link, link_type), 8);
+        assert_eq!(offset_of!(Link, state), 10);
+        assert_eq!(offset_of!(Link, link_mode), 12);
+        assert_eq!(size_of::<Link>(), 16);
+        assert_eq!(offset_of!(OneLink, link), 8);
+        assert_eq!(offset_of!(AllLinks, links), 4);
     }
 
     #[test]

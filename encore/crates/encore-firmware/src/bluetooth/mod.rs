@@ -121,6 +121,16 @@ const MOST_STRANGERS: usize = 4;
 #[derive(Clone, Default)]
 pub struct SharedDoor(Arc<std::sync::Mutex<Door>>);
 
+/// Closes the [`Door`] when the Bluetooth part ends, even in a crash. The threads that accept
+/// connections go on.
+struct ClosesDoor(SharedDoor);
+
+impl Drop for ClosesDoor {
+    fn drop(&mut self) {
+        self.0.lock().close();
+    }
+}
+
 impl SharedDoor {
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Door> {
         crate::plugin::lock(&self.0)
@@ -195,6 +205,8 @@ pub struct BluetoothSubsystem {
     group_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
     /// Who may pair and connect.
     door: SharedDoor,
+    /// The kernel didn't open or close it when it was told to.
+    door_is_stuck: bool,
     /// What went wrong when somebody last paired or forgot a phone, in words for the page.
     problem: String,
     /// Those that are connected, but haven't proven yet who they are, or aren't paired. Anyone can
@@ -283,6 +295,7 @@ impl BluetoothSubsystem {
             led_tx: None,
             group_tx: None,
             door: SharedDoor::default(),
+            door_is_stuck: false,
             problem: String::new(),
             #[cfg(target_os = "linux")]
             arriving: Vec::new(),
@@ -554,6 +567,7 @@ impl Subsystem for BluetoothSubsystem {
         // Nothing is left of what was before a crash.
         let mut quiet = Quiet::new(&self.plug.sound, &self.plug.show, CARD.broken());
         (self.streaming, self.remote, self.cur_codec) = (false, None, None);
+        let _closes = ClosesDoor(self.door.clone());
 
         // ── Phase 1: Hardware setup ──
         // Load kernel module and wait for HCI adapter.
@@ -597,6 +611,14 @@ impl Subsystem for BluetoothSubsystem {
                     self.state = BtState::Discoverable;
                     self.arriving.clear();
                     self.leaving.clear();
+                    // Whoever is connected already may have made a key while nobody was watching.
+                    // Paired phones come back with the right one.
+                    for addr in l2cap::everyone_linked().unwrap_or_else(|e| {
+                        warn!("Bluetooth: can't tell who is connected: {e}");
+                        Vec::new()
+                    }) {
+                        self.refuse(&mgmt, addr).await;
+                    }
                     self.refresh_paired(&mgmt);
                     self.apply_door(&mgmt).await;
                 }
@@ -961,6 +983,9 @@ impl Subsystem for BluetoothSubsystem {
                             .as_secs();
                         ctx.health.beat(now);
                         self.look_after_leaving(&mgmt).await;
+                        if std::mem::take(&mut self.door_is_stuck) {
+                            self.apply_door(&mgmt).await;
+                        }
                         // Rebroadcast BT status so dashboards that connected
                         // mid-stream pick up the live codec/playing state.
                         self.report();
@@ -1284,7 +1309,8 @@ impl BluetoothSubsystem {
                     && [mgmt::MGMT_OP_SET_PAIRABLE, mgmt::MGMT_OP_SET_DISCOVERABLE]
                         .contains(&opcode)
                 {
-                    // Keys and connections are checked all the same.
+                    // Keys and connections are checked all the same. It may just be busy.
+                    self.door_is_stuck = true;
                     warn!("Bluetooth: the kernel refused to open or close (status=0x{status:02x})");
                 } else if status != 0 {
                     debug!(

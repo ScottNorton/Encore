@@ -218,13 +218,11 @@ impl MgmtSocket {
         self.send_and_wait(MGMT_OP_SET_PAIRABLE, 0, &[0x00])
             .await
             .context("SET_PAIRABLE failed")?;
+        // This is the last one. While it waits for an answer, it overlooks whoever makes a key.
+        // SET_DISCOVERABLE only works after it.
         self.send_and_wait(MGMT_OP_SET_CONNECTABLE, 0, &[0x01])
             .await
             .context("SET_CONNECTABLE failed")?;
-        // [discoverable: u8, timeout: u16 LE]
-        self.send_and_wait(MGMT_OP_SET_DISCOVERABLE, 0, &[0x00, 0x00, 0x00])
-            .await
-            .context("SET_DISCOVERABLE failed")?;
 
         info!("Bluetooth mgmt: adapter configured as '{}'", name);
         Ok(bdaddr)

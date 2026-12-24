@@ -715,9 +715,8 @@ async fn run_http_portal(
 
 /// Is this peer on a TLS-incapable device link (AP subnet, USB RNDIS, or
 /// loopback)? Classified by the connection's peer address, NOT the Host
-/// header (which any LAN client controls) and NOT the ap_active flag
-/// (ap_keep_alive defaults to true, so the AP being up must not exempt the
-/// whole LAN from the HTTPS upgrade).
+/// header (which any LAN client controls) and NOT the ap_active flag (the AP
+/// being up must not exempt the whole LAN from the HTTPS upgrade).
 fn on_local_link(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {

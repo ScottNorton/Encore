@@ -380,9 +380,6 @@ impl GroupSubsystem {
         }
     }
 
-    /// Persist group-mode on/off so a deliberate leave (or join) survives reboot.
-    /// Reuses the existing `group.enabled` flag — false means "a human turned
-    /// group mode off", which the startup gate and the auto-connect guards honor.
     fn rename(&mut self, name: &str) {
         // It also has to fit into the announcement on the network.
         let name: String = name.trim().chars().take(32).collect();
@@ -402,6 +399,9 @@ impl GroupSubsystem {
         self.party_mode = on;
     }
 
+    /// Persist group-mode on/off so a deliberate leave (or join) survives reboot.
+    /// Reuses the existing `group.enabled` flag — false means "a human turned
+    /// group mode off", which the startup gate and the auto-connect guards honor.
     fn persist_enabled(&self, enabled: bool) {
         let _ = self.settings.change(|c| c.group.enabled = enabled);
     }

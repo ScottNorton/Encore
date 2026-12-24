@@ -387,10 +387,18 @@ mod tests {
         assert!(send(53, "192.168.77.2").is_ok(), "an answer");
         assert!(std::fs::read_to_string(RESERVED).unwrap().contains("48200"));
 
-        // The script that starts the firewall of older firmware comes after Encore.
-        for flush in ["-F", "-X"] {
-            iptables_run(&[flush]);
-        }
+        // A script comes after Encore and starts the firewall again. This one leaves the block alone.
+        let before = shown();
+        let script = "/../../../rootfs/etc/init.d/S01firewall";
+        let script = [env!("CARGO_MANIFEST_DIR"), script].concat();
+        let done = Command::new("sh").args([&script, "start"]).status();
+        assert!(done.unwrap().success() && before.is_some());
+        assert_eq!(shown(), before);
+        assert_eq!(knock("192.168.77.2", 443, 0), REFUSED);
+        // That of older firmware began like this, and also let answers in again.
+        iptables_run(&["-F"]);
+        iptables_run(&["-X"]);
+        iptables_run(&["-A", "INPUT", "-i", "lo", "-j", "ACCEPT"]);
         assert_eq!(knock("192.168.77.2", 443, 0), SILENCE);
         let rules = || {
             keep_block();

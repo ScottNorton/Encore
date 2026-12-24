@@ -14,8 +14,9 @@ You need Music Assistant 2.10 or newer, on the same network as the speaker.
 
 ## Pairing isn't there yet
 
-Everything between Music Assistant and the speaker is encrypted, so nobody can listen in. But the
-speaker can't be paired yet, and without that neither side can be sure who the other one is. That is
+Everything between Music Assistant and the speaker is encrypted, so nobody can simply listen in. But
+the speaker can't be paired yet, and without that neither side can be sure who the other one is. A
+device on your network could put itself in between, and then it would hear what you play. That is
 why it plays for nobody unless you allow it. While you do, any device on your home network can play
 on this speaker, much like anyone there can already open its dashboard.
 
@@ -87,9 +88,12 @@ The speaker announces `_sendspin._tcp` on the network, and servers connect to it
 A server that is in can play sound, set the volume, the mute and the delay, and show a title and a
 cover. It can't do anything else, and none of it is trusted: every number has limits, only JPEG and
 PNG are accepted as covers, and titles are only ever shown as text. If someone presses pause here and
-the server plays on, the speaker is silent all the same, and leaves its group.
+the server plays on, the speaker is silent all the same, and leaves its group. A server can still start
+something new later, because that looks the same as somebody pressing play there. To stop one that
+means no good, switch Music Assistant off here.
 
-Switching it off ends everything at once: the connections, the open port and the announcement.
+Switching it off ends everything at once: the connections, the open port and the announcement. Others
+may still list the speaker for up to two minutes, but they can't reach it any more.
 
 ### In time
 

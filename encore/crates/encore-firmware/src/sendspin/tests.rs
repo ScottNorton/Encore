@@ -987,6 +987,10 @@ async fn pause_is_silent_even_if_the_server_does_not_listen() {
     assert_eq!(server.command().await["command"], "pause");
     assert!(!speaker.sound.is_active(), "silence can't wait");
     server.tone(50).await;
+    // It hasn't heard of the pause yet, and goes on with the next track.
+    server.play('a').await;
+    server.mute(false).await;
+    assert!(!speaker.shown().is_playing && !speaker.sound.is_active());
     server.expect("client/leave").await;
     speaker.shows("that it is over", |p| !p.is_playing).await;
     assert!(!speaker.sound.is_active());
@@ -1007,16 +1011,23 @@ async fn pause_is_silent_even_if_the_server_does_not_listen() {
 }
 
 #[test]
-fn what_a_server_says_can_not_mess_up_the_log() {
-    let odd = format!(
-        "{{\"playback_state\":\"x\\nyesterday ERROR {}\"}}",
-        "y".repeat(70_000)
-    );
-    let message = format!(r#"{{"type":"group/update","payload":{odd}}}"#);
-    let error = parse_incoming_json(message.as_bytes()).unwrap_err();
-    assert!(error.to_string().contains('\n') && error.to_string().len() > 70_000);
-    let why = End::from(error).why;
-    assert!(why.contains("yesterday") && !why.contains('\n') && why.len() <= 200);
+fn the_log_never_says_what_is_played() {
+    let track = json!({ "timestamp": "Secret Song", "title": "Secret Song" });
+    let messages = [
+        json!({ "type": "server/state", "payload": { "metadata": track } }).to_string(),
+        json!({ "type": "group/update", "payload": { "playback_state": "Secret Song" } })
+            .to_string(),
+        json!({ "type": "Secret Song", "payload": "Secret Song" }).to_string(),
+        "\"Secret Song".to_string(),
+    ];
+    for message in messages {
+        let error = parse_incoming_json(message.as_bytes()).unwrap_err();
+        let why = End::from(error).why;
+        assert!(!why.contains("Secret") && !why.is_empty(), "{why}");
+    }
+    // Whatever else goes wrong stays short, and on one line.
+    let why = End::from(anyhow::anyhow!("x\nyesterday ERROR {}", "y".repeat(70_000))).why;
+    assert!(!why.contains('\n') && why.len() <= 200);
 }
 
 #[tokio::test]

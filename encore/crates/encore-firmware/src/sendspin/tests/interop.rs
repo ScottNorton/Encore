@@ -206,6 +206,18 @@ async fn it_works_with_the_library_of_music_assistant() {
     library.ask(connect, "connected").await;
     library.sounds("play", 8_000, &[&kitchen]).await;
 
+    // Another speaker of an Encore group decides for a while what plays here. The server ends the
+    // music then, and doesn't start it again by itself.
+    kitchen.room.following.send_replace(true);
+    library.expect("ClientAvailabilityChangedEvent").await;
+    kitchen.shows("silence", |p| !p.is_playing).await;
+    kitchen.room.following.send_replace(false);
+    library.expect("ClientAvailabilityChangedEvent").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let shown = kitchen.shown();
+    assert!(!shown.is_playing && shown.can.play);
+    library.sounds("play", 9_000, &[&kitchen]).await;
+
     kitchen.leave().await;
     let gone = library.expect("ClientDisconnectedEvent").await;
     assert_eq!(gone["goodbye_reason"], "GoodbyeReason.SHUTDOWN");

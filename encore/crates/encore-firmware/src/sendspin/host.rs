@@ -143,6 +143,9 @@ impl Host<'_> {
     /// Someone has connected.
     fn open(&mut self, accepted: io::Result<(TcpStream, SocketAddr)>, identity: &Arc<Identity>) {
         match accepted {
+            // Soloist runs on this speaker, too, and has no business here.
+            #[cfg(target_os = "linux")]
+            Ok((_, from)) if !crate::spotify::room::is_welcome(from) => {}
             Ok((stream, from)) => {
                 if let Some(ticket) = self.ticket(from.ip()) {
                     let (identity, settings) = (identity.clone(), self.settings.clone());

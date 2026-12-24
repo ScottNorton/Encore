@@ -157,9 +157,11 @@ impl Session {
         plays && self.is_open()
     }
 
-    /// Whether sound from the server has a place here right now.
+    /// Whether sound from the server has a place here right now. After someone has pressed pause, it
+    /// hasn't, even if the server starts something new before it has heard of that.
     fn is_open(&self) -> bool {
-        self.available && self.left.is_none() && self.grant.may_play()
+        let is_wanted = self.left.is_none() && self.pausing.is_none();
+        self.available && is_wanted && self.grant.may_play()
     }
 
     fn has(&self, role: &str) -> bool {

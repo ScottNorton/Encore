@@ -576,7 +576,19 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Music Assistant ──
         mgr.start(Box::new(sendspin_plug.runner(|plug| {
+            // Only the latest counts, and it waits until the network has room for it. Otherwise
+            // the speaker could stay on the network after it was switched off.
             let network = network_cmd_tx.clone();
+            let (latest, mut news) = tokio::sync::watch::channel(None);
+            tokio::spawn(async move {
+                while news.changed().await.is_ok() {
+                    let service = news.borrow_and_update().clone();
+                    let announce = network::NetworkCmd::Announce(sendspin::ANNOUNCED_AS, service);
+                    if network.send(announce).await.is_err() {
+                        break;
+                    }
+                }
+            });
             let announce = move |shown: Option<(&str, u16)>| {
                 let service = shown.map(|(name, port)| network::mdns::MdnsService {
                     service_type: sendspin::ANNOUNCED_AS.into(),
@@ -584,8 +596,7 @@ async fn main() -> anyhow::Result<()> {
                     port,
                     txt: sendspin::details(name),
                 });
-                let announce = network::NetworkCmd::Announce(sendspin::ANNOUNCED_AS, service);
-                let _ = network.try_send(announce);
+                latest.send_replace(service);
             };
             let key = sendspin::KEY.into();
             sendspin::Sendspin::new(plug, settings.clone(), key, Arc::new(announce))

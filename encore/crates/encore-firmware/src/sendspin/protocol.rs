@@ -6,7 +6,7 @@
 //!   after activation.
 //! - Binary message type 4: `[4][timestamp: i64 BE][send_ahead: u32 BE][audio payload]`.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -101,10 +101,15 @@ pub enum IncomingMessage {
 
 /// Parse an incoming Sendspin JSON envelope with forward compatibility for unknown types.
 ///
+/// Errors only say which kind of message it was, and nothing of what is in it: they end up in the
+/// log, and that never says what somebody plays.
+///
 /// Validates that the root is a JSON object with a `type` string and `payload` object
 /// (spec §8.1), returning an error on malformed envelopes.
 pub fn parse_incoming_json(bytes: &[u8]) -> Result<IncomingMessage> {
-    let Value::Object(mut obj) = serde_json::from_slice(bytes)? else {
+    let Value::Object(mut obj) =
+        serde_json::from_slice(bytes).map_err(|_| anyhow!("a message isn't JSON"))?
+    else {
         bail!("Sendspin JSON message is not an object");
     };
     let Some(Value::String(msg_type)) = obj.remove("type") else {
@@ -115,22 +120,26 @@ pub fn parse_incoming_json(bytes: &[u8]) -> Result<IncomingMessage> {
     };
 
     let parsed = match msg_type.as_str() {
-        "server/init" => IncomingMessage::ServerInit(serde_json::from_value(payload)?),
-        "server/error" => IncomingMessage::ServerError(serde_json::from_value(payload)?),
-        "noise/handshake" => IncomingMessage::NoiseHandshake(serde_json::from_value(payload)?),
-        "server/hello" => IncomingMessage::ServerHello(serde_json::from_value(payload)?),
-        "server/activate" => IncomingMessage::ServerActivate(serde_json::from_value(payload)?),
-        "server/time" => IncomingMessage::ServerTime(serde_json::from_value(payload)?),
-        "server/state" => IncomingMessage::ServerState(serde_json::from_value(payload)?),
-        "server/command" => IncomingMessage::ServerCommand(serde_json::from_value(payload)?),
-        "stream/start" => IncomingMessage::StreamStart(serde_json::from_value(payload)?),
-        "stream/clear" => IncomingMessage::StreamClear(serde_json::from_value(payload)?),
-        "stream/end" => IncomingMessage::StreamEnd(serde_json::from_value(payload)?),
-        "group/update" => IncomingMessage::GroupUpdate(serde_json::from_value(payload)?),
+        kind @ "server/init" => IncomingMessage::ServerInit(read(kind, payload)?),
+        kind @ "server/error" => IncomingMessage::ServerError(read(kind, payload)?),
+        kind @ "noise/handshake" => IncomingMessage::NoiseHandshake(read(kind, payload)?),
+        kind @ "server/hello" => IncomingMessage::ServerHello(read(kind, payload)?),
+        kind @ "server/activate" => IncomingMessage::ServerActivate(read(kind, payload)?),
+        kind @ "server/time" => IncomingMessage::ServerTime(read(kind, payload)?),
+        kind @ "server/state" => IncomingMessage::ServerState(read(kind, payload)?),
+        kind @ "server/command" => IncomingMessage::ServerCommand(read(kind, payload)?),
+        kind @ "stream/start" => IncomingMessage::StreamStart(read(kind, payload)?),
+        kind @ "stream/clear" => IncomingMessage::StreamClear(read(kind, payload)?),
+        kind @ "stream/end" => IncomingMessage::StreamEnd(read(kind, payload)?),
+        kind @ "group/update" => IncomingMessage::GroupUpdate(read(kind, payload)?),
         "server/unpair" => IncomingMessage::ServerUnpair,
         other => IncomingMessage::Unknown(other.to_string()),
     };
     Ok(parsed)
+}
+
+fn read<T: serde::de::DeserializeOwned>(kind: &str, payload: Value) -> Result<T> {
+    serde_json::from_value(payload).map_err(|_| anyhow!("its {kind} makes no sense"))
 }
 
 // ---------------------------------------------------------------------------

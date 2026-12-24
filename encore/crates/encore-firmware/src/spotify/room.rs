@@ -321,7 +321,7 @@ pub fn hand_over(file: &fs::File) -> io::Result<()> {
 }
 
 /// Watches Soloist for as long as its room exists. The firewall keeps it away from other devices at
-/// home, but not over IPv6 (see `network/firewall.rs`). Connections to other parts of this speaker
+/// home (see `network/firewall.rs`). Connections to other parts of this speaker
 /// can't be prevented, and without an SSH password of its own it may still accept the old one, which
 /// everyone knows. But they can be noticed and cut off before they are of any use. This has a thread
 /// of its own, so that nothing can hold it up.
@@ -374,7 +374,8 @@ impl Watch {
             let breach = match tcp_tables().and_then(|tcp| Ok((tcp, udp_tables()?))) {
                 Ok((tcp, udp)) => {
                     blind = 0;
-                    system::trespasses(&tcp, UID, &ours, &reserved)
+                    system::trespasses(&tcp, UID, &ours)
+                        || system::poses(&tcp, UID, &reserved)
                         || system::poses(&udp, UID, &reserved)
                 }
                 // It mustn't stay out of sight for long.

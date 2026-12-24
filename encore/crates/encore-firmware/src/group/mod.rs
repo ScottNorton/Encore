@@ -621,6 +621,7 @@ impl Subsystem for GroupSubsystem {
             ports = Ports::hold().await;
             loop {
                 tokio::select! {
+                    _ = ports.hang_up() => {}
                     cmd = self.cmd_rx.recv() => {
                         match cmd {
                             Some(GroupCmd::SetEnabled(true)) => {

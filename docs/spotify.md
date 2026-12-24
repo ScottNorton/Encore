@@ -119,9 +119,6 @@ everything else on the speaker runs as root. So Encore trusts it with as little 
 
 What this doesn't cover:
 
-- **IPv6.** The speaker's kernel can't block anything there. Encore's own servers don't use it, so
-  the dashboard and groups of other speakers can't be reached that way, but other devices can. There
-  is only the guard, which has to notice the connection first, and doesn't look at web pages.
 - **Public or shared addresses at home.** The firewall only knows the usual private ones, such as
   `192.168.x.x`.
 - **Other ports at home,** for example of a printer, a media server or an MQTT broker. The player can
@@ -131,8 +128,14 @@ What this doesn't cover:
 If your router sends all web traffic through a proxy at home, or your DNS server says that Spotify is
 at a private address, the player can't get there.
 
+An MQTT broker for Home Assistant can't be on one of these ports, because Encore couldn't reach it
+either. Its usual port, 1883, is fine.
+
 At its start, the log says whether the firewall blocks these ports, and when Spotify starts, whether
-that has been tried and works.
+that has been tried and works. If the firewall doesn't work, only the guard is left. Then it also
+ends an honest player that is connected to a web page at home, which an ad blocker could cause.
+
+IPv6 is switched off on the speaker. Its kernel can't filter that, and nothing here needs it.
 
 These walls have a weak spot: the speaker's kernel is from 2013, and nobody fixes its holes any
 more. They make it much harder to get from Spotify's player to the rest of the speaker, but not

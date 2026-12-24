@@ -335,26 +335,29 @@ async fn connect(to: SocketAddr) -> io::Result<TcpStream> {
 /// them, and other speakers would mistake it for this one.
 #[derive(Default)]
 pub struct Ports {
-    /// It doesn't listen, so whoever connects is turned away as if nobody was there.
-    tcp: Option<TcpSocket>,
+    tcp: Option<TcpListener>,
     udp: Option<UdpSocket>,
 }
 
 impl Ports {
     pub async fn hold() -> Ports {
-        let tcp = || {
-            let tcp = TcpSocket::new_v4()?;
-            // Old connections may keep the port for another minute, but nobody else may share it.
-            tcp.set_reuseaddr(true)?;
-            tcp.bind((HERE, GROUP_PORT).into())?;
-            tcp.set_reuseaddr(false)?;
-            Ok(tcp)
-        };
         let warn = |e: &io::Error| warn!("Group: could not hold a port: {e}");
-        let (tcp, udp) = tokio::join!(patiently(tcp), patiently(sound_port));
         Ports {
-            tcp: tcp.inspect_err(warn).ok(),
-            udp: udp.inspect_err(warn).ok(),
+            tcp: None, // see `hang_up`
+            udp: patiently(sound_port).await.inspect_err(warn).ok(),
+        }
+    }
+
+    /// Hangs up on everyone, for as long as this is awaited. A port can only be kept from others by
+    /// really listening there.
+    pub async fn hang_up(&mut self) {
+        if self.tcp.is_none() {
+            self.tcp = Some(self.control().await);
+        }
+        while let Some(listener) = &self.tcp {
+            if listener.accept().await.is_err() {
+                sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 
@@ -369,10 +372,7 @@ impl Ports {
 
     async fn control(&mut self) -> TcpListener {
         if let Some(held) = self.tcp.take() {
-            let _ = held.set_reuseaddr(true);
-            if let Ok(listener) = held.listen(128) {
-                return listener;
-            }
+            return held;
         }
         let mut has_failed = false;
         loop {

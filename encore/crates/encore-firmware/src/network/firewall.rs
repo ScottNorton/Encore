@@ -10,10 +10,12 @@
 
 use crate::home::{GROUP, GROUP_SOUND, SERVICES};
 use anyhow::Result;
+use std::fmt::Display;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -41,16 +43,10 @@ pub fn apply() -> Result<()> {
     iptables_run(&["-P", "FORWARD", "DROP"]);
     iptables_run(&["-P", "OUTPUT", "ACCEPT"]);
 
-    // Flush existing rules. What keeps programs away from other devices stays if it is there, so
-    // that there is no moment without it.
-    let is_blocked = BLOCK.load(Ordering::Relaxed) != NO_BLOCK;
-    if is_blocked {
-        iptables_run(&["-F", "INPUT"]);
-        iptables_run(&["-F", "FORWARD"]);
-    } else {
-        iptables_run(&["-F"]);
-        iptables_run(&["-X"]);
-    }
+    // Flush existing rules. What keeps programs away from other devices is looked after below, and
+    // stays if it is there, so that there is no moment without it.
+    iptables_run(&["-F", "INPUT"]);
+    iptables_run(&["-F", "FORWARD"]);
 
     // Track whether critical ACCEPT rules succeed
     let mut accepts_ok = true;
@@ -109,24 +105,83 @@ pub fn apply() -> Result<()> {
         warn!("Firewall: critical ACCEPT rules failed, leaving INPUT=ACCEPT for safety");
     }
 
-    if is_blocked || stay_away() {
-        info!("Firewall: other devices' dashboards, SSH and speaker groups are blocked");
-    } else {
-        warn!("Firewall: could NOT block other devices' dashboards, SSH and speaker groups");
-    }
+    keep_block();
 
     Ok(())
 }
 
-/// How other devices are blocked: not at all, by a refusal at once, or by silence.
-static BLOCK: AtomicU8 = AtomicU8::new(NO_BLOCK);
-const NO_BLOCK: u8 = 0;
-const REFUSED: u8 = 1;
-const SILENT: u8 = 2;
+/// The rules that keep programs on this speaker away from other devices, once they are set.
+struct Block {
+    /// Whoever tries gets an answer at once, and not just silence.
+    refuses: bool,
+    /// What `iptables` said about them.
+    shown: String,
+}
 
-/// Blocks new connections from here to what other devices at home are managed through. The rules
-/// only count once all of them are there. Returns whether they do.
-fn stay_away() -> bool {
+#[derive(Default)]
+struct Blocking {
+    block: Option<Block>,
+    /// How often it couldn't be set, since it last could.
+    failures: u32,
+}
+
+static BLOCKING: Mutex<Blocking> = Mutex::new(Blocking {
+    block: None,
+    failures: 0,
+});
+
+/// Sees to it that new connections from here to what other devices at home are managed through are
+/// blocked. Something else may flush the firewall: until its next firmware, a script does so shortly
+/// after the start. So this has to be called again and again.
+pub fn keep_block() {
+    let mut now = BLOCKING.lock().unwrap_or_else(|e| e.into_inner());
+    let was_set = now.block.is_some();
+    if now
+        .block
+        .as_ref()
+        .is_some_and(|b| shown() == Some(b.shown.clone()))
+    {
+        return;
+    }
+    // If it can't be set, that won't change, and each attempt writes to the log.
+    if now.failures >= 3 {
+        return;
+    }
+    now.block = set_block(&SERVICES);
+    if now.block.is_none() {
+        now.failures += 1;
+        warn!("Firewall: could NOT block other devices' dashboards, SSH and speaker groups");
+        return;
+    }
+    now.failures = 0;
+    if was_set {
+        warn!("Firewall: the block of other devices was gone, and is back");
+    } else {
+        info!("Firewall: other devices' dashboards, SSH and speaker groups are blocked");
+    }
+}
+
+/// The rules as they are now, without anything that changes by itself.
+fn shown() -> Option<String> {
+    let list = |chain| {
+        let mut list = Command::new(IPTABLES);
+        let list = list.args(["-n", "-L", chain]).output().ok()?;
+        let is_there = list.status.success();
+        is_there.then(|| String::from_utf8_lossy(&list.stdout).into_owned())
+    };
+    Some(list("OUTPUT")? + &list("away")?)
+}
+
+fn clear_block() {
+    for rule in [["-F", "OUTPUT"], ["-F", "away"], ["-X", "away"]] {
+        // The chain may not be there.
+        let _ = Command::new(IPTABLES).args(rule).output();
+    }
+}
+
+/// The rules only count once all of them are there. If one can't be set, there are none.
+fn set_block(services: &[impl Display]) -> Option<Block> {
+    clear_block();
     let away = |rule: &str, target: &str| {
         let rule: Vec<&str> = ["-A", "away"]
             .into_iter()
@@ -136,16 +191,16 @@ fn stay_away() -> bool {
         iptables_ok(&rule)
     };
     // The program gets the same answer as if nobody was there, instead of having to wait.
-    let mut how = REFUSED;
+    let mut refuses = true;
     let mut block = |rule: &str| {
         if away(rule, "-j REJECT --reject-with tcp-reset") {
             return true;
         }
-        how = SILENT;
+        refuses = false;
         away(rule, "-j DROP")
     };
     let is_set = iptables_ok(&["-N", "away"])
-        && SERVICES
+        && services
             .iter()
             .all(|port| block(&format!("-p tcp --syn --dport {port}")))
         // Only root can use the other ports, and Encore does.
@@ -164,20 +219,21 @@ fn stay_away() -> bool {
         && HOME
             .iter()
             .all(|home| iptables_ok(&["-A", "OUTPUT", "-d", home, "-j", "away"]));
-    BLOCK.store(if is_set { how } else { NO_BLOCK }, Ordering::Relaxed);
-    if !is_set {
-        // Half of it would be hard to understand.
-        iptables_run(&["-F", "OUTPUT"]);
-        iptables_run(&["-F", "away"]);
-        iptables_run(&["-X", "away"]);
+    let shown = shown().filter(|_| is_set);
+    if shown.is_none() {
+        clear_block();
     }
-    is_set
+    shown.map(|shown| Block { refuses, shown })
 }
 
 /// Tries whether other devices are really refused, and logs it if that is news. If they aren't, this
 /// asks for a device that hardly anyone has.
 pub fn try_block() {
-    if BLOCK.load(Ordering::Relaxed) != REFUSED {
+    keep_block();
+    let now = BLOCKING.lock().unwrap_or_else(|e| e.into_inner());
+    let refuses = now.block.as_ref().is_some_and(|b| b.refuses);
+    drop(now);
+    if !refuses {
         return; // the log says so already, or silence wouldn't prove anything
     }
     static LAST: AtomicU8 = AtomicU8::new(0);
@@ -206,11 +262,24 @@ fn reserve_ports() {
     }
 }
 
+/// The speaker's kernel can't filter IPv6, and SSH would answer there. Nothing here needs it.
+pub fn switch_ipv6_off() {
+    // This is for all networks, also for those that come later.
+    match std::fs::write("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1") {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            warn!("Firewall: could NOT switch IPv6 off: {e}");
+        }
+        _ => info!("Firewall: IPv6 is off"),
+    }
+}
+
 pub const RESERVED: &str = "/proc/sys/net/ipv4/ip_local_reserved_ports";
+
+const IPTABLES: &str = "/usr/sbin/iptables";
 
 /// Run iptables command, return true if it succeeded.
 fn iptables_ok(args: &[&str]) -> bool {
-    match Command::new("/usr/sbin/iptables").args(args).output() {
+    match Command::new(IPTABLES).args(args).output() {
         Ok(output) => {
             if output.status.success() {
                 true
@@ -282,7 +351,6 @@ mod tests {
         // It is applied again whenever that part of Encore restarts.
         for _ in 0..2 {
             apply().unwrap();
-            assert_eq!(BLOCK.load(Ordering::Relaxed), super::REFUSED);
         }
         for there in neighbors {
             for port in SERVICES {
@@ -319,12 +387,30 @@ mod tests {
         assert!(send(53, "192.168.77.2").is_ok(), "an answer");
         assert!(std::fs::read_to_string(RESERVED).unwrap().contains("48200"));
 
-        // If one rule can't be set, everything is as if there were none.
-        iptables_run(&["-F", "OUTPUT"]);
-        assert!(!stay_away(), "that chain is there already");
+        // The script that starts the firewall of older firmware comes after Encore.
+        for flush in ["-F", "-X"] {
+            iptables_run(&[flush]);
+        }
         assert_eq!(knock("192.168.77.2", 443, 0), SILENCE);
-        assert_eq!(BLOCK.load(Ordering::Relaxed), NO_BLOCK);
-        assert!(stay_away());
+        let rules = || {
+            keep_block();
+            shown().unwrap()
+        };
+        let set = rules();
         assert_eq!(knock("192.168.77.2", 443, 0), REFUSED);
+        assert_eq!(rules(), set, "nothing is there twice");
+        // Or only a part is missing.
+        iptables_run(&["-D", "OUTPUT", "1"]);
+        assert_eq!(rules(), set);
+
+        // If one rule can't be set, everything is as if there were none.
+        assert!(set_block(&["443", "nonsense"]).is_none());
+        assert_eq!(knock("192.168.77.2", 443, 0), SILENCE);
+        assert!(shown().is_none(), "the chain is gone");
+        assert_eq!(rules(), set);
+
+        TcpListener::bind("[::1]:0").unwrap();
+        switch_ipv6_off();
+        assert!(TcpListener::bind("[::1]:0").is_err());
     }
 }

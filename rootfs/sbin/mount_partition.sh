@@ -58,6 +58,9 @@ fi
 # Ensure directories exist even if /lsync wasn't fully wiped
 mkdir -p /lsync/data1/wifi /lsync/encore
 
+# The kernel can't filter IPv6, and SSH would answer there. Nothing here needs it.
+{ echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6; } 2>/dev/null
+
 # ── 3. Infrastructure services ──
 # Load the WiFi driver (creates wlan0/p2p0). Encore is the sole AP owner while
 # running and brings the AP up itself, so we do NOT launch start_ap.sh here —

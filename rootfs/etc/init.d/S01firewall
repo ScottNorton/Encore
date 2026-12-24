@@ -2,7 +2,8 @@
 case $1 in
 start)
     echo "Setting up firewall — outbound open, inbound LAN-only..."
-    iptables -F; iptables -X; iptables -t nat -F 2>/dev/null
+    # Encore may have set its rules for OUTPUT already (network/firewall.rs). They have to stay.
+    iptables -F INPUT; iptables -F FORWARD; iptables -t nat -F 2>/dev/null
     # Outbound: allow all (Spotify CDN, authentication, mDNS, NTP)
     iptables -P OUTPUT ACCEPT
     # Inbound: drop by default, allow established + LAN

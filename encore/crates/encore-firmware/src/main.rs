@@ -37,7 +37,6 @@ mod subsystem;
 mod tickets;
 #[cfg(target_os = "linux")]
 mod vpn;
-mod wakeword;
 #[cfg(target_os = "linux")]
 mod watchdog;
 #[cfg(target_os = "linux")]
@@ -343,18 +342,9 @@ async fn main() -> anyhow::Result<()> {
             network_slot.clone(),
         );
 
-        // Create capture consumers for mic audio (16kHz mono S16 from DSP left channel)
-        let wyoming_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
-        let wakeword_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
-
-        // Mic monitor consumers (one per beamformed channel for VU meters)
-        let mic_monitor_l = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
-        let mic_monitor_r = audio.add_capture_consumer(audio::capture::CaptureChannel::Right);
-        // Acoustic-sense consumer + playback-idle gate flag (must be grabbed before
-        // the audio subsystem starts, like the other capture consumers).
-        let sense_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
+        let microphone = audio.microphone();
+        // The room sensor doesn't listen while the speaker itself makes noise.
         let playback_flag = audio.playback_active_flag();
-        let mic_test_active = audio.mic_test_flag();
         let mic_mute = audio.mic_mute(audio_cmd_tx.clone());
         let thermal_flag = audio.thermal_flag();
 
@@ -401,32 +391,13 @@ async fn main() -> anyhow::Result<()> {
             });
         }
 
-        // ── Mic monitor task (computes levels from capture, sends to dashboard) ──
-        {
-            let ws_tx_mic = ws_tx.clone();
-            let active = mic_test_active;
-            let mut left_rx = mic_monitor_l.rx;
-            let mut right_rx = mic_monitor_r.rx;
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        Some(l_chunk) = left_rx.recv() => {
-                            if !active.load(std::sync::atomic::Ordering::Relaxed) { continue; }
-                            let r_chunk = right_rx.try_recv().ok();
-                            let (l_rms, l_peak) = mic_compute_levels(&l_chunk);
-                            let (r_rms, r_peak) = r_chunk.map(|c| mic_compute_levels(&c)).unwrap_or((0.0, 0.0));
-                            let msg = encore_common::protocol::ServerMsg::MicLevels {
-                                left_rms: l_rms, right_rms: r_rms,
-                                left_peak: l_peak, right_peak: r_peak,
-                            };
-                            let _ = ws_tx_mic.send(serde_json::to_string(&msg).unwrap_or_default());
-                        }
-                        Some(_) = right_rx.recv() => { /* drain R when L hasn't arrived */ }
-                        else => break,
-                    }
-                }
-            });
-        }
+        // ── Microphone test on the Sound page ──
+        let (level_test_tx, level_test_rx) = mpsc::channel::<bool>(8);
+        tokio::spawn(audio::level_test::run(
+            microphone.clone(),
+            level_test_rx,
+            ws_tx.clone(),
+        ));
 
         // ── Watchdog (feeds both Linux /dev/watchdog AND MCU I2C heartbeat) ──
         let mut wdt = watchdog::WatchdogSubsystem::new();
@@ -648,39 +619,18 @@ async fn main() -> anyhow::Result<()> {
         let wyoming_led_tx = led_tx.clone();
         let (wyoming_trigger_tx, wyoming_trigger_rx) = mpsc::channel::<()>(4);
 
-        // Voice session channels (VoiceCmd feedback from Wyoming → voice session)
-        let (voice_cmd_tx, voice_cmd_rx) = mpsc::channel::<wakeword::VoiceCmd>(8);
-        let (voice_event_tx, _voice_event_rx) = mpsc::channel::<wakeword::VoiceEvent>(8);
-
         {
             let wyoming_sub = wyoming::WyomingSubsystem::new(
                 settings.follow(|c| c.wyoming.allowed_client()),
                 following_rx,
                 wyoming_slot,
-                wyoming_mic,
-                Some(voice_cmd_tx),
+                microphone.clone(),
                 None,
                 None,
                 wyoming_led_tx,
                 Some(wyoming_trigger_rx),
             );
             mgr.start(Box::new(wyoming_sub));
-        }
-
-        // Voice session task — wake word detection + session state machine
-        {
-            let led_tx_voice = led_tx.clone();
-            let detector = Box::new(wakeword::detector::StubDetector);
-            tokio::spawn(async move {
-                wakeword::voice_session_task(
-                    wakeword_mic,
-                    voice_cmd_rx,
-                    voice_event_tx,
-                    led_tx_voice,
-                    detector,
-                )
-                .await;
-            });
         }
 
         // ── Acoustic sensing (optional — gated on [sense] enabled) ──
@@ -694,7 +644,7 @@ async fn main() -> anyhow::Result<()> {
             let rx_for_ha = if cfg.sense.enabled {
                 let mut sense_sub = sense::SenseSubsystem::new(
                     cfg.sense.clone(),
-                    sense_mic,
+                    microphone,
                     playback_flag,
                     sense_tx,
                 );
@@ -705,8 +655,6 @@ async fn main() -> anyhow::Result<()> {
                 Some(sense_rx)
             } else {
                 info!("Sense: disabled in config, skipping");
-                // Drop the unused capture handles so they don't warn.
-                let _ = (sense_mic, playback_flag, sense_tx);
                 None
             };
             (device_name, rx_for_ha)
@@ -1119,10 +1067,10 @@ async fn main() -> anyhow::Result<()> {
                             let _ = group_tx.try_send(group::GroupCmd::RequestStatus);
                         }
                         ClientMsg::StartMicTest => {
-                            let _ = audio_tx.try_send(audio::subsystem::AudioCmd::StartMicTest);
+                            let _ = level_test_tx.try_send(true);
                         }
                         ClientMsg::StopMicTest => {
-                            let _ = audio_tx.try_send(audio::subsystem::AudioCmd::StopMicTest);
+                            let _ = level_test_tx.try_send(false);
                         }
                     }
                 }
@@ -1173,20 +1121,6 @@ fn rand_u48() -> u64 {
     let a = rand_u32() as u64;
     let b = rand_u16() as u64;
     (a << 16) | b
-}
-
-/// Compute RMS and peak levels from 16kHz mono S16 samples.
-#[cfg(target_os = "linux")]
-fn mic_compute_levels(samples: &[i16]) -> (f32, f32) {
-    let n = samples.len().max(1) as f64;
-    let scale = 1.0 / 32768.0;
-    let (mut sum_sq, mut peak) = (0.0_f64, 0.0_f64);
-    for &s in samples {
-        let v = s as f64 * scale;
-        sum_sq += v * v;
-        peak = peak.max(v.abs());
-    }
-    ((sum_sq / n).sqrt() as f32, peak as f32)
 }
 
 /// Load the dashboard's MQTT settings, with a fallback for older [mqtt] files.

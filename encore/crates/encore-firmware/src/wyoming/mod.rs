@@ -12,15 +12,13 @@
 pub mod protocol;
 
 #[cfg(target_os = "linux")]
-use crate::audio::capture::CaptureConsumer;
+use crate::audio::microphone::{Heard, Microphone, Purpose};
 #[cfg(target_os = "linux")]
 use crate::audio::mixer::MixerSlot;
 #[cfg(target_os = "linux")]
 use crate::audio::resample::resample_linear;
 #[cfg(target_os = "linux")]
 use crate::subsystem::{Subsystem, SubsystemContext, SubsystemHealth};
-#[cfg(target_os = "linux")]
-use crate::wakeword::VoiceCmd;
 #[cfg(target_os = "linux")]
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
@@ -95,9 +93,7 @@ pub struct WyomingSubsystem {
     /// The one address that may connect, or `None` to keep the port closed.
     access_rx: watch::Receiver<Option<Ipv4Addr>>,
     slot: Arc<MixerSlot>,
-    /// Lent to each session, so ending one abruptly can't lose the mic.
-    mic_rx: CaptureConsumer,
-    voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
+    microphone: Microphone,
     led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
     trigger_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     /// `true` while another speaker of the group decides what plays here.
@@ -110,8 +106,7 @@ impl WyomingSubsystem {
         access_rx: watch::Receiver<Option<Ipv4Addr>>,
         following: watch::Receiver<bool>,
         slot: Arc<MixerSlot>,
-        mic_rx: CaptureConsumer,
-        voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
+        microphone: Microphone,
         port: Option<u16>,
         name: Option<String>,
         led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
@@ -122,8 +117,7 @@ impl WyomingSubsystem {
             name: name.unwrap_or_else(|| DEFAULT_NAME.to_string()),
             access_rx,
             slot,
-            mic_rx,
-            voice_cmd_tx,
+            microphone,
             led_tx,
             trigger_rx,
             following,
@@ -249,7 +243,7 @@ impl Subsystem for WyomingSubsystem {
                             let mut is_over = false;
                             let mut session = Session::new(
                                 &self.name, self.slot.clone(),
-                                self.voice_cmd_tx.clone(), self.led_tx.clone(),
+                                self.led_tx.clone(),
                             );
                             tokio::select! {
                                 biased;
@@ -262,7 +256,7 @@ impl Subsystem for WyomingSubsystem {
                                 }
                                 result = session.run(
                                     &mut reader, write_half,
-                                    &mut self.mic_rx, &mut self.trigger_rx, &ctx.health,
+                                    &self.microphone, &mut self.trigger_rx, &ctx.health,
                                 ) => match result {
                                     Ok(()) => info!("Wyoming: session ended normally"),
                                     Err(e) => warn!("Wyoming: session error: {:#}", e),
@@ -299,7 +293,6 @@ impl Subsystem for WyomingSubsystem {
 struct Session {
     name: String,
     slot: Arc<MixerSlot>,
-    voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
     led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
     tts_rate: u32,
     muted: bool,
@@ -311,13 +304,11 @@ impl Session {
     fn new(
         name: &str,
         slot: Arc<MixerSlot>,
-        voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
         led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
     ) -> Self {
         Self {
             name: name.to_string(),
             slot,
-            voice_cmd_tx,
             led_tx,
             tts_rate: 22050,
             muted: false,
@@ -335,7 +326,7 @@ impl Session {
         &mut self,
         reader: &mut BufReader<OwnedReadHalf>,
         mut writer: OwnedWriteHalf,
-        mic_rx: &mut CaptureConsumer,
+        microphone: &Microphone,
         trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
         health: &SubsystemHealth,
     ) -> Result<()> {
@@ -350,7 +341,7 @@ impl Session {
 
         // Phase 2: Streaming loop
         let result = self
-            .streaming_loop(reader, &mut writer, mic_rx, trigger_rx, health)
+            .streaming_loop(reader, &mut writer, microphone, trigger_rx, health)
             .await;
 
         // Phase 3: Cleanup — always runs, even if the streaming loop errored, so the
@@ -427,20 +418,13 @@ impl Session {
         Ok(())
     }
 
-    /// Send a VoiceCmd to the voice session (if connected).
-    fn send_voice_cmd(&self, cmd: VoiceCmd) {
-        if let Some(ref tx) = self.voice_cmd_tx {
-            let _ = tx.try_send(cmd);
-        }
-    }
-
     // ── Streaming ──
 
     async fn streaming_loop(
         &mut self,
         reader: &mut BufReader<OwnedReadHalf>,
         writer: &mut OwnedWriteHalf,
-        mic_rx: &mut CaptureConsumer,
+        microphone: &Microphone,
         trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
         health: &SubsystemHealth,
     ) -> Result<()> {
@@ -448,16 +432,16 @@ impl Session {
 
         info!("Wyoming: streaming started (capture pipeline)");
 
-        // The queue filled up while nobody was connected. Send live audio only.
-        while mic_rx.rx.try_recv().is_ok() {}
+        // The microphones go off again when this ends.
+        let mut listening = microphone.listen(Purpose::Voice);
 
         while self.streaming {
             tokio::select! {
-                mic_data = mic_rx.rx.recv() => {
-                    match mic_data {
-                        Some(samples) if !self.muted => {
+                heard = listening.next() => {
+                    match heard {
+                        Some(Heard { far, .. }) if !self.muted => {
                             // Convert i16 samples to raw bytes for Wyoming audio-chunk
-                            let bytes: Vec<u8> = samples.iter()
+                            let bytes: Vec<u8> = far.iter()
                                 .flat_map(|s| s.to_le_bytes())
                                 .collect();
                             let event = WyomingEvent::with_payload(
@@ -550,7 +534,6 @@ impl Session {
                 info!("Wyoming: wake word '{}' detected", name);
                 health.beat(now);
                 health.inc_msg();
-                self.send_voice_cmd(VoiceCmd::PipelineStarted);
                 self.send_led(crate::led::LedCmd::PlayBin {
                     name: "L_101_c_listening".into(),
                     repeat: true,
@@ -583,7 +566,6 @@ impl Session {
                 info!("Wyoming: TTS start {}Hz", rate);
                 self.muted = true;
                 self.start_playback(rate);
-                self.send_voice_cmd(VoiceCmd::TtsStarted);
                 self.send_led(crate::led::LedCmd::PlayBin {
                     name: "L_105_c_cortanaspeaking".into(),
                     repeat: true,
@@ -600,7 +582,6 @@ impl Session {
                 info!("Wyoming: TTS done");
                 self.stop_playback();
                 self.muted = false;
-                self.send_voice_cmd(VoiceCmd::TtsDone);
                 write_event(writer, &WyomingEvent::new("played", json!({})))
                     .await
                     .ok();
@@ -649,9 +630,8 @@ impl Session {
                 warn!("Wyoming: HA error: {}", text);
                 self.muted = false;
                 self.stop_playback(); // or the music would wait for the end of the answer
-                self.send_voice_cmd(VoiceCmd::Abort);
-                // Play the dedicated error animation once (stock state "voice:error"),
-                // then playback ends and the ring falls back to the idle animation.
+                                      // Play the dedicated error animation once (stock state "voice:error"),
+                                      // then playback ends and the ring falls back to the idle animation.
                 self.send_led(crate::led::LedCmd::PlayBin {
                     name: "L_108_c_error".into(),
                     repeat: false,
@@ -718,7 +698,6 @@ impl Session {
     fn cleanup(&mut self) {
         self.streaming = false;
         self.stop_playback();
-        self.send_voice_cmd(VoiceCmd::PipelineComplete);
         self.send_led(crate::led::LedCmd::Animate(
             encore_common::protocol::LedAnimation::Off,
         ));
@@ -728,10 +707,10 @@ impl Session {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::audio::capture::{CaptureChannel, CaptureConsumer};
+    use crate::audio::microphone::tests::sound;
     use crate::subsystem::SubsystemHealth;
     use tokio::net::TcpStream;
-    use tokio::sync::{broadcast, mpsc};
+    use tokio::sync::broadcast;
     use tokio::time::timeout;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -740,7 +719,7 @@ mod tests {
     struct Speaker {
         port: u16,
         access: watch::Sender<Option<Ipv4Addr>>,
-        mic: mpsc::Sender<Vec<i16>>,
+        microphone: Microphone,
         voice: Arc<MixerSlot>,
         health: Arc<SubsystemHealth>,
         _shutdown: broadcast::Sender<()>,
@@ -752,18 +731,13 @@ mod tests {
         drop(free);
 
         let (access_tx, access_rx) = watch::channel(access);
-        let (mic, rx) = mpsc::channel(8);
+        let microphone = Microphone::default();
         let voice = MixerSlot::new();
-        let mic_rx = CaptureConsumer {
-            rx,
-            channel: CaptureChannel::Left,
-        };
         let mut subsystem = WyomingSubsystem::new(
             access_rx,
             watch::channel(false).1,
             voice.clone(),
-            mic_rx,
-            None,
+            microphone.clone(),
             Some(port),
             None,
             None,
@@ -780,7 +754,7 @@ mod tests {
         Speaker {
             port,
             access: access_tx,
-            mic,
+            microphone,
             voice,
             health,
             _shutdown: shutdown,
@@ -874,10 +848,12 @@ mod tests {
 
         for round in 1..=2i16 {
             // Recorded before anyone connected, so it must not be sent.
-            speaker.mic.send(vec![-1; 4]).await.unwrap();
+            speaker.microphone.hear(sound(&[-1; 4]));
+            assert!(!speaker.microphone.is_needed(), "nobody is connected");
             let mut client = speaker.connect().await.unwrap();
             client.run_satellite().await;
-            speaker.mic.send(vec![round; 4]).await.unwrap();
+            assert!(speaker.microphone.is_needed());
+            speaker.microphone.hear(sound(&[round; 4]));
             let chunk = client.next().await.unwrap();
             assert_eq!(chunk.event_type, "audio-chunk");
             assert_eq!(chunk.payload, round.to_le_bytes().repeat(4));
@@ -885,6 +861,7 @@ mod tests {
             speaker.access.send_replace(None);
             assert!(client.next().await.is_none());
             speaker.wait_for(SubsystemState::Stopped).await;
+            assert!(!speaker.microphone.is_needed(), "voice is off");
             speaker.access.send_replace(Some(LOCALHOST));
             speaker.wait_for(SubsystemState::Running).await;
         }

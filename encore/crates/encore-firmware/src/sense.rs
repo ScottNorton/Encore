@@ -1,12 +1,12 @@
 //! Acoustic sensing subsystem.
 //!
-//! Taps a `Left` capture consumer and runs a pure [`SenseDetector`]
+//! Listens to the room and runs a pure [`SenseDetector`]
 //! (EWMA noise floor → activity state machine + transient/loud detection)
 //! **only when playback is idle**. Emits [`SenseUpdate`] over an mpsc channel
 //! to the Home Assistant bridge, which publishes `encore/<device>/sense/*`,
 //! and optionally reflects activity on the LED ring.
 
-use crate::audio::capture::CaptureConsumer;
+use crate::audio::microphone::{level, Microphone, Purpose};
 use crate::led::LedCmd;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
@@ -121,7 +121,7 @@ pub enum SenseUpdate {
 
 pub struct SenseSubsystem {
     cfg: SenseConfig,
-    mic: Option<CaptureConsumer>,
+    microphone: Microphone,
     playback_active: Arc<AtomicBool>,
     out: mpsc::Sender<SenseUpdate>,
     led_tx: Option<mpsc::Sender<LedCmd>>,
@@ -132,13 +132,13 @@ pub struct SenseSubsystem {
 impl SenseSubsystem {
     pub fn new(
         cfg: SenseConfig,
-        mic: CaptureConsumer,
+        microphone: Microphone,
         playback_active: Arc<AtomicBool>,
         out: mpsc::Sender<SenseUpdate>,
     ) -> Self {
         Self {
             cfg,
-            mic: Some(mic),
+            microphone,
             playback_active,
             out,
             led_tx: None,
@@ -177,21 +177,17 @@ impl Subsystem for SenseSubsystem {
         }
         let tail = std::time::Duration::from_millis(self.cfg.playback_tail_ms as u64);
         let mut last_play = std::time::Instant::now();
+        let mut listening = self.microphone.listen(Purpose::RoomSensor);
         loop {
             tokio::select! {
-                maybe = async {
-                    match &mut self.mic {
-                        Some(mic) => mic.rx.recv().await,
-                        None => None,
-                    }
-                } => {
-                    let Some(chunk) = maybe else { break };
+                heard = listening.next() => {
+                    let Some(heard) = heard else { break };
                     if self.playback_active.load(Ordering::Relaxed) {
                         last_play = std::time::Instant::now();
                         continue;
                     }
                     if last_play.elapsed() < tail { continue; } // ring-out guard
-                    let (rms, peak) = rms_peak(&chunk);
+                    let (rms, peak) = level(&heard.far);
                     if let Some(ev) = det.feed(rms, peak) {
                         ctx.health.inc_msg();
                         match ev {
@@ -211,18 +207,6 @@ impl Subsystem for SenseSubsystem {
         }
         Ok(())
     }
-}
-
-fn rms_peak(samples: &[i16]) -> (f32, f32) {
-    let n = samples.len().max(1) as f64;
-    let scale = 1.0 / 32768.0;
-    let (mut s, mut p) = (0.0f64, 0.0f64);
-    for &v in samples {
-        let x = v as f64 * scale;
-        s += x * x;
-        p = p.max(x.abs());
-    }
-    ((s / n).sqrt() as f32, p as f32)
 }
 
 impl SenseSubsystem {

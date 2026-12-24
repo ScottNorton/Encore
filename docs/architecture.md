@@ -58,7 +58,6 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `led.rs`, `lights.rs` | LED ring (13 LEDs, 30fps), the front light and the one at the Bluetooth button, buttons and volume ring | no |
 | `ssh/` | This speaker's own SSH password and host key ([below](#ssh-access)). Runs once at the start and when asked | – |
 | `group/` | Multi-speaker sync: mDNS discovery, leader/follower, clock sync, jitter buffer | no |
-| `wakeword/` | Wake word framework (pluggable detector trait, stub currently). A plain task, not a subsystem | – |
 | `sense.rs` | Optional: watches the microphone level and reports quiet, activity, and loud sounds over MQTT | no |
 
 ### Hardware Constraints
@@ -204,44 +203,19 @@ The web dashboard is a single-page WASM application (`encore-wasm` crate) embedd
 - Real-time telemetry via WebSocket (`/ws`)
 - PWA with offline support
 
-## Wake Word Framework
+## Microphones
 
-Encore includes a pluggable wake word detection framework in `wakeword/`. It runs continuously on microphone input and is meant to start a voice session when a wake word is detected. It isn't finished: see [what is missing](#implementing-a-custom-engine).
+The microphones are off unless something needs them. `audio/microphone.rs` has the whole list of what that can be:
 
-### WakeWordDetector Trait
+| Purpose | On while |
+|---|---|
+| Voice | Home Assistant is connected to the voice service, which is off by default |
+| Room sensor | `[sense]` is switched on in `config.toml`, which it isn't by default |
+| Microphone test | Someone has the test on the Sound page open |
 
-The detection engine is abstracted behind a `WakeWordDetector` trait that accepts 16 kHz mono S16 (signed 16-bit) audio samples and returns an optional detection result.
+Whoever wants to listen gets a handle, and the device is closed again once the last handle is gone, also after a crash. The log says when the microphones go on, what for, and when they go off. It never says anything about what was heard. The mute button on the back works on top of that: while it is on, everyone gets silence.
 
-The current implementation uses a **stub detector** that always returns `None` -- it never triggers. This allows the framework to compile and run without pulling in a real inference engine.
-
-### Voice Session State Machine
-
-When a wake word is detected, Encore transitions through three states:
-
-```
-Idle  -->  Active  -->  Responding  -->  Idle
-       detect      STT complete      TTS complete
-```
-
-- **Idle**: Microphone audio flows to the wake word detector. LED ring is in its normal state.
-- **Active**: Wake word detected here or by Home Assistant. Encore asks for the listening animation (`L_101_c_listening`, which Harman's last firmware [doesn't have](mcu-reference.md#animation-files)).
-- **Responding**: The answer from Home Assistant plays through the speaker. Once playback completes, the session returns to Idle. Active and Responding both end after 30 seconds without news.
-
-### Implementing a Custom Engine
-
-To add a real wake word engine:
-
-1. Implement the `WakeWordDetector` trait in a new module under `wakeword/`.
-2. The `feed` method receives a slice of `i16` samples (16 kHz, mono) and returns `Option<Detection>`: the name of the wake word, and how many samples ago it started. `reset` clears the engine's state after a session.
-3. Put the new detector in place of `StubDetector` in `main.rs`.
-4. Connect a detection to the voice pipeline. So far it only changes the state above and the LED ring: nothing receives the `VoiceEvent`s yet, and the Wyoming satellite isn't told.
-5. The engine should be lightweight enough to run continuously on a single Cortex-A7 core alongside all other subsystems.
-
-### Potential Engines
-
-- **openWakeWord (ONNX)**: Pre-trained ONNX models for common wake words. Could be integrated via the `ort` (ONNX Runtime) crate. Models are small (~2 MB) and run efficiently on ARM.
-- **Porcupine**: Picovoice's wake word engine has ARM support but requires a license key.
-- **Custom trained**: Record samples on the Invoke's own microphone array and train a small model for best accuracy with the specific hardware acoustics.
+Encore has no wake word detector of its own, that is up to Home Assistant. One that runs on the speaker would be one more purpose on this list.
 
 ## Multi-Speaker Group Sync
 

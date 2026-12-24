@@ -1,105 +1,75 @@
-//! Native ALSA capture pipeline.
+//! Reads the microphones while somebody listens, see [`Microphone`].
 //!
 //! Opens `/dev/snd/pcmC1D0c` (DSP mic output) at 48kHz stereo S32_LE,
 //! deinterleaves into left (recognition/beamformed) and right (call/near-field)
-//! channels, downsamples 48→16kHz via 3:1 decimation, and distributes 16kHz
-//! mono S16 chunks to registered consumers via mpsc channels.
+//! channels, downsamples 48→16kHz via 3:1 decimation, and passes on
+//! 16kHz mono S16.
 //!
 //! The capture thread is a dedicated OS thread (like the mixer thread) for
 //! deterministic timing — it must not run on tokio's thread pool.
 
+use super::microphone::{Heard, Microphone};
 use super::pcm::{
     pcm_hw_params, pcm_prepare, pcm_readi, pcm_start, pcm_sw_params, SndPcmHwParams,
     SndPcmSwParams, SndXferi, ACCESS_RW_INTERLEAVED, FORMAT_S32_LE, INTERVAL_BUFFER_SIZE,
     INTERVAL_CHANNELS, INTERVAL_PERIOD_SIZE, INTERVAL_RATE,
 };
 use anyhow::{Context, Result};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
-use tracing::{info, warn};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tracing::warn;
 
-/// Which stereo channel to receive from the DSP capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaptureChannel {
-    /// Left channel — far-field beamformed recognition stream.
-    Left,
-    /// Right channel — near-field call stream.
-    Right,
-}
-
-/// Handle returned when registering a capture consumer.
-pub struct CaptureConsumer {
-    pub rx: mpsc::Receiver<Vec<i16>>,
-    pub channel: CaptureChannel,
-}
-
-/// Manages capture consumers and the capture thread lifecycle.
-pub struct CaptureManager {
-    consumers: Vec<(CaptureChannel, mpsc::Sender<Vec<i16>>)>,
+/// Reads the microphones until it is dropped.
+pub struct Capture {
+    microphone: Microphone,
     running: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
-impl CaptureManager {
-    pub fn new() -> Self {
-        Self {
-            consumers: Vec::new(),
-            running: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Register a capture consumer for a specific channel.
-    /// Returns a `CaptureConsumer` with an mpsc receiver for 16kHz mono S16 chunks.
-    /// Must be called before `start()`.
-    pub fn add_consumer(&mut self, channel: CaptureChannel) -> CaptureConsumer {
-        // Buffer 8 chunks — at ~170 chunks/sec (256 frames @ 48kHz / 3 = ~170),
-        // this is ~47ms of buffering before backpressure.
-        let (tx, rx) = mpsc::channel(8);
-        self.consumers.push((channel, tx));
-        CaptureConsumer { rx, channel }
-    }
-
-    /// Are there any registered consumers?
-    pub fn has_consumers(&self) -> bool {
-        !self.consumers.is_empty()
-    }
-
-    /// Spawn the capture thread. Returns the thread join handle.
-    /// The thread reads from ALSA, processes, and distributes to consumers.
-    /// While `muted` is set, consumers get silence.
+impl Capture {
+    /// While `muted` is set, everyone gets silence.
     pub fn start(
-        self,
         card: u32,
         device: u32,
+        microphone: Microphone,
         muted: Arc<AtomicBool>,
-    ) -> Result<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
-        let running = self.running.clone();
-        running.store(true, Ordering::Release);
-
-        let consumers = self.consumers;
-        let running2 = running.clone();
-
-        let handle = std::thread::Builder::new()
+    ) -> Result<Capture> {
+        let running = Arc::new(AtomicBool::new(true));
+        let (goes_on, listeners) = (running.clone(), microphone.clone());
+        let thread = std::thread::Builder::new()
             .name("encore-capture".into())
-            .spawn(move || {
-                if let Err(e) = capture_thread(card, device, consumers, &running2, &muted) {
-                    warn!("Capture thread exited with error: {}", e);
-                }
-                running2.store(false, Ordering::Release);
-            })
+            .spawn(move || capture_thread(card, device, &listeners, &goes_on, &muted))
             .context("failed to spawn capture thread")?;
-
-        Ok((running, handle))
+        Ok(Capture {
+            microphone,
+            running,
+            thread: Some(thread),
+        })
     }
 }
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.microphone.wake();
+        if let Some(Err(e)) = self.thread.take().map(JoinHandle::join) {
+            warn!("Capture: thread panicked: {e:?}");
+        }
+    }
+}
+
+/// How long to wait after the device couldn't be opened.
+const RETRY: Duration = Duration::from_secs(5);
 
 /// Throw away the samples just read while the mic is muted, leaving silence.
 ///
-/// All mic audio enters the firmware here, so this covers every consumer and
+/// All mic audio enters the firmware here, so this covers every listener and
 /// doesn't depend on the DSP's own mute.
-/// Consumers get silence rather than nothing because Home Assistant ends a voice
+/// They get silence rather than nothing because Home Assistant ends a voice
 /// command when it hears quiet.
 fn silence_if_muted(muted: &AtomicBool, samples: &mut [i32]) {
     if muted.load(Ordering::Acquire) {
@@ -107,18 +77,37 @@ fn silence_if_muted(muted: &AtomicBool, samples: &mut [i32]) {
     }
 }
 
-/// Capture thread entry point. Opens ALSA capture device, reads periods,
-/// processes and distributes to consumers.
+/// The device is only open while someone listens.
 fn capture_thread(
     card: u32,
     device: u32,
-    consumers: Vec<(CaptureChannel, mpsc::Sender<Vec<i16>>)>,
+    microphone: &Microphone,
     running: &AtomicBool,
     muted: &AtomicBool,
-) -> Result<()> {
-    let path = format!("/dev/snd/pcmC{}D{}c", card, device);
-    info!("Capture: opening {}", path);
+) {
+    let mut has_failed = false;
+    while microphone.wait_until_needed(running) {
+        match open(card, device) {
+            Ok((file, period)) => {
+                has_failed = false;
+                microphone.is_on(true);
+                listen(&file, period, microphone, running, muted);
+                drop(file);
+                microphone.is_on(false);
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut has_failed, true) {
+                    warn!("Capture: can't open the microphones, trying again: {e:#}");
+                }
+                microphone.pause(RETRY, running);
+            }
+        }
+    }
+}
 
+/// Opens the device and starts it. Returns it with the frames it delivers at a time.
+fn open(card: u32, device: u32) -> Result<(File, usize)> {
+    let path = format!("/dev/snd/pcmC{}D{}c", card, device);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -143,11 +132,6 @@ fn capture_thread(
 
     let actual_period = hw.intervals[INTERVAL_PERIOD_SIZE].min;
     let actual_buffer = hw.intervals[INTERVAL_BUFFER_SIZE].min;
-    let actual_rate = hw.rate_num;
-    info!(
-        "Capture: hw_params: rate={}, period={}, buffer={}, channels=2",
-        actual_rate, actual_period, actual_buffer
-    );
 
     // Software params — start immediately on first read
     let mut boundary = actual_buffer;
@@ -179,35 +163,26 @@ fn capture_thread(
         pcm_start(fd).context("Capture: START failed")?;
     }
 
-    info!("Capture: ready, starting read loop");
+    Ok((file, actual_period as usize))
+}
 
-    // Allocate read buffer — one period of stereo S32 frames
-    let frames_per_period = actual_period as usize;
+/// Reads for as long as someone listens.
+fn listen(
+    file: &File,
+    frames_per_period: usize,
+    microphone: &Microphone,
+    running: &AtomicBool,
+    muted: &AtomicBool,
+) {
+    let fd = file.as_raw_fd();
     let samples_per_period = frames_per_period * 2; // stereo
     let mut read_buf: Vec<i32> = vec![0i32; samples_per_period];
-
-    // Downsampled output buffers (48kHz → 16kHz = 3:1)
-    let out_frames = frames_per_period / 3;
-    let mut left_16k: Vec<i16> = vec![0i16; out_frames];
-    let mut right_16k: Vec<i16> = vec![0i16; out_frames];
-
-    // Separate consumer lists by channel for fast dispatch
-    let left_consumers: Vec<&mpsc::Sender<Vec<i16>>> = consumers
-        .iter()
-        .filter(|(ch, _)| *ch == CaptureChannel::Left)
-        .map(|(_, tx)| tx)
-        .collect();
-    let right_consumers: Vec<&mpsc::Sender<Vec<i16>>> = consumers
-        .iter()
-        .filter(|(ch, _)| *ch == CaptureChannel::Right)
-        .map(|(_, tx)| tx)
-        .collect();
 
     // Count consecutive READI failures so a transient stream error self-heals
     // (re-prepare) while a truly wedged device backs off instead of hot-spinning.
     let mut consecutive_errors = 0u32;
 
-    while running.load(Ordering::Acquire) {
+    while running.load(Ordering::Acquire) && microphone.is_needed() {
         // Transfer one period of interleaved stereo S32 frames via the
         // SNDRV_PCM_IOCTL_READI_FRAMES ioctl. The plain read() syscall returns
         // ENOTTY for PCM capture on the BG2CDP 3.8 kernel; the READI ioctl is the
@@ -229,8 +204,7 @@ fn capture_thread(
                 // EPIPE (overrun), ESTRPIPE (stream suspended), EBADFD (stale stream
                 // state), or any other errno: re-prepare and restart rather than dying.
                 // This thread is the sole mic producer — a permanent exit here would
-                // silently end all wake-word and voice capture until reboot, so we never
-                // bail. We keep re-preparing with backoff so a transient DSP/power hiccup
+                // silently end all listening until reboot, so we never bail. We keep re-preparing with backoff so a transient DSP/power hiccup
                 // self-heals instead of bricking voice for the rest of the process life.
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors == 1 || consecutive_errors.is_multiple_of(200) {
@@ -254,43 +228,21 @@ fn capture_thread(
 
         silence_if_muted(muted, &mut read_buf);
 
-        // Deinterleave stereo S32 → two mono channels + downsample 3:1 + scale S32→S16
-        let out_count = frames_read / 3;
-        for i in 0..out_count {
-            let src = i * 3; // 3:1 decimation — average 3 input frames
-
-            // Left channel: average 3 consecutive S32 samples, scale to S16
-            let l0 = read_buf[src * 2] as i64;
-            let l1 = read_buf[(src + 1) * 2] as i64;
-            let l2 = read_buf[(src + 2) * 2] as i64;
-            let l_avg = ((l0 + l1 + l2) / 3) >> 16; // S32 → S16
-            left_16k[i] = l_avg.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-
-            // Right channel: same process
-            let r0 = read_buf[src * 2 + 1] as i64;
-            let r1 = read_buf[(src + 1) * 2 + 1] as i64;
-            let r2 = read_buf[(src + 2) * 2 + 1] as i64;
-            let r_avg = ((r0 + r1 + r2) / 3) >> 16;
-            right_16k[i] = r_avg.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        }
-
-        // Distribute to consumers (try_send to avoid blocking capture thread)
-        if !left_consumers.is_empty() {
-            let chunk = left_16k[..out_count].to_vec();
-            for tx in &left_consumers {
-                let _ = tx.try_send(chunk.clone());
-            }
-        }
-        if !right_consumers.is_empty() {
-            let chunk = right_16k[..out_count].to_vec();
-            for tx in &right_consumers {
-                let _ = tx.try_send(chunk.clone());
-            }
-        }
+        let (far, near) = to_16k(&read_buf[..frames_read * 2]);
+        microphone.hear(Heard { far, near });
     }
+}
 
-    info!("Capture thread stopped");
-    Ok(())
+/// Deinterleaves stereo S32 into two mono streams, 48 kHz to 16 kHz, S32 to S16.
+fn to_16k(stereo: &[i32]) -> (Arc<[i16]>, Arc<[i16]>) {
+    // Average 3 frames
+    let channel = |c: usize| {
+        let threes = stereo.chunks_exact(6);
+        let sum = threes.map(move |f| i64::from(f[c]) + i64::from(f[c + 2]) + i64::from(f[c + 4]));
+        // It fits, because an average is never larger than its largest part.
+        sum.map(|sum| ((sum / 3) >> 16) as i16).collect()
+    };
+    (channel(0), channel(1))
 }
 
 #[cfg(test)]
@@ -321,31 +273,17 @@ mod tests {
             0x000C_0000,
         ];
 
-        let out_count = 6 / 3; // 2 output frames
-        let mut left = vec![0i16; out_count];
-        let mut right = vec![0i16; out_count];
-
-        for i in 0..out_count {
-            let src = i * 3;
-            let l0 = frames[src * 2] as i64;
-            let l1 = frames[(src + 1) * 2] as i64;
-            let l2 = frames[(src + 2) * 2] as i64;
-            let l_avg = ((l0 + l1 + l2) / 3) >> 16;
-            left[i] = l_avg.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-
-            let r0 = frames[src * 2 + 1] as i64;
-            let r1 = frames[(src + 1) * 2 + 1] as i64;
-            let r2 = frames[(src + 2) * 2 + 1] as i64;
-            let r_avg = ((r0 + r1 + r2) / 3) >> 16;
-            right[i] = r_avg.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        }
-
+        let (left, right) = to_16k(&frames);
         // Left: avg(1,2,3) = 2, avg(4,5,6) = 5
         assert_eq!(left[0], 2);
         assert_eq!(left[1], 5);
         // Right: avg(2,4,6) = 4, avg(8,10,12) = 10
         assert_eq!(right[0], 4);
         assert_eq!(right[1], 10);
+        assert_eq!((left.len(), right.len()), (2, 2));
+        // The loudest there is stays as it is.
+        let (low, high) = to_16k(&[i32::MIN, i32::MAX].repeat(3));
+        assert_eq!((low[0], high[0]), (i16::MIN, i16::MAX));
     }
 
     #[test]
@@ -358,23 +296,5 @@ mod tests {
         muted.store(true, Ordering::Release);
         silence_if_muted(&muted, &mut samples);
         assert_eq!(samples, [0; 4]);
-    }
-
-    #[test]
-    fn capture_channel_equality() {
-        assert_eq!(CaptureChannel::Left, CaptureChannel::Left);
-        assert_ne!(CaptureChannel::Left, CaptureChannel::Right);
-    }
-
-    #[test]
-    fn capture_manager_tracks_consumers() {
-        let mut mgr = CaptureManager::new();
-        assert!(!mgr.has_consumers());
-
-        let _c1 = mgr.add_consumer(CaptureChannel::Left);
-        assert!(mgr.has_consumers());
-
-        let _c2 = mgr.add_consumer(CaptureChannel::Right);
-        assert!(mgr.has_consumers());
     }
 }

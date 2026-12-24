@@ -392,7 +392,7 @@ Contributions are welcome: code, documentation, testing on other hardware revisi
 hardware discoveries. See [CONTRIBUTING.md](CONTRIBUTING.md). Areas where help matters most:
 
 - **Audio sources**: AirPlay, DLNA, Chromecast Audio
-- **Wake word**: the detection framework needs a real engine (openWakeWord or similar)
+- **Wake word**: a detector that runs on the speaker itself (openWakeWord or similar)
 - **DSP**: custom audio processing on the ADSP-21489 (the toolchain for it is in this repo)
 - **Testing**: Home Assistant and Wyoming end-to-end validation, other hardware revisions
 

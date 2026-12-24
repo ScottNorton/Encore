@@ -5,7 +5,8 @@
 //! real-time audio timing (not on tokio's thread pool).
 
 use crate::audio::alsa_ctl::AlsaCtl;
-use crate::audio::capture::{CaptureChannel, CaptureConsumer, CaptureManager};
+use crate::audio::capture::Capture;
+use crate::audio::microphone::Microphone;
 use crate::audio::mixer::{MixerSlot, Rhythm};
 use crate::audio::pcm::{AlsaPcm, PcmConfig};
 use crate::mcu::dac::Dac;
@@ -251,8 +252,6 @@ pub enum AudioCmd {
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<String>>>,
     },
     // Mic test
-    StartMicTest,
-    StopMicTest,
     /// Re-broadcast EQ, DRC, and DSP state to dashboards (cold-start resync).
     BroadcastState,
 }
@@ -297,7 +296,7 @@ pub struct AudioSubsystem {
     cmd_rx: mpsc::Receiver<AudioCmd>,
     sources: Vec<Arc<MixerSlot>>,
     mixer_running: Arc<AtomicBool>,
-    capture_mgr: Option<CaptureManager>,
+    microphone: Microphone,
     eq_state: encore_common::protocol::EqState,
     drc_state: encore_common::protocol::DrcState,
     /// Mic mute, shared with the capture thread, which silences the samples.
@@ -326,8 +325,6 @@ pub struct AudioSubsystem {
     standby_timeout_secs: u32,
     /// Whether to power-gate the DSP in Standby (adds ~3.5s resume).
     dsp_power_gate: bool,
-    /// Shared flag: mic test active (mic monitor task reads this).
-    mic_test_active: Arc<AtomicBool>,
     /// Shared flag: any playback source active (the sense idle gate reads this).
     playback_active: Arc<AtomicBool>,
     /// How far to duck music while the voice/TTS source plays, as a percent
@@ -349,7 +346,7 @@ impl AudioSubsystem {
             cmd_rx,
             sources: Vec::new(),
             mixer_running: Arc::new(AtomicBool::new(false)),
-            capture_mgr: Some(CaptureManager::new()),
+            microphone: Microphone::default(),
             eq_state: encore_common::protocol::EqState::default(),
             drc_state: encore_common::protocol::DrcState::default(),
             mic_muted: Arc::new(AtomicBool::new(false)),
@@ -366,7 +363,6 @@ impl AudioSubsystem {
             idle_timeout_secs: 5,
             standby_timeout_secs: 60,
             dsp_power_gate: false,
-            mic_test_active: Arc::new(AtomicBool::new(false)),
             playback_active: Arc::new(AtomicBool::new(false)),
             duck_percent: Arc::new(AtomicU8::new(80)),
             thermal_throttle: Arc::new(AtomicBool::new(false)),
@@ -464,9 +460,9 @@ impl AudioSubsystem {
         AudioSource { slot }
     }
 
-    /// Get a clone of the mic test active flag (shared with mic monitor task).
-    pub fn mic_test_flag(&self) -> Arc<AtomicBool> {
-        self.mic_test_active.clone()
+    /// What everyone listens through who wants to hear something.
+    pub fn microphone(&self) -> Microphone {
+        self.microphone.clone()
     }
 
     /// Get the mic mute switch. `audio_tx` is this subsystem's command channel.
@@ -480,16 +476,6 @@ impl AudioSubsystem {
     /// Get a clone of the playback-active flag (shared with the sense idle gate).
     pub fn playback_active_flag(&self) -> Arc<AtomicBool> {
         self.playback_active.clone()
-    }
-
-    /// Register a capture consumer for a specific mic channel.
-    /// Returns a `CaptureConsumer` with an mpsc receiver for 16kHz mono S16 chunks.
-    /// Must be called before the audio subsystem is started.
-    pub fn add_capture_consumer(&mut self, channel: CaptureChannel) -> CaptureConsumer {
-        self.capture_mgr
-            .as_mut()
-            .expect("add_capture_consumer called after audio subsystem started")
-            .add_consumer(channel)
     }
 
     /// Broadcast a ServerMsg to all connected WebSocket clients.
@@ -778,26 +764,9 @@ impl Subsystem for AudioSubsystem {
             })
             .context("failed to spawn mixer thread")?;
 
-        // Spawn capture thread if consumers were registered
-        let capture_state = if let Some(mgr) = self.capture_mgr.take() {
-            if mgr.has_consumers() {
-                match mgr.start(1, 0, self.mic_muted.clone()) {
-                    Ok((running, handle)) => {
-                        info!("Audio: capture thread started");
-                        Some((running, handle))
-                    }
-                    Err(e) => {
-                        warn!("Audio: capture thread failed to start: {}", e);
-                        None
-                    }
-                }
-            } else {
-                info!("Audio: no capture consumers, skipping capture thread");
-                None
-            }
-        } else {
-            None
-        };
+        // Listens only while someone wants to hear something.
+        let capture = Capture::start(1, 0, self.microphone.clone(), self.mic_muted.clone());
+        let capture = capture.inspect_err(|e| warn!("Audio: no microphones: {e:#}"));
 
         // Power state management
         let mut power_tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1029,14 +998,6 @@ impl Subsystem for AudioSubsystem {
                             });
                             let _ = reply.send(result);
                         }
-                        Some(AudioCmd::StartMicTest) => {
-                            self.mic_test_active.store(true, Ordering::Relaxed);
-                            info!("Audio: mic test started");
-                        }
-                        Some(AudioCmd::StopMicTest) => {
-                            self.mic_test_active.store(false, Ordering::Relaxed);
-                            info!("Audio: mic test stopped");
-                        }
                         None => {
                             info!("Audio: command channel closed");
                             break;
@@ -1062,14 +1023,7 @@ impl Subsystem for AudioSubsystem {
             warn!("Audio: mixer thread panicked: {:?}", e);
         }
 
-        // Stop capture thread
-        if let Some((capture_running, capture_handle)) = capture_state {
-            capture_running.store(false, Ordering::Release);
-            if let Err(e) = capture_handle.join() {
-                warn!("Audio: capture thread panicked: {:?}", e);
-            }
-            info!("Audio: capture thread stopped");
-        }
+        drop(capture);
 
         // Mute before exit
         io.mute().ok();

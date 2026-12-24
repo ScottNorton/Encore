@@ -27,6 +27,7 @@ mod manager;
 mod mcu;
 #[cfg(target_os = "linux")]
 mod network;
+mod noise;
 mod plugin;
 mod press;
 mod sendspin;

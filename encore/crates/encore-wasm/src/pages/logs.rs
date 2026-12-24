@@ -7,8 +7,6 @@ use crate::components::{SegmentedControl, SegmentedMode};
 use crate::dom;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::JsFuture;
 
 thread_local! {
     static LOG_BUFFER: RefCell<VecDeque<LogLine>> = const { RefCell::new(VecDeque::new()) };
@@ -202,44 +200,11 @@ fn show_history_error() {
 /// Fetch log history from the server and prepend to the buffer.
 fn fetch_log_history() {
     wasm_bindgen_futures::spawn_local(async {
-        let window = dom::window();
-        let origin = dom::api_origin();
-        let url = format!("{}/api/logs", origin);
-
-        let resp_val = match JsFuture::from(window.fetch_with_str(&url)).await {
-            Ok(v) => v,
-            Err(_) => {
-                show_history_error();
-                return;
-            }
-        };
-        let resp: web_sys::Response = resp_val.unchecked_into();
-        if !resp.ok() {
+        // Any failure, including a connection that breaks halfway, has to end in the
+        // error card with its retry button.
+        let Ok(text) = crate::link::get("/api/logs").await else {
             show_history_error();
             return;
-        }
-        // Body-read failures (a WiFi drop mid-transfer rejects the text()
-        // promise) must render the retryable error card like the other error
-        // paths.
-        let text_val = match resp.text() {
-            Ok(promise) => match JsFuture::from(promise).await {
-                Ok(v) => v,
-                Err(_) => {
-                    show_history_error();
-                    return;
-                }
-            },
-            Err(_) => {
-                show_history_error();
-                return;
-            }
-        };
-        let text = match text_val.as_string() {
-            Some(s) => s,
-            None => {
-                show_history_error();
-                return;
-            }
         };
 
         if let Ok(entries) = serde_json::from_str::<Vec<encore_common::protocol::LogEntry>>(&text) {

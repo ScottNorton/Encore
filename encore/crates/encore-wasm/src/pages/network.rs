@@ -5,7 +5,6 @@ use crate::dom;
 use encore_common::protocol::{ClientMsg, NetworkState, WifiCredentials};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::JsFuture;
 
 pub fn render(container: &web_sys::Element) {
     // Server sends cached state on connect. Single fallback request
@@ -203,10 +202,7 @@ fn scan_wifi() {
     }
 
     wasm_bindgen_futures::spawn_local(async {
-        let origin = dom::api_origin();
-        let url = format!("{}/api/wifi/scan", origin);
-
-        match fetch_json(&url).await {
+        match crate::link::get("/api/wifi/scan").await {
             Ok(text) => {
                 if let Some(list_el) = dom::get_el("wifi-networks") {
                     dom::clear(&list_el);
@@ -293,18 +289,6 @@ fn scan_wifi() {
             let _ = btn.remove_attribute("disabled");
         }
     });
-}
-
-async fn fetch_json(url: &str) -> Result<String, String> {
-    let window = dom::window();
-    let resp_val = JsFuture::from(window.fetch_with_str(url))
-        .await
-        .map_err(|e| format!("{:?}", e))?;
-    let resp: web_sys::Response = resp_val.unchecked_into();
-    let text_val = JsFuture::from(resp.text().map_err(|e| format!("{:?}", e))?)
-        .await
-        .map_err(|e| format!("{:?}", e))?;
-    text_val.as_string().ok_or_else(|| "not a string".into())
 }
 
 /// What to say about the password of the speaker's own WiFi.

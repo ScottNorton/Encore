@@ -42,14 +42,7 @@ pub fn render(container: &web_sys::Element) {
     let restart_btn = dom::el("button", "btn btn-primary", Some("Exit Safe Mode"));
     dom::on_click(&restart_btn, || {
         wasm_bindgen_futures::spawn_local(async {
-            let window = dom::window();
-            let origin = dom::api_origin();
-            let url = format!("{}/api/reboot", origin);
-            let opts = web_sys::RequestInit::new();
-            opts.set_method("POST");
-            if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
-                let _ = wasm_bindgen_futures::JsFuture::from(window.fetch_with_request(&req)).await;
-            }
+            let _ = crate::link::request("POST", "/api/reboot", None).await;
             if let Some(el) = dom::get_el("safe-mode-banner") {
                 dom::clear(&el);
                 let msg = dom::el("div", "card-title", Some("Restarting..."));

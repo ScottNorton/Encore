@@ -2,6 +2,8 @@
 
 use crate::components::modal::Modal;
 use crate::dom;
+use encore_common::app_link::Answer;
+use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -445,9 +447,9 @@ fn do_github_install(url: String, version: String) {
 
         set_progress(30);
 
-        let buffer = match resp.array_buffer() {
+        let buffer: js_sys::ArrayBuffer = match resp.array_buffer() {
             Ok(promise) => match JsFuture::from(promise).await {
-                Ok(buf) => buf,
+                Ok(buf) => buf.unchecked_into(),
                 Err(_) => {
                     show_upload_error("Failed to read download");
                     return;
@@ -479,75 +481,25 @@ fn do_github_install(url: String, version: String) {
         set_progress(50);
         set_upload_status("Uploading to device...");
 
-        // Upload to device via XHR with progress
-        let origin = crate::dom::api_origin();
-        let upload_url = format!("{}/api/update", origin);
-
-        let xhr = match web_sys::XmlHttpRequest::new() {
-            Ok(x) => x,
-            Err(_) => {
-                show_upload_error("Failed to create upload request");
-                return;
-            }
+        // The upload is the second half of the bar.
+        let size = buffer.byte_length() as f64;
+        let ver = version.clone();
+        let progress = move |sent: f64| {
+            set_progress(50 + (sent / size * 49.0) as u32);
+            set_upload_status(&format!(
+                "Uploading {} to device ({:.1} / {:.1} MB)...",
+                ver,
+                sent / (1024.0 * 1024.0),
+                size / (1024.0 * 1024.0),
+            ));
         };
-        if xhr.open_with_async("POST", &upload_url, true).is_err() {
-            show_upload_error("Failed to open connection");
-            return;
-        }
-
-        // Upload progress (50-99% of total bar)
-        if let Ok(upload_target) = xhr.upload() {
-            let ver = version.clone();
-            let onprogress = Closure::wrap(Box::new(move |e: web_sys::ProgressEvent| {
-                if e.length_computable() && e.total() > 0.0 {
-                    let upload_pct = (e.loaded() / e.total() * 49.0) as u32;
-                    set_progress(50 + upload_pct);
-                    set_upload_status(&format!(
-                        "Uploading {} to device ({:.1} / {:.1} MB)...",
-                        ver,
-                        e.loaded() / (1024.0 * 1024.0),
-                        e.total() / (1024.0 * 1024.0),
-                    ));
-                }
-            }) as Box<dyn FnMut(_)>);
-            upload_target
-                .add_event_listener_with_callback("progress", onprogress.as_ref().unchecked_ref())
-                .ok();
-            onprogress.forget();
-        }
-
-        let xhr2 = xhr.clone();
-        let ver_done = version.clone();
-        let onload = Closure::wrap(Box::new(move |_: web_sys::ProgressEvent| {
-            let status = xhr2.status().unwrap_or(0);
-            if (200..300).contains(&status) {
-                show_upload_success(&format!("{} installed", ver_done));
-            } else {
-                let text = xhr2.response_text().ok().flatten().unwrap_or_default();
-                let msg = if text.is_empty() {
-                    format!("Upload failed: HTTP {}", status)
-                } else {
-                    format!("Upload failed: {}", text)
-                };
-                show_upload_error(&msg);
-            }
-        }) as Box<dyn FnMut(_)>);
-        xhr.add_event_listener_with_callback("load", onload.as_ref().unchecked_ref())
-            .ok();
-        onload.forget();
-
-        let onerror = Closure::wrap(Box::new(|_: web_sys::ProgressEvent| {
-            show_upload_error("Upload to device failed: network error");
-        }) as Box<dyn FnMut(_)>);
-        xhr.add_event_listener_with_callback("error", onerror.as_ref().unchecked_ref())
-            .ok();
-        onerror.forget();
-
-        // Send the ArrayBuffer
-        let buf_obj: &js_sys::Object = buffer.unchecked_ref();
-        if xhr.send_with_opt_buffer_source(Some(buf_obj)).is_err() {
+        let parts = js_sys::Array::of1(&buffer);
+        let Ok(file) = web_sys::Blob::new_with_u8_array_sequence(&parts) else {
             show_upload_error("Failed to start upload");
-        }
+            return;
+        };
+        let result = crate::link::upload("/api/update", &file, progress).await;
+        show_upload_result(result, &format!("{} installed", version));
     });
 }
 
@@ -641,83 +593,30 @@ fn handle_file(file: web_sys::File) {
     });
 }
 
-/// Upload a local file to the device via XHR with real-time progress.
+/// Upload a local file to the device with real-time progress.
 fn start_upload(file: &web_sys::File, endpoint: &str, label: &str) {
     show_progress_ui();
 
-    let size_mb = file.size() / (1024.0 * 1024.0);
+    let size = file.size();
+    let size_mb = size / (1024.0 * 1024.0);
     set_upload_status(&format!("Uploading {} ({:.1} MB)...", label, size_mb));
 
-    let origin = crate::dom::api_origin();
-    let url = format!("{}{}", origin, endpoint);
-
-    let xhr = match web_sys::XmlHttpRequest::new() {
-        Ok(x) => x,
-        Err(_) => {
-            show_upload_error("Failed to create upload request");
-            return;
-        }
-    };
-    if xhr.open_with_async("POST", &url, true).is_err() {
-        show_upload_error("Failed to open connection");
-        return;
-    }
-
-    // Upload progress
-    if let Ok(upload_target) = xhr.upload() {
-        let label_p = label.to_string();
-        let onprogress = Closure::wrap(Box::new(move |e: web_sys::ProgressEvent| {
-            if e.length_computable() && e.total() > 0.0 {
-                let pct = (e.loaded() / e.total() * 100.0) as u32;
-                set_progress(pct.min(99)); // cap at 99% until server responds
-                set_upload_status(&format!(
-                    "Uploading {} ({:.1} / {:.1} MB)...",
-                    label_p,
-                    e.loaded() / (1024.0 * 1024.0),
-                    e.total() / (1024.0 * 1024.0),
-                ));
-            }
-        }) as Box<dyn FnMut(_)>);
-        upload_target
-            .add_event_listener_with_callback("progress", onprogress.as_ref().unchecked_ref())
-            .ok();
-        onprogress.forget();
-    }
-
-    // Load complete
-    let xhr2 = xhr.clone();
-    let label_done = label.to_string();
-    let onload = Closure::wrap(Box::new(move |_: web_sys::ProgressEvent| {
-        let status = xhr2.status().unwrap_or(0);
-        if (200..300).contains(&status) {
-            show_upload_success(&label_done);
-        } else {
-            let text = xhr2.response_text().ok().flatten().unwrap_or_default();
-            let msg = if text.is_empty() {
-                format!("Upload failed: HTTP {}", status)
-            } else {
-                format!("Upload failed: {}", text)
-            };
-            show_upload_error(&msg);
-        }
-    }) as Box<dyn FnMut(_)>);
-    xhr.add_event_listener_with_callback("load", onload.as_ref().unchecked_ref())
-        .ok();
-    onload.forget();
-
-    // Network error
-    let onerror = Closure::wrap(Box::new(|_: web_sys::ProgressEvent| {
-        show_upload_error("Upload failed: network error");
-    }) as Box<dyn FnMut(_)>);
-    xhr.add_event_listener_with_callback("error", onerror.as_ref().unchecked_ref())
-        .ok();
-    onerror.forget();
-
-    // Send file directly (browser streams from disk — no JS-side buffering)
-    let blob: &web_sys::Blob = file;
-    if xhr.send_with_opt_blob(Some(blob)).is_err() {
-        show_upload_error("Failed to start upload");
-    }
+    let (file, endpoint, label) = (file.clone(), endpoint.to_string(), label.to_string());
+    wasm_bindgen_futures::spawn_local(async move {
+        let label_p = label.clone();
+        let progress = move |sent: f64| {
+            let pct = (sent / size * 100.0) as u32;
+            set_progress(pct.min(99)); // cap at 99% until server responds
+            set_upload_status(&format!(
+                "Uploading {} ({:.1} / {:.1} MB)...",
+                label_p,
+                sent / (1024.0 * 1024.0),
+                size_mb,
+            ));
+        };
+        let result = crate::link::upload(&endpoint, &file, progress).await;
+        show_upload_result(result, &label);
+    });
 }
 
 // ── UI helpers ──────────────────────────────────────────────────────────────
@@ -758,7 +657,38 @@ fn set_upload_status(msg: &str) {
     }
 }
 
+fn show_upload_result(result: Result<Answer, String>, label: &str) {
+    match result {
+        Ok(answer) if answer.ok() => show_upload_success(label),
+        Ok(answer) if answer.body.is_empty() => {
+            show_upload_error(&format!("Upload failed: HTTP {}", answer.status))
+        }
+        Ok(answer) => show_upload_error(&format!("Upload failed: {}", answer.body)),
+        Err(e) => show_upload_error(&format!("Upload failed: {}", e)),
+    }
+}
+
+thread_local! {
+    /// What was just installed, and when. Set until the speaker has restarted with it.
+    static INSTALLED: RefCell<Option<(String, f64)>> = const { RefCell::new(None) };
+}
+
+/// The speaker has said how long it has been running. If that is less than the time since the
+/// upload, it has restarted.
+pub fn on_uptime(seconds: u64) {
+    let restarted = INSTALLED.with_borrow_mut(|i| {
+        i.take_if(|(_, at)| {
+            let since = (js_sys::Date::now() - *at) / 1000.0;
+            (seconds as f64) < since
+        })
+    });
+    if let Some((label, _)) = restarted {
+        set_upload_status(&format!("{label} \u{2014} the speaker is running again"));
+    }
+}
+
 fn show_upload_success(label: &str) {
+    INSTALLED.set(Some((label.to_string(), js_sys::Date::now())));
     set_progress(100);
     if let Some(fill) = dom::get_el("upload-fill") {
         dom::set_style(&fill, "background", "var(--green)");

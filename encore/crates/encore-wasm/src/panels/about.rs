@@ -69,7 +69,10 @@ Linux: chrome://settings/certificates \u{2192} Authorities \u{2192} Import",
     );
     dom::append(&tls_card, &tls_instr);
 
-    dom::append(container, &tls_card);
+    // Only a browser needs it. The app remembers the speaker's certificate by itself.
+    if !dom::has_tauri() {
+        dom::append(container, &tls_card);
+    }
 
     // Project info
     let proj_card = dom::create_div();

@@ -1,12 +1,14 @@
+mod speaker;
+
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::Serialize;
 use std::time::Duration;
+use tauri::Manager;
 
 #[derive(Debug, Serialize)]
 pub struct Speaker {
     pub name: String,
     pub host: String,
-    pub port: u16,
 }
 
 /// Discover speakers via mDNS (3s scan).
@@ -25,10 +27,10 @@ async fn discover_speakers() -> Result<Vec<Speaker>, String> {
                     }
                     match receiver.recv_timeout(deadline - now) {
                         Ok(ServiceEvent::ServiceResolved(info)) => {
-                            // Use resolved IP for reliable WebSocket connection
-                            // (.local hostnames may not resolve in WebView2)
+                            // Phones and WebView2 may not resolve .local names, so use an
+                            // address. The speaker only listens on IPv4.
                             let host = info
-                                .get_addresses()
+                                .get_addresses_v4()
                                 .iter()
                                 .next()
                                 .map(|a| a.to_string())
@@ -37,11 +39,7 @@ async fn discover_speakers() -> Result<Vec<Speaker>, String> {
                                 });
                             let name = info.get_hostname().trim_end_matches('.').to_string();
                             if !speakers.iter().any(|s: &Speaker| s.host == host) {
-                                speakers.push(Speaker {
-                                    name,
-                                    host,
-                                    port: info.get_port(),
-                                });
+                                speakers.push(Speaker { name, host });
                             }
                         }
                         Ok(_) => {}
@@ -59,7 +57,24 @@ async fn discover_speakers() -> Result<Vec<Speaker>, String> {
 }
 
 fn build_app() -> tauri::Builder<tauri::Wry> {
-    tauri::Builder::default().invoke_handler(tauri::generate_handler![discover_speakers])
+    tauri::Builder::default()
+        .setup(|app| {
+            let file = app.path().app_data_dir()?.join("speakers.json");
+            app.manage(speaker::Connections::new(file));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            discover_speakers,
+            speaker::speaker_open,
+            speaker::speaker_send,
+            speaker::speaker_close,
+            speaker::speaker_accept,
+            speaker::speaker_request,
+            speaker::speaker_picture,
+            speaker::speaker_upload_start,
+            speaker::speaker_upload_piece,
+            speaker::speaker_upload_finish,
+        ])
 }
 
 pub fn run() {

@@ -4,8 +4,11 @@
 //! ServerMsg, sends ClientMsg. Reconnects with exponential backoff
 //! on disconnect/error (1s → 2s → 4s → ... → 30s cap).
 
+use crate::link::socket::AppSocket;
+use crate::silence::{self, Silence};
+use encore_common::app_link::{LinkError, SocketEvent};
 use encore_common::protocol::{BtEvent, ClientMsg, ServerMsg};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{MessageEvent, WebSocket};
@@ -13,38 +16,141 @@ use web_sys::{MessageEvent, WebSocket};
 const RECONNECT_BASE_MS: i32 = 1_000;
 const RECONNECT_MAX_MS: i32 = 30_000;
 
+/// An open connection, by one of the two ways there are.
+enum Socket {
+    Browser(WebSocket),
+    App(AppSocket),
+}
+
+impl Socket {
+    fn close(self) {
+        match self {
+            Socket::Browser(ws) => {
+                ws.set_onopen(None);
+                ws.set_onmessage(None);
+                ws.set_onclose(None);
+                ws.set_onerror(None);
+                ws.close().ok();
+            }
+            Socket::App(socket) => socket.close(),
+        }
+    }
+}
+
 thread_local! {
-    static WS: RefCell<Option<WebSocket>> = const { RefCell::new(None) };
-    static STOPPED: RefCell<bool> = const { RefCell::new(false) };
+    static WS: RefCell<Option<Socket>> = const { RefCell::new(None) };
+    /// Counts calls to `connect` and `disconnect`. Whatever still belongs to an earlier one
+    /// has nothing to say any more.
+    static ROUND: Cell<u32> = const { Cell::new(0) };
+    /// Watches the connection of a browser. The app does that itself.
+    static SILENCE: RefCell<Option<Silence>> = const { RefCell::new(None) };
+    /// Counts the watches, so that an old one can tell that it is over.
+    static WATCH: Cell<u32> = const { Cell::new(0) };
+    /// The connection has worked since `connect` was called.
+    static HAS_WORKED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Connect to the firmware WebSocket.
 pub fn connect() {
-    STOPPED.with(|s| *s.borrow_mut() = false);
-    do_connect(RECONNECT_BASE_MS);
+    start(false);
+}
+
+/// Connect to a speaker the owner has just picked, so it may be one the app doesn't know.
+pub fn connect_to_chosen() {
+    start(true);
+}
+
+fn start(chosen: bool) {
+    disconnect();
+    HAS_WORKED.set(false);
+    crate::state::with_mut(|s| s.link_error = None);
+    do_connect(ROUND.get(), RECONNECT_BASE_MS, chosen);
 }
 
 /// Disconnect and stop auto-reconnect.
 pub fn disconnect() {
-    STOPPED.with(|s| *s.borrow_mut() = true);
-    WS.with(|w| {
-        if let Some(ws) = w.borrow_mut().take() {
-            ws.set_onclose(None);
-            ws.set_onerror(None);
-            ws.close().ok();
-        }
-    });
+    ROUND.set(ROUND.get() + 1);
+    if let Some(socket) = WS.take() {
+        socket.close();
+    }
 }
 
-fn do_connect(backoff_ms: i32) {
-    let window = crate::dom::window();
+/// Waits until the connection works, or can't without the owner's help.
+pub async fn connected_within(timeout_ms: i32) -> Result<(), LinkError> {
+    let mut elapsed = 0;
+    loop {
+        if crate::state::with(|s| s.connected) {
+            return Ok(());
+        }
+        if let Some(error) = crate::state::with_mut(|s| s.link_error.take()) {
+            return Err(error);
+        }
+        if elapsed >= timeout_ms {
+            return Err(LinkError::Unreachable {
+                detail: "no connection in time".into(),
+            });
+        }
+        crate::dom::sleep(100).await;
+        elapsed += 100;
+    }
+}
 
-    // In standalone mode, connect to the configured speaker host.
-    // Otherwise, derive from page origin (device-served mode).
-    let (host, protocol) = match crate::state::with(|s| s.speaker_host.clone()) {
-        Some(h) => (h, "ws"),
+fn do_connect(round: u32, backoff_ms: i32, chosen: bool) {
+    let speaker = crate::state::with(|s| s.speaker_host.clone());
+    match speaker {
+        Some(host) if crate::dom::has_tauri() => {
+            wasm_bindgen_futures::spawn_local(connect_through_app(round, host, backoff_ms, chosen));
+        }
+        speaker => connect_from_browser(round, speaker, backoff_ms),
+    }
+}
+
+/// The webview doesn't trust the speaker's certificate, so the app connects in its place.
+async fn connect_through_app(round: u32, host: String, backoff_ms: i32, chosen: bool) {
+    let on_event = move |event| {
+        if round != ROUND.get() {
+            return;
+        }
+        match event {
+            SocketEvent::Message(text) => receive(&text),
+            SocketEvent::Closed => closed(round),
+        }
+    };
+    let socket = AppSocket::open(&host, chosen, on_event).await;
+    if round != ROUND.get() {
+        if let Ok(socket) = socket {
+            socket.close();
+        }
+        return;
+    }
+    match socket {
+        Ok(socket) => {
+            WS.set(Some(Socket::App(socket)));
+            opened();
+        }
+        Err(e) if e.needs_owner() => {
+            web_sys::console::error_1(&format!("WS: {e}").into());
+            if HAS_WORKED.get() {
+                crate::pages::connect::leave_speaker(host, e);
+            } else {
+                crate::state::with_mut(|s| s.link_error = Some(e));
+            }
+        }
+        Err(e) => {
+            web_sys::console::error_1(&format!("WS: connect failed: {e:?}").into());
+            crate::app::set_connection_status(false);
+            schedule_reconnect(round, backoff_ms, chosen);
+        }
+    }
+}
+
+fn connect_from_browser(round: u32, speaker: Option<String>, backoff_ms: i32) {
+    // The speaker answers the home network over HTTPS only. The page's own address decides
+    // when the speaker served it, because its own Wi-Fi and USB may do without.
+    let (host, protocol) = match speaker {
+        Some(host) => (host, "wss"),
         None => {
-            let location = window.location();
+            let location = crate::dom::window().location();
             let h = location.host().unwrap_or_else(|_| "localhost".into());
             let p = if location.protocol().unwrap_or_default() == "https:" {
                 "wss"
@@ -61,45 +167,36 @@ fn do_connect(backoff_ms: i32) {
         Err(e) => {
             web_sys::console::error_1(&format!("WS: connect failed: {:?}", e).into());
             crate::app::set_connection_status(false);
-            schedule_reconnect(backoff_ms);
+            schedule_reconnect(round, backoff_ms, false);
             return;
         }
     };
 
-    // onopen
-    let onopen = Closure::wrap(Box::new(|_: JsValue| {
-        web_sys::console::log_1(&"WS: connected".into());
-        crate::app::set_connection_status(true);
-        // Request current config + network + audio state on connect, so pages
-        // populate even when the dashboard opens after the subsystems booted.
-        send_msg(&ClientMsg::RequestConfig);
-        send_msg(&ClientMsg::RequestNetworkState);
-        send_msg(&ClientMsg::RequestAudioState);
+    let onopen = Closure::wrap(Box::new(move |_: JsValue| {
+        opened();
+        SILENCE.set(Some(Silence::new(js_sys::Date::now())));
+        WATCH.set(WATCH.get() + 1);
+        watch(round, WATCH.get());
     }) as Box<dyn FnMut(JsValue)>);
     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
     onopen.forget();
 
     // onmessage — JSON text
     let onmessage = Closure::wrap(Box::new(|e: MessageEvent| {
-        if let Some(text) = e.data().as_string() {
-            match serde_json::from_str::<ServerMsg>(&text) {
-                Ok(msg) => dispatch(msg),
-                Err(err) => {
-                    web_sys::console::warn_1(&format!("WS: JSON parse error: {}", err).into());
-                }
+        SILENCE.with_borrow_mut(|silence| {
+            if let Some(silence) = silence {
+                silence.heard();
             }
+        });
+        if let Some(text) = e.data().as_string() {
+            receive(&text);
         }
     }) as Box<dyn FnMut(MessageEvent)>);
     ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
     onmessage.forget();
 
-    // onclose
-    let onclose = Closure::wrap(Box::new(move |_: JsValue| {
-        web_sys::console::log_1(&"WS: disconnected".into());
-        crate::app::set_connection_status(false);
-        WS.with(|w| w.borrow_mut().take());
-        schedule_reconnect(RECONNECT_BASE_MS);
-    }) as Box<dyn FnMut(JsValue)>);
+    let onclose =
+        Closure::wrap(Box::new(move |_: JsValue| closed(round)) as Box<dyn FnMut(JsValue)>);
     ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
     onclose.forget();
 
@@ -111,11 +208,67 @@ fn do_connect(backoff_ms: i32) {
     onerror.forget();
 
     // Store handle
-    WS.with(|w| *w.borrow_mut() = Some(ws));
+    WS.set(Some(Socket::Browser(ws)));
 }
 
-fn schedule_reconnect(delay_ms: i32) {
-    if STOPPED.with(|s| *s.borrow()) {
+/// Gives up a connection that has gone silent, and takes the usual way to a new one.
+fn watch(round: u32, number: u32) {
+    crate::dom::set_timeout(
+        move || {
+            if round != ROUND.get() || number != WATCH.get() {
+                return;
+            }
+            let is_dead = SILENCE.with_borrow_mut(|silence| {
+                silence
+                    .as_mut()
+                    .is_some_and(|silence| silence.is_dead(js_sys::Date::now()))
+            });
+            if !is_dead {
+                watch(round, number);
+                return;
+            }
+            web_sys::console::log_1(&"WS: the speaker has gone silent".into());
+            // Closing it properly would wait for an answer that never comes.
+            if let Some(socket) = WS.take() {
+                socket.close();
+            }
+            closed(round);
+        },
+        silence::EVERY,
+    );
+}
+
+fn opened() {
+    web_sys::console::log_1(&"WS: connected".into());
+    HAS_WORKED.set(true);
+    crate::app::set_connection_status(true);
+    // Request current config + network + audio state on connect, so pages
+    // populate even when the dashboard opens after the subsystems booted.
+    send_msg(&ClientMsg::RequestConfig);
+    send_msg(&ClientMsg::RequestNetworkState);
+    send_msg(&ClientMsg::RequestAudioState);
+    crate::ssh::refresh_warning();
+}
+
+fn receive(text: &str) {
+    match serde_json::from_str::<ServerMsg>(text) {
+        Ok(msg) => dispatch(msg),
+        Err(err) => {
+            web_sys::console::warn_1(&format!("WS: JSON parse error: {}", err).into());
+        }
+    }
+}
+
+fn closed(round: u32) {
+    web_sys::console::log_1(&"WS: disconnected".into());
+    crate::app::set_connection_status(false);
+    WATCH.set(WATCH.get() + 1);
+    WS.take();
+    schedule_reconnect(round, RECONNECT_BASE_MS, false);
+}
+
+fn schedule_reconnect(round: u32, delay_ms: i32, chosen: bool) {
+    if round != ROUND.get() {
         return;
     }
     let next_delay = (delay_ms * 2).min(RECONNECT_MAX_MS);
@@ -123,8 +276,8 @@ fn schedule_reconnect(delay_ms: i32) {
 
     crate::dom::set_timeout(
         move || {
-            if !STOPPED.with(|s| *s.borrow()) {
-                do_connect(next_delay);
+            if round == ROUND.get() {
+                do_connect(round, next_delay, chosen);
             }
         },
         delay_ms,
@@ -133,19 +286,19 @@ fn schedule_reconnect(delay_ms: i32) {
 
 /// Send a ClientMsg as JSON over the WebSocket.
 pub fn send_msg(msg: &ClientMsg) {
-    WS.with(|w| {
-        if let Some(ws) = w.borrow().as_ref() {
-            if ws.ready_state() == WebSocket::OPEN {
-                match serde_json::to_string(msg) {
-                    Ok(json) => {
-                        ws.send_with_str(&json).ok();
-                    }
-                    Err(e) => {
-                        web_sys::console::error_1(&format!("WS: serialize error: {}", e).into());
-                    }
-                }
-            }
+    let json = match serde_json::to_string(msg) {
+        Ok(json) => json,
+        Err(e) => {
+            web_sys::console::error_1(&format!("WS: serialize error: {}", e).into());
+            return;
         }
+    };
+    WS.with_borrow(|socket| match socket {
+        Some(Socket::Browser(ws)) if ws.ready_state() == WebSocket::OPEN => {
+            ws.send_with_str(&json).ok();
+        }
+        Some(Socket::App(socket)) => socket.send(json),
+        _ => {}
     });
 }
 
@@ -185,6 +338,7 @@ fn dispatch(msg: ServerMsg) {
     };
     match msg {
         ServerMsg::SystemStatus(snap) => {
+            crate::panels::update::on_uptime(snap.uptime_secs);
             crate::state::with_mut(|s| {
                 // Compute CPU% from delta for sparkline (accurate, not since-boot)
                 let cpu_pct = if s.prev_cores.len() == snap.cores.len() && !snap.cores.is_empty() {

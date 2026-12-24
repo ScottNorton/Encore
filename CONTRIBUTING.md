@@ -47,7 +47,6 @@ These rules exist because they've each soft-bricked a device at least once: the
 firmware failed to start properly and the speaker had to be recovered. No speaker
 has ever been permanently bricked.
 
-- **Never use `mksquashfs -all-root`** — destroys file ownership, breaks boot
 - **Never update MCU firmware unless you fully understand the protocol** — a
   bad I2C flash soft-bricks the touch ring, LED ring, and button subsystem
   until the MCU is reflashed over Spy-Bi-Wire/JTAG. See
@@ -70,7 +69,7 @@ has ever been permanently bricked.
 When filing a bug report, include:
 
 - What you were doing when the issue occurred
-- Device log output (`/lsync/encore/encore.log` or the web dashboard Logs tab)
+- Device log output (`/lsync/encore/encore.log`, or **Settings > System > Logs** in the dashboard)
 - Your network setup (WiFi, AP mode, USB RNDIS). USB RNDIS is a reliable
   WiFi-independent channel: plug a cable into the speaker's USB port and it
   comes up as a network adapter at 10.55.55.1, giving you SSH and the web

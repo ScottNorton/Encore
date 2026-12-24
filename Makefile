@@ -50,7 +50,6 @@ help:
 	@echo "  make test-spotify     Run the Spotify tests that need root (Linux)"
 	@echo "  make test-spotify-arm Run them on emulated 32-bit ARM (Linux)"
 	@echo "  make lint             rustfmt --check + clippy gate"
-	@echo "  make lint             Run clippy (deny warnings)"
 	@echo "  make lint-app         Clippy gate for the desktop app"
 	@echo "  make app              Build desktop app"
 	@echo "  make app-dev          Run desktop app in dev mode"
@@ -144,8 +143,9 @@ app-icons:
 	cd encore/crates/encore-app && cargo tauri icon ../../../branding/app-icon-dark.png
 
 app: app-dist app-icons
-	@# Clear WebView2 cache to prevent stale frontend content
-	-taskkill //F //IM msedgewebview2.exe 2>/dev/null; true
+	@# Clear WebView2 cache to prevent stale frontend content. Other programs use WebView2
+	@# too, so stop only the processes whose command line names Encore's data folder.
+	-powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$$_.Name -eq 'msedgewebview2.exe' -and \$$_.CommandLine -like '*\com.encore.speaker\*' } | ForEach-Object { Stop-Process -Id \$$_.ProcessId -Force }" 2>/dev/null; true
 	rm -rf "$(LOCALAPPDATA)/com.encore.speaker" 2>/dev/null; true
 	cd encore/crates/encore-app && cargo tauri build
 	@echo "=== Collecting desktop build outputs ==="

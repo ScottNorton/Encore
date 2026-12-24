@@ -59,13 +59,22 @@ pub struct Plug {
 pub struct Volume {
     /// From 0 to 100.
     pub level: watch::Receiver<u8>,
-    pub change: Arc<dyn Fn(u8) + Send + Sync>,
+    /// Changes it on this speaker,
+    pub here: Arc<dyn Fn(u8) + Send + Sync>,
+    /// and on the others of its group.
+    pub elsewhere: Arc<dyn Fn(u8) + Send + Sync>,
 }
 
 impl Volume {
-    /// Someone has changed it in the service's own app.
+    /// Someone has changed it, in the service's own app for example.
     pub fn set(&self, level: u8) {
-        (self.change)(level.min(100));
+        self.set_here(level);
+        (self.elsewhere)(level.min(100));
+    }
+
+    /// The same, but the rest of the group stays as it is.
+    pub fn set_here(&self, level: u8) {
+        (self.here)(level.min(100));
     }
 }
 
@@ -77,6 +86,7 @@ pub struct Show {
 }
 
 impl Show {
+    /// Once it is switched off, the dashboard says so instead.
     pub fn playing(&self, playing: Playing) {
         self.desk.show(self.seat, playing);
     }
@@ -140,10 +150,21 @@ impl Plug {
 }
 
 /// Makes sure that a service is silent once it has ended, even if it has panicked.
-struct Quiet {
+pub struct Quiet {
     sound: Arc<MixerSlot>,
     show: Show,
-    after: Playing,
+    /// What to show then.
+    pub after: Playing,
+}
+
+impl Quiet {
+    pub fn new(sound: &Arc<MixerSlot>, show: &Show, after: Playing) -> Quiet {
+        Quiet {
+            sound: sound.clone(),
+            show: show.clone(),
+            after,
+        }
+    }
 }
 
 impl Drop for Quiet {
@@ -164,18 +185,14 @@ impl<P: Plugin> Subsystem for Runner<P> {
         let card = self.plugin.card();
         loop {
             let on = *self.power.borrow_and_update();
-            let (state, first) = if on {
-                (SubsystemState::Running, Playing::default())
+            ctx.health.set_state(if on {
+                SubsystemState::Running
             } else {
-                (SubsystemState::Stopped, card.off())
-            };
-            ctx.health.set_state(state);
-            self.show.playing(first);
-            let mut quiet = Quiet {
-                sound: self.sound.clone(),
-                show: self.show.clone(),
-                after: card.broken(),
-            };
+                SubsystemState::Stopped
+            });
+            self.show.playing(card.starting());
+            let mut quiet = Quiet::new(&self.sound, &self.show, card.broken());
+
             let (tell, mut stop) = Stop::new();
             let (mut leaving, plugin) = (false, &mut self.plugin);
             let work = async {
@@ -194,18 +211,24 @@ impl<P: Plugin> Subsystem for Runner<P> {
                 }
                 let _ = tell.send(true);
             };
-            end?;
-            if !*tell.borrow() {
-                bail!("{} has ended by itself", card.name);
+            if !leaving {
+                end?;
+                if !*tell.borrow() {
+                    bail!("{} has ended by itself", card.name);
+                }
             }
-            quiet.after = if *self.power.borrow() {
-                Playing::default()
-            } else {
-                card.off()
-            };
+            // It may start again at once, with the speaker or because of its switch.
+            quiet.after = card.starting();
             if leaving {
                 return Ok(());
             }
+        }
+    }
+
+    /// Using its switch is a way to try again.
+    async fn second_chance(&mut self) {
+        if self.power.changed().await.is_err() {
+            std::future::pending().await
         }
     }
 }

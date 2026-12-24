@@ -79,7 +79,8 @@ impl Room {
         let (volume, level) = watch::channel(30);
         let volume_rx = Volume {
             level,
-            change: Arc::new(|_| {}),
+            here: Arc::new(|_| {}),
+            elsewhere: Arc::new(|_| {}),
         };
         let settings = file.0.clone();
         Room {
@@ -108,7 +109,7 @@ impl Room {
         news
     }
 
-    fn change(&self, id: &str, key: &str, value: Value) -> Result<(), String> {
+    fn change(&self, id: &str, key: &str, value: Value) -> Result<(), Refused> {
         let key = key.into();
         self.desk.change(id, Change { key, value })
     }
@@ -227,7 +228,7 @@ fn settings_are_checked_and_saved() {
         ("nobody", "loudness", quiet()),
         ("", "", quiet()),
     ] {
-        assert!(room.change(id, key, value).is_err());
+        assert_eq!(room.change(id, key, value), Err(Refused::Unknown));
     }
     assert!(room.news().is_empty());
 }
@@ -385,6 +386,62 @@ fn a_follower_leaves_the_music_to_its_leader() {
     }
     room.desk.asked_by_follower("dance");
     assert_eq!(orders(&mut stream), []);
+}
+
+#[test]
+fn nothing_that_was_spoken_is_passed_on_to_a_leader() {
+    let mut room = Room::with("spoken-group", || true);
+    let _stream = room.desk.join(&STREAM, MixerSlot::new());
+    let _phone = room.desk.join(&PHONE, MixerSlot::new());
+    room.following.send(true).unwrap();
+    room.desk.order(None, Order::Next, Asker::HomeAssistant);
+    room.desk
+        .order(Some("phone"), Order::Next, Asker::HomeAssistant);
+    room.desk.press(Asker::HomeAssistant);
+    assert!(
+        room.group.try_recv().is_err(),
+        "nobody knows what plays there"
+    );
+    room.desk.press(Asker::Person);
+    assert!(room.group.try_recv().is_ok());
+}
+
+#[test]
+fn a_position_that_is_repeated_is_no_jump() {
+    let mut room = Room::new("repeat");
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    let mut nameless = plays("Phone");
+    nameless.track.as_mut().unwrap().duration_ms = 0;
+    phone.show.playing(nameless.clone());
+    room.news();
+    room.desk.now().seats[0].since -= Duration::from_secs(5);
+    phone.show.playing(nameless);
+    assert!(room.news().is_empty(), "nobody knows how long it is");
+}
+
+#[test]
+fn what_is_switched_off_has_nothing_more_to_say() {
+    let mut room = Room::new("off-at-once");
+    let stream = room.desk.join(&STREAM, MixerSlot::new());
+    stream.show.playing(plays("Tune"));
+    room.news();
+    room.change("stream", Change::POWER, Value::Switch(false))
+        .unwrap();
+    let said = |news: Vec<ServerMsg>| {
+        let playing = news.into_iter().find_map(|m| match m {
+            ServerMsg::Playing { playing, .. } => Some(*playing),
+            _ => None,
+        });
+        playing.map(|p| p.prompt.title)
+    };
+    assert_eq!(said(room.news()).as_deref(), Some("Stream is off"));
+    // It takes a moment to end.
+    stream.show.playing(plays("Tune"));
+    assert_eq!(said(room.news()), None);
+    room.change("stream", Change::POWER, Value::Switch(true))
+        .unwrap();
+    stream.show.playing(plays("Tune"));
+    assert_eq!(said(room.news()).as_deref(), Some(""));
 }
 
 #[test]

@@ -48,10 +48,6 @@ impl Playback {
         self.active && self.status == Status::Playing
     }
 
-    pub fn track(&self) -> Option<&Track> {
-        self.item.as_ref().filter(|_| self.active)
-    }
-
     /// `now` is the wall clock in milliseconds, the same one Soloist uses.
     pub fn status(&self, now: f64) -> Playing {
         let mut playing = Playing::default();
@@ -125,11 +121,6 @@ impl Playback {
         }
         effect.changed |= before != self.is_playing();
         effect
-    }
-
-    /// Soloist is gone, and with it everything that was known.
-    pub fn reset(&mut self) {
-        *self = Playback::default();
     }
 
     fn set_active(&mut self, active: bool, effect: &mut Effect) {
@@ -283,16 +274,10 @@ impl Volume {
         }
     }
 
-    pub fn speaker(&self) -> u8 {
-        self.speaker
-    }
-
     /// Someone changed the speaker's volume, on the ring, the dashboard or elsewhere.
-    pub fn speaker_changed(&mut self, level: u8) -> bool {
-        let new = level != self.speaker;
+    pub fn speaker_changed(&mut self, level: u8) {
+        self.pending |= level != self.speaker;
         self.speaker = level;
-        self.pending |= new;
-        new
     }
 
     /// Spotify has to be told again, for example after it was restarted.
@@ -393,7 +378,7 @@ mod tests {
             r#"{"type":"track_changed","item":{"uri":"spotify:track:2","entity_type":"track","decorations":{"identity":{"name":"Next"}}}}"#,
         ));
         assert!(e.new_item && e.changed);
-        assert_eq!(p.track().unwrap().title, "Next");
+        assert_eq!(p.status(THEN).track.unwrap().title, "Next");
     }
 
     #[test]
@@ -424,7 +409,7 @@ mod tests {
             p.apply(event(r#"{"type":"device_changed","is_active":false}"#))
                 .changed
         );
-        assert!(p.track().is_none() && !p.is_playing());
+        assert!(p.status(THEN).track.is_none() && !p.is_playing());
     }
 
     #[test]
@@ -452,7 +437,7 @@ mod tests {
         let odd = SNAPSHOT.replace("https://i.scdn.co/image/large", "javascript:alert(1)");
         let mut p = Playback::default();
         p.apply(event(&odd));
-        assert_eq!(p.track().unwrap().cover, "");
+        assert_eq!(p.status(THEN).track.unwrap().cover, "");
     }
 
     #[test]
@@ -474,8 +459,6 @@ mod tests {
         p.apply(event(r#"{"type":"playback_state","is_active":true}"#));
         let s = p.status(f64::NAN);
         assert!(s.track.is_none() && s.position_ms == 0);
-        p.reset();
-        assert!(!p.is_signed_in());
     }
 
     fn at(ms: u64) -> Duration {
@@ -498,15 +481,15 @@ mod tests {
         v.speaker_changed(55);
         assert_eq!(v.due(at(1_100)), None, "not too often");
         assert_eq!(v.due(at(1_250)), Some(55));
-        assert_eq!(v.speaker(), 55);
     }
 
     #[test]
     fn the_slider_moves_the_ring_without_an_echo() {
         let mut v = Volume::new(30);
         assert_eq!(v.spotify_reported(60, at(0)), Some(60));
-        assert!(!v.speaker_changed(60), "the speaker following isn't news");
-        assert_eq!(v.due(at(5_000)), None);
+        v.speaker_changed(60);
+        assert_eq!(v.due(at(5_000)), None, "the speaker following isn't news");
+
         assert_eq!(v.spotify_reported(60, at(5_000)), None);
         assert_eq!(
             v.spotify_reported(0, at(6_000)),

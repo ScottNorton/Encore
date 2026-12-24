@@ -25,6 +25,22 @@ const TICK: Duration = Duration::from_millis(100);
 /// The dashboards move the time on by themselves. Only a bigger difference is a jump.
 const DRIFT_MS: u32 = 1500;
 
+/// Why a setting wasn't changed, in words for people.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Unknown,
+    NotSaved,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refused::Unknown => "This speaker doesn't know that setting",
+            Refused::NotSaved => "The speaker couldn't save that. The log may say why",
+        })
+    }
+}
+
 /// Who wants something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asker {
@@ -74,13 +90,10 @@ impl Seat {
     /// What it is doing at this moment.
     fn playing(&self) -> Playing {
         let mut playing = self.playing.clone();
-        if let Some(track) = playing.track.as_ref().filter(|_| playing.is_playing) {
+        // Where nobody knows how long it is, the dashboard doesn't show a time either.
+        let end = playing.track.as_ref().map_or(0, |t| t.duration_ms);
+        if playing.is_playing && end > 0 {
             let passed = self.since.elapsed().as_millis() as u32;
-            let end = if track.duration_ms > 0 {
-                track.duration_ms
-            } else {
-                u32::MAX
-            };
             playing.position_ms = playing.position_ms.saturating_add(passed).min(end);
         }
         playing
@@ -174,11 +187,7 @@ impl Desk {
             orders: tx,
             version: String::new(),
             fixed: (!card.power.at_once).then_some(is_on),
-            playing: if is_on {
-                Playing::default()
-            } else {
-                card.off()
-            },
+            playing: if is_on { card.starting() } else { card.off() },
             since: Instant::now(),
         });
         now.turns.join(card.manners);
@@ -212,16 +221,14 @@ impl Desk {
         self.tell(&ServerMsg::Services(now.services.clone()));
         for i in 0..now.seats.len() {
             let (seat, on) = (&now.seats[i], now.services[i].on);
-            if seat.fixed == Some(false) {
-                let card = seat.card;
-                let playing = if on {
-                    card.after_restart(on)
-                } else {
-                    card.off()
-                };
-                self.take_note(now, i, playing);
-            }
+            let instead = match (seat.fixed, on) {
+                (None | Some(false), false) => seat.card.off(),
+                (Some(false), true) => seat.card.after_restart(),
+                (None | Some(true), _) => continue,
+            };
+            self.take_note(now, i, instead);
         }
+
         self.check_front(now);
     }
 
@@ -234,7 +241,15 @@ impl Desk {
     }
 
     pub(super) fn show(&self, i: usize, playing: Playing) {
-        self.take_note(&mut self.now(), i, playing);
+        let mut now = self.now();
+        // It may take a few seconds to end, but whoever has switched it off is done with it.
+        let is_off = now.seats[i].fixed.is_none() && !now.services[i].on;
+        let playing = if is_off {
+            now.seats[i].card.off()
+        } else {
+            playing
+        };
+        self.take_note(&mut now, i, playing);
     }
 
     fn take_note(&self, now: &mut Now, i: usize, playing: Playing) {
@@ -262,7 +277,8 @@ impl Desk {
     pub(super) fn show_version(&self, i: usize, version: &str) {
         let mut now = self.now();
         now.seats[i].version = version.into();
-        self.update(&mut now, &self.file.read());
+        now.services[i].version = version.into();
+        self.tell(&ServerMsg::Services(now.services.clone()));
     }
 
     /// Everything a dashboard needs to know when it connects.
@@ -280,14 +296,14 @@ impl Desk {
         all.filter_map(Result::ok).collect()
     }
 
-    /// Changes a setting of a service and saves it. The error is meant for people.
-    pub fn change(&self, id: &str, change: Change) -> Result<(), String> {
+    /// Changes a setting of a service and saves it.
+    pub fn change(&self, id: &str, change: Change) -> Result<(), Refused> {
         let card = self.now().seats.iter().map(|s| s.card).find(|c| c.id == id);
         let carry_out = card.and_then(|card| card.accept(change));
-        let carry_out = carry_out.ok_or("This speaker doesn't know that setting")?;
-        self.file.change(carry_out).map(|_| ()).map_err(|e| {
+        let carry_out = carry_out.ok_or(Refused::Unknown)?;
+        self.file.change(carry_out).map_err(|e| {
             warn!("{id}: a setting couldn't be saved: {e:#}");
-            "The speaker couldn't save that".to_string()
+            Refused::NotSaved
         })
     }
 
@@ -304,7 +320,7 @@ impl Desk {
         };
         match to.filter(|to| *to < now.seats.len()) {
             Some(to) => self.give(&mut now, to, order, from),
-            None => warn!("There is no service {service:?} for {order:?}"),
+            None => warn!("There is no such service for {order:?}"),
         }
     }
 
@@ -346,9 +362,16 @@ impl Desk {
         let Some(word) = word.filter(|_| *self.following.borrow()) else {
             return false;
         };
-        // An order that came from a follower has already been passed on once.
-        if from != Asker::Follower {
-            let _ = self.group.try_send(GroupCmd::AskLeader(word));
+        match from {
+            // It has already been passed on once.
+            Asker::Follower => {}
+            // Nobody here knows whether what plays over there may be controlled by voice.
+            Asker::HomeAssistant if (self.spoken)() => {
+                info!("Ignored a command that was spoken, because another speaker leads");
+            }
+            Asker::HomeAssistant | Asker::Person => {
+                let _ = self.group.try_send(GroupCmd::AskLeader(word));
+            }
         }
         true
     }
@@ -360,7 +383,7 @@ impl Desk {
         match meant {
             Some(order) => self.order(None, order, Asker::Follower),
             None if word == PRESS => self.press(Asker::Follower),
-            None => warn!("Another speaker asks for {word:?}, which this one doesn't know"),
+            None => warn!("Another speaker asks for something that this one doesn't know"),
         }
     }
 

@@ -1,7 +1,7 @@
 //! The settings file, and everyone who has to know when it changes.
 
 use super::lock;
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use encore_common::config::EncoreConfigFile;
 use std::path::PathBuf;
@@ -31,15 +31,44 @@ impl SettingsFile {
     }
 
     /// Changes something, saves it, and tells everyone.
-    pub fn change(&self, how: impl FnOnce(&mut EncoreConfigFile)) -> Result<EncoreConfigFile> {
+    ///
+    /// This refuses if there is a file that can't be read, for example after a typo, because
+    /// everything else in it would be lost.
+    pub fn change(&self, how: impl FnOnce(&mut EncoreConfigFile)) -> Result<()> {
+        self.save(|old| {
+            let mut config = old.context("the settings can't be read")?;
+            how(&mut config);
+            Ok(config)
+        })
+    }
+
+    /// The same for what has to be saved in any case. If the old settings can't be read, this
+    /// starts over with the defaults.
+    pub fn replace(&self, how: impl FnOnce(&mut EncoreConfigFile)) -> Result<()> {
+        self.save(|old| {
+            let mut config = old.unwrap_or_default();
+            how(&mut config);
+            Ok(config)
+        })
+    }
+
+    fn save(
+        &self,
+        make: impl FnOnce(Result<EncoreConfigFile>) -> Result<EncoreConfigFile>,
+    ) -> Result<()> {
         let _one_at_a_time = lock(&self.changing);
-        let mut config = self.read();
-        how(&mut config);
+        let config = make(EncoreConfigFile::load(&self.path))?;
         config.save(&self.path)?;
         for tell in lock(&self.listeners).iter() {
             tell(&config);
         }
-        Ok(config)
+        Ok(())
+    }
+
+    /// Removes the file, with everything in it.
+    pub fn erase(&self) {
+        let _one_at_a_time = lock(&self.changing);
+        let _ = std::fs::remove_file(&self.path);
     }
 
     /// Calls `tell` whenever the settings are saved, whether they are different or not.
@@ -106,6 +135,20 @@ pub mod tests {
             *file.0.follow(|c| c.device.name.clone()).borrow(),
             "Kitchen"
         );
+    }
+
+    #[test]
+    fn a_damaged_file_only_makes_way_for_something_important() {
+        let file = Scratch::new("damaged");
+        std::fs::write(&file.0.path, "name = [").unwrap();
+        assert!(file.0.change(|c| c.spotify.enabled = false).is_err());
+        assert_eq!(std::fs::read_to_string(&file.0.path).unwrap(), "name = [");
+        file.0
+            .replace(|c| c.device.name = "Kitchen".into())
+            .unwrap();
+        assert_eq!(file.0.read().device.name, "Kitchen");
+        file.0.erase();
+        assert_eq!(file.0.read().device.name, "Encore");
     }
 
     #[test]

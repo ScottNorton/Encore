@@ -1,7 +1,7 @@
 //! Subsystem lifecycle manager.
 //!
 //! Runs each subsystem in a supervised task with automatic restart (up to
-//! MAX_RESTARTS), crash logging, debug mode (hold/trace), and health
+//! MAX_RESTARTS, then only if it asks for a second chance), crash logging, debug mode (hold/trace), and health
 //! telemetry broadcast.
 
 use crate::debugger::{DebugModes, CRASH_LOG};
@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info, warn};
 
 const MAX_RESTARTS: u8 = 3;
-const RESTART_DELAY: Duration = Duration::from_secs(1);
+const RESTART_DELAY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct SubsystemManager {
@@ -148,7 +148,12 @@ impl SubsystemManager {
                         name, max
                     );
                     health_clone.set_state(SubsystemState::Degraded);
-                    break;
+                    let mut shutdown = shutdown_tx.subscribe();
+                    tokio::select! {
+                        _ = subsystem.second_chance() => restarts = 0,
+                        _ = shutdown.recv() => break,
+                    }
+                    continue;
                 }
 
                 warn!("[{}] restarting in {:?}...", name, RESTART_DELAY);
@@ -221,5 +226,60 @@ impl SubsystemManager {
     /// Get a handle to debug mode settings.
     pub fn debug_modes(&self) -> Arc<DebugModes> {
         self.debug_modes.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Broken {
+        runs: Arc<AtomicU32>,
+        again: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Subsystem for Broken {
+        fn name(&self) -> &'static str {
+            "broken"
+        }
+
+        async fn run(&mut self, _: SubsystemContext) -> anyhow::Result<()> {
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("always")
+        }
+
+        async fn second_chance(&mut self) {
+            self.again.notified().await
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_crashes_wait_for_a_second_chance() {
+        let broken = Broken::default();
+        let (runs, again) = (broken.runs.clone(), broken.again.clone());
+        let mut manager = SubsystemManager::new();
+        let health = manager.start(Box::new(broken));
+        let has_given_up = || async {
+            let degraded = SubsystemState::Degraded as u8;
+            while health.state.load(Ordering::Relaxed) != degraded {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            runs.swap(0, Ordering::Relaxed)
+        };
+        assert_eq!(has_given_up().await, u32::from(MAX_RESTARTS));
+        tokio::time::sleep(RESTART_DELAY * 4).await;
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+
+        again.notify_one();
+        while runs.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        has_given_up().await;
+        let ended = tokio::time::timeout(Duration::from_secs(2), manager.shutdown());
+        ended.await.expect("it can be shut down while it waits");
     }
 }

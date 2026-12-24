@@ -194,11 +194,19 @@ impl Spotify {
         work: impl Future<Output = T>,
     ) -> Result<T, Break> {
         tokio::pin!(work);
+        let settings = self.links.settings.borrow().clone();
         loop {
             let request = tokio::select! {
                 done = &mut work => return Ok(done),
                 _ = stop.wait() => return Err(Break::Stop),
-                Ok(()) = self.links.settings.changed() => return Err(Break::Again),
+                Ok(()) = self.links.settings.changed() => {
+                    let new = self.links.settings.borrow_and_update();
+                    if new.need_restart_from(&settings) {
+                        return Err(Break::Again);
+                    }
+                    continue;
+                }
+
                 Some(request) = self.links.setup.recv() => request,
                 Some(order) = self.plug.orders.recv() => match order {
                     Order::Retry => return Err(Break::Again),
@@ -647,10 +655,13 @@ impl Spotify {
                     }
                 }
                 Ok(()) = self.links.settings.changed() => {
-                    restart = self.links.settings.borrow_and_update().need_restart_from(settings);
-                    if !restart {
+                                        let new = self.links.settings.borrow_and_update().clone();
+                    restart = new.need_restart_from(settings);
+                    // A new name has to wait for the restart, but hiding doesn't.
+                    if !restart || new.hidden {
                         self.announce(session.door);
                     }
+
                 }
                 Ok(()) = self.plug.volume.level.changed() => {
                     let level = *self.plug.volume.level.borrow_and_update();

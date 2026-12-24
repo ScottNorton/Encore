@@ -103,20 +103,26 @@ impl Card {
         self.say("is off", self.about, vec![turn_on])
     }
 
-    /// What to show when its switch was used, but nothing has changed yet.
-    pub fn after_restart(&self, on: bool) -> Playing {
-        let how = if on { "is almost on" } else { "is almost off" };
-        self.say(
-            how,
-            "Restart the speaker to finish. You find that in the settings, under System.",
-            vec![],
-        )
+    /// What to show when it was switched on, but only starts with the speaker.
+    pub fn after_restart(&self) -> Playing {
+        let text = "Restart the speaker to finish. You find that in the settings, under System.";
+        self.say("is almost on", text, vec![])
+    }
+
+    /// What to show until it has something to say itself.
+    pub fn starting(&self) -> Playing {
+        self.say("is starting", "This only takes a moment.", vec![])
     }
 
     /// What to show after it has ended by itself.
     pub fn broken(&self) -> Playing {
-        let text = "It ran into a problem and starts again in a moment. If it doesn't, the log may say why.";
-        self.say("has stopped", text, vec![])
+        let what_helps = if self.power.at_once {
+            "switch it off and on again on the Services page"
+        } else {
+            "restart the speaker"
+        };
+        let text = "It ran into a problem and starts again in a moment. If it stays like this,";
+        self.say("has stopped", &format!("{text} {what_helps}."), vec![])
     }
 
     fn say(&self, how: &str, text: &str, buttons: Vec<Button>) -> Playing {

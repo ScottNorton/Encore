@@ -668,7 +668,6 @@ mod tests {
         let cfg = EncoreConfigFile::default();
         assert_eq!(cfg.device.name, "Encore");
         assert_eq!(cfg.audio.tts_duck_percent, 80);
-        assert_eq!(cfg.audio.tts_duck_percent, 80);
         assert_eq!(cfg.audio.volume_ring_step, 2);
         assert!(cfg.spotify.enabled);
         assert_eq!(cfg.spotify.loudness(), "auto");

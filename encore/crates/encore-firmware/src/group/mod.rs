@@ -16,6 +16,8 @@ pub mod wire;
 
 use crate::audio::mixer::MixerSlot;
 use crate::plugin::desk::Desk;
+use crate::plugin::settings::SettingsFile;
+use crate::plugin::Volume;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
 use clock::ClockSync;
@@ -48,8 +50,8 @@ pub enum GroupCmd {
     SetEnabled(bool),
     /// Request immediate status broadcast.
     RequestStatus,
-    /// Set volume for the whole group (from touch ring or web UI).
-    SetVolume(u8),
+    /// The volume has changed here, so the others in the group follow.
+    ShareVolume(u8),
     /// Pass on what someone wants while the leader decides what plays, in the
     /// words of `Desk::asked_by_follower`.
     AskLeader(&'static str),
@@ -169,8 +171,8 @@ pub struct GroupSubsystem {
     bootstrap_peers: Vec<String>,
     /// Party mode: accept streams from any group.
     party_mode: bool,
-    /// Master volume level (for group status reporting).
-    volume: u8,
+    /// One volume for the whole group.
+    volume: Volume,
 
     /// Mixer slot for network audio (follower writes, mixer reads).
     network_slot: Arc<MixerSlot>,
@@ -186,12 +188,10 @@ pub struct GroupSubsystem {
     /// nobody who is slow to look can hold up the group.
     following_tx: Option<tokio::sync::watch::Sender<bool>>,
 
-    /// Volume set channel: sends u8 volume level for group volume sync.
-    volume_set_tx: Option<mpsc::Sender<u8>>,
-
     /// WebSocket broadcast for status updates.
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
 
+    settings: Arc<SettingsFile>,
     /// Carries out what the followers ask for.
     desk: Option<Arc<Desk>>,
 
@@ -213,6 +213,9 @@ pub struct GroupSubsystem {
 
 impl GroupSubsystem {
     pub fn new(
+        settings: Arc<SettingsFile>,
+        volume: Volume,
+
         peer_id: String,
         device_name: String,
         group_name: String,
@@ -226,6 +229,7 @@ impl GroupSubsystem {
         party_mode: bool,
     ) -> Self {
         Self {
+            settings,
             peer_id,
             device_name,
             group_name,
@@ -240,13 +244,14 @@ impl GroupSubsystem {
             enabled,
             bootstrap_peers,
             party_mode,
-            volume: 0,
+            volume,
+
             network_slot,
             network_tap,
             tap_active,
             cmd_rx,
             following_tx: None,
-            volume_set_tx: None,
+
             ws_tx: None,
             desk: None,
             discovery_rx: None,
@@ -274,11 +279,6 @@ impl GroupSubsystem {
     /// Set WebSocket broadcast channel.
     pub fn set_ws_tx(&mut self, tx: tokio::sync::broadcast::Sender<String>) {
         self.ws_tx = Some(tx);
-    }
-
-    /// Set volume sender for group volume sync.
-    pub fn set_volume_tx(&mut self, tx: mpsc::Sender<u8>) {
-        self.volume_set_tx = Some(tx);
     }
 
     /// Set who carries out what the followers ask for.
@@ -376,7 +376,7 @@ impl GroupSubsystem {
                 ChannelAssignment::Right => "right".into(),
             },
             party_mode: self.party_mode,
-            volume: self.volume,
+            volume: *self.volume.level.borrow(),
             coordinator_id,
             zone_name,
         };
@@ -391,11 +391,7 @@ impl GroupSubsystem {
     /// Reuses the existing `group.enabled` flag — false means "a human turned
     /// group mode off", which the startup gate and the auto-connect guards honor.
     fn persist_enabled(&self, enabled: bool) {
-        let config_path = std::path::Path::new("/lsync/encore/config.toml");
-        if let Ok(mut cfg) = encore_common::config::EncoreConfigFile::load(config_path) {
-            cfg.group.enabled = enabled;
-            let _ = cfg.save(config_path);
-        }
+        let _ = self.settings.change(|c| c.group.enabled = enabled);
     }
 
     /// Compute the desired Spotify-zone advertise state and send it only when it
@@ -1185,15 +1181,14 @@ impl Subsystem for GroupSubsystem {
                                     // Anti-loop: don't apply if we originated this
                                     if originator != self.peer_id {
                                         info!("Group: volume sync from {}: {}", originator, master_volume);
-                                        if let Some(ref tx) = self.volume_set_tx {
-                                            let _ = tx.try_send(master_volume);
-                                        }
+                                                                                self.volume.set_here(master_volume);
+
                                     }
                                 }
                                 GroupPacket::PlayPause { source: _, action } => {
                                     // Only the leader handles play/pause from followers
                                     if role == GroupRole::Leader {
-                                        info!("Group: play/pause from follower {}: {}", peer_id, action);
+                                        info!("Group: play/pause from follower {peer_id}: {action:?}");
                                         if let Some(desk) = &self.desk {
                                             desk.asked_by_follower(&action);
                                         }
@@ -1330,12 +1325,7 @@ impl Subsystem for GroupSubsystem {
                                 release_leadership_at = Some(Instant::now() + LEADERSHIP_RELEASE_GRACE);
                             }
                         }
-                        GroupCmd::SetVolume(vol) => {
-                            self.volume = vol;
-                            // Apply locally
-                            if let Some(ref tx) = self.volume_set_tx {
-                                let _ = tx.try_send(vol);
-                            }
+                                                GroupCmd::ShareVolume(vol) => {
                             // Broadcast to all peers (with originator for anti-loop)
                             let sync_pkt = GroupPacket::VolumeSync {
                                 master_volume: vol,
@@ -1378,12 +1368,8 @@ impl Subsystem for GroupSubsystem {
                         GroupCmd::SetPartyMode(enabled) => {
                             info!("Group: SetPartyMode({})", enabled);
                             self.party_mode = enabled;
-                            // Save to config
-                            let config_path = std::path::Path::new("/lsync/encore/config.toml");
-                            if let Ok(mut cfg) = encore_common::config::EncoreConfigFile::load(config_path) {
-                                cfg.group.party_mode = enabled;
-                                let _ = cfg.save(config_path);
-                            }
+                                                        let _ = self.settings.change(|c| c.group.party_mode = enabled);
+
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetMeshEnabled(enabled) => {

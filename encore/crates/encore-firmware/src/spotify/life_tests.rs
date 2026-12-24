@@ -140,7 +140,8 @@ impl House {
             following_rx,
             Volume {
                 level,
-                change: Arc::new(move |v| wanted.lock().unwrap().push(v)),
+                here: Arc::new(move |v| wanted.lock().unwrap().push(v)),
+                elsewhere: Arc::new(|_| {}),
             },
             || false,
         );

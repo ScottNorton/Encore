@@ -10,6 +10,7 @@ pub mod mdns;
 pub mod ntp;
 pub mod wpa;
 
+use crate::plugin::settings::SettingsFile;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
 use encore_common::protocol::{NetworkState, ServerMsg, SubsystemState, WifiConnectResult};
@@ -98,6 +99,8 @@ fn is_connected(state: &NetState) -> bool {
 }
 
 pub struct NetworkSubsystem {
+    /// Keeps the Wi-Fi password.
+    settings: Arc<SettingsFile>,
     ws_tx: Option<broadcast::Sender<String>>,
     cmd_rx: Option<mpsc::Receiver<NetworkCmd>>,
     /// Shared flag so the web server knows if AP is active (for captive portal).
@@ -121,12 +124,14 @@ pub struct NetworkSubsystem {
 
 impl NetworkSubsystem {
     pub fn new(
+        settings: Arc<SettingsFile>,
         ws_tx: Option<broadcast::Sender<String>>,
         cmd_rx: Option<mpsc::Receiver<NetworkCmd>>,
         ap_active: Arc<AtomicBool>,
         mdns_services: Vec<mdns::MdnsService>,
     ) -> Self {
         Self {
+            settings,
             ws_tx,
             cmd_rx,
             ap_active,
@@ -440,13 +445,15 @@ impl Subsystem for NetworkSubsystem {
                 ssid_clone
             );
             let wc = wifi_connecting.clone();
+            let settings = self.settings.clone();
             let ws = self.ws_tx.clone();
             let ap = self.ap_active.clone();
             let cache = self.wifi_result_cache.clone();
             let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
             tokio::task::spawn_blocking(move || {
                 wc.store(true, Ordering::Relaxed);
-                let result = connect_wifi_blocking(&ssid_clone, &pw_clone, &hn_clone, ap_wanted);
+                let result =
+                    connect_wifi_blocking(&settings, &ssid_clone, &pw_clone, &hn_clone, ap_wanted);
                 wc.store(false, Ordering::Relaxed);
                 // Update AP flag and cache result (like user-initiated path)
                 ap.store(ap::is_ap_running(), Ordering::Relaxed);
@@ -618,10 +625,11 @@ impl Subsystem for NetworkSubsystem {
                                     let hn_c = dhcp_name(&self.hostname);
                                     warn!("Network: WiFi not connected, retrying (next retry in {}s)", wifi_retry_ticks as u32 * 5);
                                     let wc = wifi_connecting.clone();
+                                    let settings = self.settings.clone();
                                     let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
                                     tokio::task::spawn_blocking(move || {
                                         wc.store(true, Ordering::Relaxed);
-                                        let r = connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted);
+                                        let r = connect_wifi_blocking(&settings, &ssid_c, &pw_c, &hn_c, ap_wanted);
                                         wc.store(false, Ordering::Relaxed);
                                         r
                                     });
@@ -840,10 +848,11 @@ impl Subsystem for NetworkSubsystem {
                                     let hn_c = dhcp_name(&self.hostname);
                                     warn!("Network: WiFi recovery retry (next retry in {}s)", wifi_retry_ticks as u32 * 5);
                                     let wc = wifi_connecting.clone();
+                                    let settings = self.settings.clone();
                                     let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
                                     tokio::task::spawn_blocking(move || {
                                         wc.store(true, Ordering::Relaxed);
-                                        let r = connect_wifi_blocking(&ssid_c, &pw_c, &hn_c, ap_wanted);
+                                        let r = connect_wifi_blocking(&settings, &ssid_c, &pw_c, &hn_c, ap_wanted);
                                         wc.store(false, Ordering::Relaxed);
                                         r
                                     });
@@ -927,10 +936,11 @@ impl Subsystem for NetworkSubsystem {
                             let hn = dhcp_name(&self.hostname);
                             let cache = self.wifi_result_cache.clone();
                             let wc = wifi_connecting.clone();
+                            let settings = self.settings.clone();
                             let ap_wanted = explicit_ap_demand.load(Ordering::Relaxed);
                             tokio::task::spawn_blocking(move || {
                                 wc.store(true, Ordering::Relaxed);
-                                let result = connect_wifi_user(&ssid, &password, &hn, ap_wanted);
+                                let result = connect_wifi_user(&settings, &ssid, &password, &hn, ap_wanted);
                                 wc.store(false, Ordering::Relaxed);
                                 // Update ap_active flag (AP may have been restarted on STA band, or left running on failure)
                                 ap_active.store(ap::is_ap_running(), Ordering::Relaxed);
@@ -1192,25 +1202,28 @@ fn reconcile_ap(ssid: &str, sta_freq: u32, want_ap: bool, wpa: &WpaClient) -> (b
 /// scan/association) → STA connect → DHCP → reconcile the AP to demand. On any
 /// failure the AP is restored so the device stays reachable.
 fn connect_wifi_blocking(
+    settings: &SettingsFile,
     ssid: &str,
     password: &str,
     dhcp_hostname: &str,
     ap_wanted: bool,
 ) -> WifiConnectResult {
-    connect_wifi_inner(ssid, password, dhcp_hostname, false, ap_wanted)
+    connect_wifi_inner(settings, ssid, password, dhcp_hostname, false, ap_wanted)
 }
 
 /// User-initiated WiFi connection with pre-connect scan gate.
 fn connect_wifi_user(
+    settings: &SettingsFile,
     ssid: &str,
     password: &str,
     dhcp_hostname: &str,
     ap_wanted: bool,
 ) -> WifiConnectResult {
-    connect_wifi_inner(ssid, password, dhcp_hostname, true, ap_wanted)
+    connect_wifi_inner(settings, ssid, password, dhcp_hostname, true, ap_wanted)
 }
 
 fn connect_wifi_inner(
+    settings: &SettingsFile,
     ssid: &str,
     password: &str,
     dhcp_hostname: &str,
@@ -1420,12 +1433,11 @@ fn connect_wifi_inner(
     // can fail or panic, and credential persistence is critical. This is the
     // primary persistence mechanism: wpa_supplicant's save_config is broken on
     // this platform (Android socket FD mechanism).
-    let config_path = std::path::Path::new(CONFIG_PATH);
-    let mut file_cfg =
-        encore_common::config::EncoreConfigFile::load(config_path).unwrap_or_default();
-    file_cfg.network.wifi_ssid = Some(ssid.to_string());
-    file_cfg.network.wifi_password = Some(password.to_string());
-    match file_cfg.save(config_path) {
+    let saved = settings.replace(|c| {
+        c.network.wifi_ssid = Some(ssid.to_string());
+        c.network.wifi_password = Some(password.to_string());
+    });
+    match saved {
         Ok(()) => {
             // Flush to NAND — yaffs2 may buffer writes
             let _ = std::process::Command::new("sync").status();

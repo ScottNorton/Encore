@@ -49,15 +49,13 @@ pub enum News {
     },
 }
 
-/// Spawn the AVCTP accept loop. `news` carries what the controller has to say;
-/// `cur_vol` is read to answer volume notifications;
-/// `session_fd` exposes the active socket as a shared owning handle so the
+/// Spawn the AVCTP accept loop. `news` carries what the controller has to say,
+/// and `cur_vol` is read to answer volume notifications. `session_fd` exposes the active socket as a shared owning handle so the
 /// subsystem can send transport keys / volume notifications. It holds an
 /// `Arc<OwnedFd>` (not a raw int) so a writer that has cloned it keeps the
 /// descriptor alive — the session can't close it out from under an in-flight
 /// write, and the SEQPACKET socket keeps concurrent writes atomic.
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_avctp(
     listener: OwnedFd,
     news: mpsc::UnboundedSender<News>,

@@ -252,16 +252,15 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         };
+        let group_tx_vol = group_cmd_tx.clone();
         let volume = plugin::Volume {
             level: volume_rx,
-            change: {
-                let (here, group_tx) = (change_volume_here.clone(), group_cmd_tx.clone());
-                Arc::new(move |level| {
-                    here(level);
-                    let _ = group_tx.try_send(group::GroupCmd::SetVolume(level));
-                })
-            },
+            here: Arc::new(change_volume_here),
+            elsewhere: Arc::new(move |level| {
+                let _ = group_tx_vol.try_send(group::GroupCmd::ShareVolume(level));
+            }),
         };
+
         let (following_tx, following_rx) = tokio::sync::watch::channel(false);
         let desk = Desk::open(
             settings.clone(),
@@ -424,11 +423,7 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Resolve group peer_id early (before mDNS starts advertising) ──
         let group_peer_id = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            cfg.group.peer_id.clone().unwrap_or_else(|| {
+            settings.read().group.peer_id.unwrap_or_else(|| {
                 let id = format!(
                     "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
                     rand_u32(),
@@ -437,9 +432,7 @@ async fn main() -> anyhow::Result<()> {
                     rand_u16(),
                     rand_u48()
                 );
-                let mut save_cfg = cfg;
-                save_cfg.group.peer_id = Some(id.clone());
-                let _ = save_cfg.save(std::path::Path::new("/lsync/encore/config.toml"));
+                let _ = settings.change(|c| c.group.peer_id = Some(id.clone()));
                 id
             })
         };
@@ -496,6 +489,7 @@ async fn main() -> anyhow::Result<()> {
         });
 
         let mut net_sub = network::NetworkSubsystem::new(
+            settings.clone(),
             Some(ws_tx.clone()),
             Some(network_cmd_rx),
             ap_active.clone(),
@@ -530,6 +524,8 @@ async fn main() -> anyhow::Result<()> {
             tokio::sync::watch::channel(spotify::Settings::from(&settings.read()));
         let to = spotify_settings_tx.clone();
         settings.on_change(move |config| spotify::publish_settings(&to, config));
+        // Once more, in case something was saved between looking and listening.
+        spotify::publish_settings(&spotify_settings_tx, &settings.read());
 
         // ── Group (multi-speaker sync) ──
         // Mesh signal: group → BT (advertised name + coordinator-only
@@ -549,6 +545,8 @@ async fn main() -> anyhow::Result<()> {
             };
 
             let mut group_sub = group::GroupSubsystem::new(
+                settings.clone(),
+                volume.clone(),
                 group_peer_id.clone(),
                 cfg.device.name.clone(),
                 cfg.group.group_name.clone(),
@@ -564,14 +562,7 @@ async fn main() -> anyhow::Result<()> {
             group_sub.set_ws_tx(ws_tx.clone());
             group_sub.set_desk(desk.clone());
             group_sub.set_discovery_rx(group_discovery_rx);
-            // The volume of the whole group, which must not go back to the group.
-            let (vol_sync_tx, mut vol_sync_rx) = mpsc::channel::<u8>(8);
-            group_sub.set_volume_tx(vol_sync_tx);
-            tokio::spawn(async move {
-                while let Some(level) = vol_sync_rx.recv().await {
-                    change_volume_here(level);
-                }
-            });
+
             group_sub.set_following_tx(following_tx);
             // BT mesh: the group tells the BT subsystem the mesh name to advertise.
             group_sub.set_bt_name_tx(bt_name_tx);
@@ -744,7 +735,7 @@ async fn main() -> anyhow::Result<()> {
                     while let Some(msg) = ha_rx.recv().await {
                         use encore_common::protocol::ClientMsg;
                         match msg {
-                            ClientMsg::SetMasterVolume(level) => volume_ha.set(level),
+                            ClientMsg::SetMasterVolume(level) => volume_ha.set_here(level),
                             ClientMsg::SetLed(anim) => {
                                 if let Some(ref tx) = led_tx_ha {
                                     let _ = tx.try_send(led::LedCmd::Animate(anim));
@@ -759,9 +750,8 @@ async fn main() -> anyhow::Result<()> {
                             ClientMsg::SetGroupEnabled(enabled) => {
                                 let _ = group_tx_ha.try_send(group::GroupCmd::SetEnabled(enabled));
                             }
-                            ClientMsg::SetGroupVolume(vol) => {
-                                let _ = group_tx_ha.try_send(group::GroupCmd::SetVolume(vol));
-                            }
+                            ClientMsg::SetGroupVolume(level) => volume_ha.set(level),
+
                             _ => {}
                         }
                     }
@@ -859,7 +849,10 @@ async fn main() -> anyhow::Result<()> {
 
                 while let Some(msg) = client_rx.recv().await {
                     match msg {
-                        ClientMsg::SetMasterVolume(level) => volume.set(level),
+                        ClientMsg::SetMasterVolume(level) | ClientMsg::SetGroupVolume(level) => {
+                            volume.set(level)
+                        }
+
                         ClientMsg::SetLed(anim) => {
                             if let Some(ref tx) = led_tx_clone {
                                 let _ = tx.try_send(led::LedCmd::Animate(anim));
@@ -868,7 +861,7 @@ async fn main() -> anyhow::Result<()> {
                         ClientMsg::SaveConfig(config) => {
                             let vol_step = config.volume_ring_step;
                             let device_name = config.device_name.clone();
-                            let saved = settings.change(|file| *file = config.to_file_merge(file));
+                            let saved = settings.replace(|file| *file = config.to_file_merge(file));
                             if let Err(e) = saved {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
@@ -886,7 +879,6 @@ async fn main() -> anyhow::Result<()> {
                             broadcast_config(&ws_tx_route);
                         }
                         ClientMsg::Order { service, order } => {
-                            info!("ClientMsg: {order:?} for {service:?}");
                             desk.order(service.as_deref(), order, Asker::Person);
                         }
                         ClientMsg::BluetoothControl(action) => {
@@ -1114,9 +1106,7 @@ async fn main() -> anyhow::Result<()> {
                         ClientMsg::SetGroupName(name) => {
                             let _ = group_tx.try_send(group::GroupCmd::SetGroupName(name));
                         }
-                        ClientMsg::SetGroupVolume(vol) => {
-                            let _ = group_tx.try_send(group::GroupCmd::SetVolume(vol));
-                        }
+
                         ClientMsg::SetPartyMode(enabled) => {
                             let _ = group_tx.try_send(group::GroupCmd::SetPartyMode(enabled));
                         }

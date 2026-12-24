@@ -112,8 +112,8 @@ listed below.
 - **It checks everything that comes over the network**, and refuses what it doesn't understand. There
   is no login on the home network, so assume that anyone can send anything.
 - **It doesn't log what people listen to.**
-- **It keeps to its memory.** The speaker has about 250 MB for everything. Limit every buffer that
-  someone else fills.
+- **It limits its memory.** The speaker has 512 MB for everything. Limit every buffer
+  that someone else fills.
 - **It can fail.** After an error or a panic it goes silent and is started again, three times at
   most. The other services don't notice.
 

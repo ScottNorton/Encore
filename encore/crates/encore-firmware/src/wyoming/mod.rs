@@ -7,7 +7,7 @@
 //! TTS responses play via MixerSlot.
 //!
 //! The port is open only while voice is on and a Home Assistant address is set,
-//! and only that address may connect. See [`publish_access`].
+//! and only that address may connect. Saving the settings opens or closes it at once.
 
 pub mod protocol;
 
@@ -73,18 +73,6 @@ const HANDSHAKE_TIMEOUT: Duration = if cfg!(test) {
 /// Least time between log lines about refused connections.
 #[cfg(target_os = "linux")]
 const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Tell the subsystem who may connect, after `[wyoming]` settings are saved.
-/// `None` closes the port. Saving without changing the answer does nothing, so
-/// it doesn't interrupt a voice session.
-#[cfg(target_os = "linux")]
-pub fn publish_access(
-    tx: &watch::Sender<Option<Ipv4Addr>>,
-    config: &encore_common::config::WyomingConfig,
-) {
-    let access = config.allowed_client();
-    tx.send_if_modified(|current| std::mem::replace(current, access) != access);
-}
 
 /// When someone last talked to the assistant on this speaker.
 static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -917,22 +905,5 @@ mod tests {
         client.run_satellite().await;
         client.send("audio-start", json!({ "rate": 1 })).await;
         assert!(client.next().await.is_none());
-    }
-
-    #[test]
-    fn saving_unchanged_settings_does_not_interrupt_voice() {
-        let mut config = encore_common::config::WyomingConfig {
-            enabled: true,
-            allowed_ip: Some("192.168.1.10".into()),
-            ..Default::default()
-        };
-        let (tx, mut rx) = watch::channel(config.allowed_client());
-        publish_access(&tx, &config);
-        assert!(!rx.has_changed().unwrap());
-
-        config.enabled = false;
-        publish_access(&tx, &config);
-        assert!(rx.has_changed().unwrap());
-        assert_eq!(*rx.borrow_and_update(), None);
     }
 }

@@ -3,6 +3,7 @@
 //! Read-only system metrics from /proc. Config management via TOML.
 //! These endpoints work independently of inter-subsystem channels.
 
+use crate::plugin::desk::Refused;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -143,7 +144,7 @@ pub async fn config_save_handler(
     State(state): State<Arc<super::AppState>>,
     Json(mut config): Json<EncoreConfigFile>,
 ) -> (StatusCode, Json<Value>) {
-    let saved = state.services.settings.change(|existing| {
+    let saved = state.services.settings.replace(|existing| {
         // Absent keeps the stored address, as for the secrets below. Blank clears it.
         let allowed_ip = &mut config.wyoming.allowed_ip;
         *allowed_ip = allowed_ip.take().or(existing.wyoming.allowed_ip.take());
@@ -699,7 +700,8 @@ pub async fn factory_reset_handler(
     // would otherwise save it again.
     let _ = forget_spotify(&state).await;
     let _ = std::fs::remove_dir_all(crate::spotify::FOLDER);
-    let _ = std::fs::remove_file("/lsync/encore/config.toml");
+    state.services.settings.erase();
+
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");
     let _ = Command::new("sync").output();
 
@@ -725,9 +727,13 @@ pub async fn service_change_handler(
     let desk = state.services.desk.clone();
     // Writing to flash takes a moment.
     let changed = tokio::task::spawn_blocking(move || desk.change(&id, change)).await;
-    match changed.unwrap_or_else(|e| Err(e.to_string())) {
-        Ok(()) => answer(Ok(())),
-        Err(why) => refusal(StatusCode::BAD_REQUEST, &why),
+    match changed {
+        Ok(Ok(())) => answer(Ok(())),
+        Ok(Err(refused @ Refused::Unknown)) => {
+            refusal(StatusCode::BAD_REQUEST, &refused.to_string())
+        }
+        Ok(Err(refused @ Refused::NotSaved)) => answer(Err(refused.to_string())),
+        Err(e) => answer(Err(e.to_string())),
     }
 }
 

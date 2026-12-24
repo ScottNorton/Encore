@@ -223,7 +223,7 @@ impl Subsystem for LedSubsystem {
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (+{})", self.volume, steps);
                             }
@@ -238,7 +238,7 @@ impl Subsystem for LedSubsystem {
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (-{})", self.volume, steps);
                             }

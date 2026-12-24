@@ -432,11 +432,15 @@ from `/dev/mtd1` and creates MTD sub-partitions in userspace.
 | SHM region 1 | 0x12000000 | 214 MB | Galois SHM driver — AMP/fusion IPC |
 | SHM region 2 | 0x1F600000 | 9 MB | Galois SHM driver — AMP/fusion IPC |
 
-Linux sees **248 MB** (MemTotal: 253952 kB). The SHM regions (214 + 9 = 223 MB) are reserved
-for Marvell's AMP framework and IPC with the **ZSP media co-processor** (Xtensa-based, MMIO
+How much memory Linux sees isn't the same in every measurement. One reading showed **248 MB**
+(MemTotal: 253952 kB), as if all of the SHM regions (214 + 9 = 223 MB) were held back. Another
+speaker reports **451 MB** (MemTotal: 462308 kB), so that one doesn't hold all of it back. We don't
+know yet whether speakers differ. Check yours with `grep MemTotal /proc/meminfo`.
+
+The SHM regions are meant for Marvell's AMP framework and IPC with the **ZSP media co-processor** (Xtensa-based, MMIO
 0xF7C00000). The ZSP handles video decode/post-processing on Berlin media players via ICC
 (Inter-CPU Communication) message queues through shared memory. On the Invoke (no display),
-the ZSP is almost certainly idle — the SHM is reserved but wasted. The stock `ampservice`
+the ZSP is almost certainly idle, so any memory held back for it is wasted. The stock `ampservice`
 process (438 MB VSIZE) maps these regions. The 6.1 kernel does not need them and can reclaim
 the full 512 MB. 
 

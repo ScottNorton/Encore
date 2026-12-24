@@ -12,8 +12,8 @@ the effort to port Linux 6.1 LTS to the Marvell BG2CDP (88DE3006) SoC.
 
 **What we gain:**
 - Modern kernel security (ASLR, stack protector, seccomp)
-- Working iptables/nftables (stock kernel is too old for Encore's firewall needs)
-- conntrack support (currently unavailable — stock lacks the module)
+- nftables, and the `conntrack` match for iptables (the stock kernel lacks that module, so Encore's
+  firewall uses the older `state` match, which works)
 - kexec support (enables kernel self-updates without reflashing)
 - Modern driver framework (DT-based, upstream I2C/GPIO/WDT drivers)
 - SMP with HOTPLUG_CPU (stock has SMP but no hotplug — blocks kexec)
@@ -220,8 +220,9 @@ Physical Address    Size        Description
 0x12000000          0x0D600000  SHM region 1 (214 MB) — Marvell inter-processor shared memory
 0x1F600000          0x00900000  SHM region 2 (9 MB) — Marvell inter-processor shared memory
 
-Linux sees 248 MB (MemTotal: 253952 kB). The remaining ~223 MB is consumed by the
-two SHM regions (214 + 9 MB) reserved by the Galois SHM driver for AMP/fusion IPC.
+One reading showed Linux with 248 MB (MemTotal: 253952 kB), as if the two SHM regions
+(214 + 9 MB, Galois SHM driver, AMP/fusion IPC) were held back completely. Another speaker
+reports 451 MB (MemTotal: 462308 kB). It is not known yet whether speakers differ.
 The 6.1 kernel does not use SHM and can reclaim this memory.
 
 MMIO Regions (from /proc/iomem):

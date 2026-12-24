@@ -265,6 +265,5 @@ The MTU is fixed at 400 bytes in the gadget configuration so each frame is a sin
 
 ## Important Rules
 
-1. **Never use `mksquashfs -all-root`** — it destroys file ownership and breaks boot
-2. **Always extract rootfs as root** in WSL to preserve UIDs/GIDs
-3. **The rootfs must fit in 84.8MB** — the NAND partition maximum
+1. **The rootfs must fit in 84.8MB** — the NAND partition maximum. The build stops if it doesn't.
+2. **Everything in the image belongs to root.** The build script passes `-all-root` to `mksquashfs` on purpose, so it doesn't matter which user runs the build.

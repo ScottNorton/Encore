@@ -14,9 +14,9 @@ mount -o remount,size=512M /tmp
 # tmpfs /tmp tmpfs rw,nosuid,nodev,size=512M 0 0
 ```
 
-### "mksquashfs -all-root" breaks boot
+### Is `mksquashfs -all-root` safe?
 
-**Never** use the `-all-root` flag with mksquashfs. It sets all file UIDs/GIDs to 0, which breaks system services that depend on specific ownership. The build script uses plain `mksquashfs` without this flag.
+Yes. Older versions of this page warned against it, but the build script uses it on purpose. It makes root the owner of every file, so the image is the same no matter which user builds it. Images built this way start normally.
 
 ### Rootfs too large
 

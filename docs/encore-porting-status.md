@@ -54,7 +54,7 @@ Encore hooks in at `mount_partition.sh`, replacing Podium and all downstream dae
 
 1. **WiFi module loading** — `wpa_supplicant_setup.sh` loads `mlan.ko` + `sd8xxx.ko`. Still required as shell (kernel module loading can't be done from userspace Rust without `init_module` syscall, which isn't worth the complexity).
 2. **AP mode** — `start_ap.sh` configures hostapd + dnsmasq. Could be ported to Rust but low priority since it works.
-3. **Firewall** — `iptables` binary is missing on device. Encore's `network/firewall.rs` exists but can't apply rules without it.
+3. **Firewall** — done. `iptables` is part of the stock rootfs, and `network/firewall.rs` sets the rules at startup: incoming connections only from the local network. The kernel has no `conntrack` module, so Encore uses the older `state` module.
 
 ---
 
@@ -276,7 +276,7 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 | `dnsmasq` | DNS/DHCP for AP mode | `start_ap.sh` | Not worth it |
 | `arecord` | Mic capture (16kHz S16_LE) | Encore `wyoming/` | :white_check_mark: Yes — direct PCM ioctls like `pcm.rs` |
 | `ifconfig` | Get interface IP | Encore `network/mod.rs` | :white_check_mark: Yes — parse `/proc/net/fib_trie` or netlink |
-| `iptables` | Firewall rules | `S01firewall` | :large_orange_diamond: Missing on device; needs cross-compile or netlink |
+| `iptables` | Firewall rules | `S01firewall` | Not needed — the stock binary (`/usr/sbin/iptables`) works |
 | `insmod` | Load kernel modules | Boot scripts | No — need `init_module` syscall |
 | `i2c_mute` | Boot-time I2C mute | `S00audiomute` | :white_check_mark: Static C binary (9.5 KB), runs before Encore starts |
 | `amixer` | ALSA mixer control | Removed | :white_check_mark: Already replaced by `alsa_ctl.rs` |
@@ -309,6 +309,8 @@ These are stock binaries that Encore (or the boot chain) still depends on.
 | Firewall | `iptables` | :red_circle: Missing | `network/firewall.rs` exists but can't run |
 | mDNS (Spotify discovery) | `mdnsd` (stock) + librespot | :white_check_mark: | librespot handles mDNS |
 | DNS resolution fix | `auto_wifi_firewall.sh` | :red_circle: Shell | Writes gateway IP to `/etc/resolv.conf` |
+
+**Correction to the table**: the firewall is not missing. `iptables` comes with the stock rootfs, and Encore's rules have been checked on a real speaker.
 
 ### USB RNDIS network gadget — :white_check_mark: Working (verified on hardware 2026-06-17)
 
@@ -474,7 +476,6 @@ Output in `vendor/ghidra_output/`.
 **High priority** (functionality gaps):
 1. `arecord` replacement — Direct PCM capture ioctls for Wyoming mic input
 2. `ifconfig` replacement — Parse procfs for IP detection
-3. iptables cross-compile — Or use Rust netfilter crate for firewall
 
 **Medium priority** (improvements):
 5. DSP mic mute command — Add `[0x09, 0/1]` for privacy button (protocol decoded)

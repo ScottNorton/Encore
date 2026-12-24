@@ -118,13 +118,14 @@ The GitHub Actions workflows use the same Makefile targets:
 ### CI (`ci.yml`)
 
 Runs on pull requests to `main`, every Monday at 06:00 UTC, and on manual dispatch
-(Actions tab → CI → Run workflow). Direct pushes do not trigger it. Jobs:
+(Actions tab → CI → Run workflow). A push or a merge into `main` does **not** start it. To check
+`main` itself after a merge, start it by hand. Jobs:
 
 | Job | What it runs | Purpose |
 |-----|-------------|---------|
 | **Test** | `make test`, then `make lint` | Unit tests (host-only), rustfmt and clippy |
 | **Desktop app** | `make lint-app`, with a placeholder `build/app-dist` | Proves the Tauri app still compiles, clippy-clean |
-| **Build ARM binary** | `wasm-pack build` → `cargo zigbuild --release` → `llvm-strip` | Verify ARM binary compiles, upload as artifact |
+| **Build ARM binary** | `make encore` | Verify ARM binary compiles, upload as artifact |
 | **Build firmware image** | Downloads stock image → `build_firmware.sh` | Proves the combined image builds; nothing is uploaded |
 | **Verify** | `make verify VERIFY_ARGS=--history` | Credential leak + line ending checks |
 | **Dependency audit** | `cargo audit` | Fails on known RUSTSEC vulnerabilities; reviewed exceptions are in `encore/.cargo/audit.toml` |

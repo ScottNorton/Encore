@@ -100,10 +100,12 @@ Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at start
 
 The firewall (`S01firewall` + Encore's `network/firewall.rs`) implements:
 - **Outbound**: ALLOW ALL — needed for Spotify CDN, MQTT broker, NTP
-- **Inbound**: DROP by default, ACCEPT from LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+- **Inbound**: DROP by default, ACCEPT from LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x, 169.254.x.x) and for replies to connections the speaker opened
 - **DHCP and mDNS**: Always allowed (Spotify Connect discovery)
 
-**Note**: The `iptables` binary is missing from the stock rootfs. Firewall rules in `S01firewall` and Encore's `firewall.rs` silently fail if iptables is not present. The device still benefits from having no listening services on non-LAN ports, but active packet filtering is not enforced without iptables.
+`iptables` is part of the stock rootfs, and the rules have been checked on a real speaker. The stock kernel has no `conntrack` module, so Encore uses the older `state` module to let replies in. If one of the LAN rules can't be set, Encore leaves inbound traffic open instead of locking you out, and writes a warning to the log.
+
+The firewall only keeps out connections from outside your network. Every device on your own network can reach the dashboard.
 
 ## REST API
 

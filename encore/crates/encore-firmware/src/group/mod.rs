@@ -15,30 +15,40 @@ pub mod tsf;
 pub mod wire;
 
 use crate::audio::mixer::MixerSlot;
+use crate::plugin::desk::{Asker, Desk};
+use crate::plugin::settings::SettingsFile;
+use crate::plugin::Volume;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
 use clock::ClockSync;
 use discovery::PeerTable;
-use election::{ElectionAction, ElectionState};
+use election::{ElectionAction, ElectionState, Zone};
 use encore_common::protocol::SubsystemState;
 use follower::JitterBuffer;
 use peer::{PeerEvent, PeerManager};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use wire::{ChannelAssignment, GossipEntry, GroupPacket};
+
+/// The source of a `PlayPause` that Home Assistant has asked for. Anything else is a person.
+const HOME_ASSISTANT: &str = "home-assistant";
 
 /// Commands sent to the GroupSubsystem from other subsystems.
 #[derive(Debug)]
 pub enum GroupCmd {
+    /// Somebody wants to pair a new phone, but another speaker of the group takes those.
+    WaitForPhone,
     /// A local audio source started producing audio.
     LocalAudioStarted { source: String },
     /// A local audio source stopped producing audio.
     LocalAudioStopped { source: String },
+    /// Something plays here that isn't meant for the group, or has stopped.
+    PlaysAlone(bool),
     /// Update channel assignment from web UI.
     SetChannel(ChannelAssignment),
     /// Update group name from web UI.
@@ -47,15 +57,13 @@ pub enum GroupCmd {
     SetEnabled(bool),
     /// Request immediate status broadcast.
     RequestStatus,
-    /// Set volume for the whole group (from touch ring or web UI).
-    SetVolume(u8),
-    /// Play/pause control (propagated from follower → leader).
-    PlayPause { action: String },
+    /// The volume has changed here, so the others in the group follow.
+    ShareVolume(u8),
+    /// Pass on what someone wants while the leader decides what plays, in the
+    /// words of `Desk::asked_by_follower`.
+    AskLeader(&'static str, Asker),
     /// Toggle party mode (accept streams from any group).
     SetPartyMode(bool),
-    /// Toggle Bluetooth mesh mode at runtime (advertise the group name; only the
-    /// coordinator stays discoverable). Applied live and re-broadcast to BT.
-    SetMeshEnabled(bool),
 }
 
 /// Guard a freshly-elected leader waits before activating its audio tap, so a
@@ -107,6 +115,9 @@ pub enum GroupRole {
     /// This speaker is receiving audio from the leader.
     Follower,
 }
+
+/// What a speaker says to the one that takes new phones for the group, in place of a button.
+const WAIT_FOR_PHONE: &str = "pair";
 
 /// Group → Bluetooth advertising signal.
 pub struct BtMeshSignal {
@@ -167,8 +178,8 @@ pub struct GroupSubsystem {
     bootstrap_peers: Vec<String>,
     /// Party mode: accept streams from any group.
     party_mode: bool,
-    /// Master volume level (for group status reporting).
-    volume: u8,
+    /// One volume for the whole group.
+    volume: Volume,
 
     /// Mixer slot for network audio (follower writes, mixer reads).
     network_slot: Arc<MixerSlot>,
@@ -180,38 +191,36 @@ pub struct GroupSubsystem {
     /// Command channel from other subsystems.
     cmd_rx: mpsc::Receiver<GroupCmd>,
 
-    /// Suspend channels for audio sources (true = suspend, false = resume).
-    /// watch, so signalling the follower edge never blocks the group loop on a
-    /// source that isn't currently draining its receiver.
-    suspend_txs: Vec<tokio::sync::watch::Sender<bool>>,
-
-    /// Volume set channel: sends u8 volume level for group volume sync.
-    volume_set_tx: Option<mpsc::Sender<u8>>,
+    /// `true` while another speaker decides what plays here. A watch, so that
+    /// nobody who is slow to look can hold up the group.
+    following_tx: Option<watch::Sender<bool>>,
 
     /// WebSocket broadcast for status updates.
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
 
-    /// Spotify command channel for play/pause routing from followers.
-    spotify_cmd_tx: Option<mpsc::Sender<encore_common::protocol::SpotifyAction>>,
+    settings: Arc<SettingsFile>,
+    /// Carries out what the followers ask for.
+    desk: Option<Arc<Desk>>,
 
     /// mDNS discovery channel: receives discovered group peers.
     discovery_rx: Option<mpsc::Receiver<discovery::DiscoveryEvent>>,
 
-    /// Spotify-zone advertise signal: (advertise, zone_name). Forwarded by main.rs
-    /// to the network subsystem's mDNS responder. Kept as a plain tuple so this
-    /// (host-compilable) module never references the cfg(linux) `network` types.
-    zone_tx: Option<mpsc::Sender<(bool, String)>>,
+    /// How this speaker shows up in the Spotify apps.
+    zone: watch::Sender<Zone>,
 
     /// Tells the BT subsystem the mesh name: `Some(group_name)` when grouped and
     /// mesh is on (so the group looks like one BT device), `None` to revert to
     /// the speaker's own name.
     bt_name_tx: Option<mpsc::Sender<BtMeshSignal>>,
-    /// Whether Bluetooth mesh mode is on.
-    mesh_enabled: bool,
+    bt_cmd_tx: Option<mpsc::Sender<encore_common::protocol::BtAction>>,
+    /// Whether the group looks like one Bluetooth device.
+    mesh: watch::Receiver<bool>,
 }
 
 impl GroupSubsystem {
     pub fn new(
+        settings: Arc<SettingsFile>,
+        volume: Volume,
         peer_id: String,
         device_name: String,
         group_name: String,
@@ -225,6 +234,8 @@ impl GroupSubsystem {
         party_mode: bool,
     ) -> Self {
         Self {
+            mesh: settings.follow(|c| c.bluetooth.mesh_enabled),
+            settings,
             peer_id,
             device_name,
             group_name,
@@ -239,19 +250,18 @@ impl GroupSubsystem {
             enabled,
             bootstrap_peers,
             party_mode,
-            volume: 0,
+            volume,
             network_slot,
             network_tap,
             tap_active,
             cmd_rx,
-            suspend_txs: Vec::new(),
-            volume_set_tx: None,
+            following_tx: None,
             ws_tx: None,
-            spotify_cmd_tx: None,
+            desk: None,
             discovery_rx: None,
-            zone_tx: None,
+            zone: watch::Sender::default(),
             bt_name_tx: None,
-            mesh_enabled: false,
+            bt_cmd_tx: None,
         }
     }
 
@@ -260,14 +270,20 @@ impl GroupSubsystem {
         self.bt_name_tx = Some(tx);
     }
 
-    /// Enable/disable Bluetooth mesh mode (advertise the group name when grouped).
-    pub fn set_mesh_enabled(&mut self, on: bool) {
-        self.mesh_enabled = on;
+    /// Set where to ask for a new phone on behalf of another speaker.
+    pub fn set_bt_cmd_tx(&mut self, tx: mpsc::Sender<encore_common::protocol::BtAction>) {
+        self.bt_cmd_tx = Some(tx);
     }
 
-    /// Add a suspend channel for an audio source subsystem.
-    pub fn add_suspend_tx(&mut self, tx: tokio::sync::watch::Sender<bool>) {
-        self.suspend_txs.push(tx);
+    fn wait_for_phone(&self) {
+        if let Some(tx) = &self.bt_cmd_tx {
+            let _ = tx.try_send(encore_common::protocol::BtAction::TogglePairing);
+        }
+    }
+
+    /// Set where to say whether this speaker follows another one.
+    pub fn set_following_tx(&mut self, tx: watch::Sender<bool>) {
+        self.following_tx = Some(tx);
     }
 
     /// Set WebSocket broadcast channel.
@@ -275,14 +291,9 @@ impl GroupSubsystem {
         self.ws_tx = Some(tx);
     }
 
-    /// Set volume sender for group volume sync.
-    pub fn set_volume_tx(&mut self, tx: mpsc::Sender<u8>) {
-        self.volume_set_tx = Some(tx);
-    }
-
-    /// Set Spotify command sender for play/pause routing from followers.
-    pub fn set_spotify_tx(&mut self, tx: mpsc::Sender<encore_common::protocol::SpotifyAction>) {
-        self.spotify_cmd_tx = Some(tx);
+    /// Set who carries out what the followers ask for.
+    pub fn set_desk(&mut self, desk: Arc<Desk>) {
+        self.desk = Some(desk);
     }
 
     /// Set mDNS discovery receiver for auto-connecting discovered peers.
@@ -290,23 +301,15 @@ impl GroupSubsystem {
         self.discovery_rx = Some(rx);
     }
 
-    /// Set the Spotify-zone advertise signal sender.
-    pub fn set_zone_tx(&mut self, tx: mpsc::Sender<(bool, String)>) {
-        self.zone_tx = Some(tx);
+    /// How this speaker shows up in the Spotify apps, now and whenever it is different.
+    pub fn zone(&self) -> watch::Receiver<Zone> {
+        self.zone.subscribe()
     }
 
-    /// Suspend all local audio sources (entering follower mode). Non-blocking:
-    /// watch::send stores the latest value and never waits on the receiver.
-    fn suspend_sources(&self) {
-        for tx in &self.suspend_txs {
-            let _ = tx.send(true);
-        }
-    }
-
-    /// Resume all local audio sources (leaving follower mode). Non-blocking.
-    fn resume_sources(&self) {
-        for tx in &self.suspend_txs {
-            let _ = tx.send(false);
+    /// Says whether another speaker decides what plays here.
+    fn set_following(&self, on: bool) {
+        if let Some(tx) = &self.following_tx {
+            tx.send_if_modified(|now| std::mem::replace(now, on) != on);
         }
     }
 
@@ -320,7 +323,7 @@ impl GroupSubsystem {
         // to our own name), and — when meshed — discoverable only if we are the
         // coordinator, so a phone sees the group as one BT device.
         if let Some(ref tx) = self.bt_name_tx {
-            let meshed = self.mesh_enabled && !peers.is_empty();
+            let meshed = *self.mesh.borrow() && !peers.is_empty();
             let name = meshed.then(|| self.group_name.clone());
             let discoverable = !meshed || coordinator_id == self.peer_id;
             let _ = tx.try_send(BtMeshSignal { name, discoverable });
@@ -334,11 +337,7 @@ impl GroupSubsystem {
                 peer_id: id.clone(),
                 name: p.name.clone(),
                 address: p.address.to_string(),
-                channel: match p.channel {
-                    ChannelAssignment::Stereo => "stereo".into(),
-                    ChannelAssignment::Left => "left".into(),
-                    ChannelAssignment::Right => "right".into(),
-                },
+                channel: p.channel.name().into(),
                 role: match p.role {
                     GroupRole::Standalone => "standalone".into(),
                     GroupRole::Leader => "leader".into(),
@@ -370,13 +369,9 @@ impl GroupSubsystem {
                 GroupRole::Follower => "follower".into(),
             },
             peers: peer_infos,
-            channel: match self.channel {
-                ChannelAssignment::Stereo => "stereo".into(),
-                ChannelAssignment::Left => "left".into(),
-                ChannelAssignment::Right => "right".into(),
-            },
+            channel: self.channel.name().into(),
             party_mode: self.party_mode,
-            volume: self.volume,
+            volume: *self.volume.level.borrow(),
             coordinator_id,
             zone_name,
         };
@@ -387,40 +382,47 @@ impl GroupSubsystem {
         }
     }
 
+    fn rename(&mut self, name: &str) {
+        // It also has to fit into the announcement on the network.
+        let name: String = name.trim().chars().take(32).collect();
+        if !name.is_empty() {
+            let _ = self.settings.change(|c| c.group.group_name = name.clone());
+            self.group_name = name;
+        }
+    }
+
+    fn set_channel(&mut self, channel: ChannelAssignment) {
+        let _ = (self.settings).change(|c| c.group.channel = channel.name().into());
+        self.channel = channel;
+    }
+
+    fn set_party_mode(&mut self, on: bool) {
+        let _ = self.settings.change(|c| c.group.party_mode = on);
+        self.party_mode = on;
+    }
+
     /// Persist group-mode on/off so a deliberate leave (or join) survives reboot.
     /// Reuses the existing `group.enabled` flag — false means "a human turned
     /// group mode off", which the startup gate and the auto-connect guards honor.
     fn persist_enabled(&self, enabled: bool) {
-        let config_path = std::path::Path::new("/lsync/encore/config.toml");
-        if let Ok(mut cfg) = encore_common::config::EncoreConfigFile::load(config_path) {
-            cfg.group.enabled = enabled;
-            let _ = cfg.save(config_path);
-        }
+        let _ = self.settings.change(|c| c.group.enabled = enabled);
     }
 
-    /// Compute the desired Spotify-zone advertise state and send it only when it
-    /// actually changed (edge-triggered) to avoid churning the mDNS responder.
-    fn emit_zone_if_changed(
-        &self,
-        peers: &HashMap<String, ConnectedPeer>,
-        last: &mut Option<(bool, String)>,
-    ) {
-        let coord =
+    /// Decides anew how this speaker shows up in the Spotify apps.
+    fn update_zone(&self, peers: &HashMap<String, ConnectedPeer>) {
+        let coordinator =
             election::choose_coordinator(self.peer_id.as_str(), peers.keys().map(|s| s.as_str()));
-        let is_coord = coord == self.peer_id;
-        let desired = election::decide_spotify_zone(
+        let zone = election::decide_spotify_zone(
             self.enabled,
             !peers.is_empty(),
-            is_coord,
+            coordinator == self.peer_id,
             &self.group_name,
-            &self.device_name,
         );
-        if last.as_ref() != Some(&desired) {
-            if let Some(ref tx) = self.zone_tx {
-                let _ = tx.try_send(desired.clone());
-            }
-            *last = Some(desired);
-        }
+        self.zone.send_if_modified(|now| {
+            let changed = *now != zone;
+            *now = zone;
+            changed
+        });
     }
 
     /// Compute the average RTT to all connected peers.
@@ -601,13 +603,15 @@ impl Subsystem for GroupSubsystem {
                                 self.persist_enabled(true);
                                 break;
                             }
-                            Some(GroupCmd::RequestStatus) => {
-                                let empty = HashMap::new();
-                                self.broadcast_status(GroupRole::Standalone, &empty);
-                            }
+                            Some(GroupCmd::RequestStatus) => {}
+                            // All of this can be set up before the group is switched on.
+                            Some(GroupCmd::SetGroupName(name)) => self.rename(&name),
+                            Some(GroupCmd::SetChannel(channel)) => self.set_channel(channel),
+                            Some(GroupCmd::SetPartyMode(on)) => self.set_party_mode(on),
                             None => return Ok(()),
-                            _ => {}
+                            _ => continue,
                         }
+                        self.broadcast_status(GroupRole::Standalone, &HashMap::new());
                     }
                     _ = ctx.shutdown.recv() => return Ok(()),
                 }
@@ -752,8 +756,6 @@ impl Subsystem for GroupSubsystem {
         let mut role = GroupRole::Standalone;
         let mut peers: HashMap<String, ConnectedPeer> = HashMap::new();
         let mut leader_id: Option<String> = None;
-        // Last (advertise, zone_name) we pushed to the network subsystem (dedupe).
-        let mut last_advertise: Option<(bool, String)> = None;
         let mut jitter_buffer = JitterBuffer::new(self.buffer_ms, self.channel);
         // The alignment element: chunks play at play_at + backlog-target, the
         // same instant the leader's delayed DAC plays them. Held in the jitter
@@ -777,6 +779,7 @@ impl Subsystem for GroupSubsystem {
         // the timeline; a genuinely ended stream still releases, just half a
         // minute later.
         let mut release_leadership_at: Option<Instant> = None;
+        let mut plays_alone = false;
         const LEADERSHIP_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
         // Track peers with pending duplicate disconnect events to ignore
         let mut pending_dup_disconnects: HashMap<String, u32> = HashMap::new();
@@ -830,24 +833,13 @@ impl Subsystem for GroupSubsystem {
         }
 
         self.broadcast_status(role, &peers);
-        self.emit_zone_if_changed(&peers, &mut last_advertise);
-
-        // Follower source-suspension (device step 11): role changes in many
-        // select arms below, so detect the Follower edge centrally here instead
-        // of at every assignment. A follower's local sources (BT/Spotify/
-        // Wyoming) pause so they can't play over the leader's synced stream;
-        // any other role resumes them.
-        let mut last_role = role;
+        self.update_zone(&peers);
 
         loop {
-            if role != last_role {
-                if role == GroupRole::Follower {
-                    self.suspend_sources();
-                } else if last_role == GroupRole::Follower {
-                    self.resume_sources();
-                }
-                last_role = role;
-            }
+            // Role changes in many select arms below, so say it centrally here
+            // instead of at every assignment. A follower's local sources (BT/Spotify/
+            // Wyoming) pause so they can't play over the leader's synced stream.
+            self.set_following(role == GroupRole::Follower);
 
             tokio::select! {
                 // ── Peer events from TCP connections ──
@@ -930,7 +922,7 @@ impl Subsystem for GroupSubsystem {
                             }
 
                             self.broadcast_status(role, &peers);
-                            self.emit_zone_if_changed(&peers, &mut last_advertise);
+                            self.update_zone(&peers);
                             ctx.health.inc_msg();
                         }
                         PeerEvent::Disconnected { peer_id } => {
@@ -994,7 +986,7 @@ impl Subsystem for GroupSubsystem {
                             }
 
                             self.broadcast_status(role, &peers);
-                            self.emit_zone_if_changed(&peers, &mut last_advertise);
+                            self.update_zone(&peers);
                             ctx.health.inc_msg();
                         }
                         PeerEvent::Packet { peer_id, packet } => {
@@ -1185,24 +1177,25 @@ impl Subsystem for GroupSubsystem {
                                     // Anti-loop: don't apply if we originated this
                                     if originator != self.peer_id {
                                         info!("Group: volume sync from {}: {}", originator, master_volume);
-                                        if let Some(ref tx) = self.volume_set_tx {
-                                            let _ = tx.try_send(master_volume);
-                                        }
+                                        self.volume.set_here(master_volume);
                                     }
                                 }
-                                GroupPacket::PlayPause { source: _, action } => {
+                                GroupPacket::PlayPause { source, action } => {
+                                    if action == WAIT_FOR_PHONE {
+                                        // Bluetooth knows whether this speaker takes phones. If
+                                        // not, it asks the one that does, which has a lower ID.
+                                        info!("Group: {} wants to pair a new phone", peer_id);
+                                        self.wait_for_phone();
+                                        continue;
+                                    }
                                     // Only the leader handles play/pause from followers
                                     if role == GroupRole::Leader {
-                                        info!("Group: play/pause from follower {}: {}", peer_id, action);
-                                        if let Some(ref tx) = self.spotify_cmd_tx {
-                                            use encore_common::protocol::SpotifyAction;
-                                            match action.as_str() {
-                                                "play" => { let _ = tx.try_send(SpotifyAction::Play); }
-                                                "pause" => { let _ = tx.try_send(SpotifyAction::Pause); }
-                                                "next" => { let _ = tx.try_send(SpotifyAction::Next); }
-                                                "prev" => { let _ = tx.try_send(SpotifyAction::Previous); }
-                                                _ => {}
-                                            }
+                                        let from = match source.as_str() {
+                                            HOME_ASSISTANT => Asker::HomeAssistant,
+                                            _ => Asker::Person,
+                                        };
+                                        if let Some(desk) = &self.desk {
+                                            desk.asked_by_follower(&peer_id, &action, from);
                                         }
                                     }
                                 }
@@ -1301,6 +1294,13 @@ impl Subsystem for GroupSubsystem {
                     }
                 }
 
+                // Re-broadcast so BT picks up the new mesh name + coordinator-only
+                // discoverability immediately.
+                Ok(()) = self.mesh.changed() => {
+                    info!("Group: mesh = {}", *self.mesh.borrow_and_update());
+                    self.broadcast_status(role, &peers);
+                }
+
                 // ── Commands from other subsystems ──
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
@@ -1334,15 +1334,18 @@ impl Subsystem for GroupSubsystem {
                             // has not resumed by then.
                             if role == GroupRole::Leader && active_sources.is_empty() {
                                 info!("Group: all sources stopped, arming leadership release");
-                                release_leadership_at = Some(Instant::now() + LEADERSHIP_RELEASE_GRACE);
+                                let grace = if plays_alone { Duration::ZERO } else { LEADERSHIP_RELEASE_GRACE };
+                                release_leadership_at = Some(Instant::now() + grace);
                             }
                         }
-                        GroupCmd::SetVolume(vol) => {
-                            self.volume = vol;
-                            // Apply locally
-                            if let Some(ref tx) = self.volume_set_tx {
-                                let _ = tx.try_send(vol);
+                        GroupCmd::PlaysAlone(on) => {
+                            plays_alone = on;
+                            // Followers hear whatever this speaker plays, so let go of them.
+                            if on && role == GroupRole::Leader && active_sources.is_empty() {
+                                release_leadership_at = Some(Instant::now());
                             }
+                        }
+                        GroupCmd::ShareVolume(vol) => {
                             // Broadcast to all peers (with originator for anti-loop)
                             let sync_pkt = GroupPacket::VolumeSync {
                                 master_volume: vol,
@@ -1351,7 +1354,7 @@ impl Subsystem for GroupSubsystem {
                             peer_mgr.broadcast(&sync_pkt);
                         }
                         GroupCmd::SetChannel(ch) => {
-                            self.channel = ch;
+                            self.set_channel(ch);
                             jitter_buffer.set_channel(ch);
                             // Inform peers
                             let info_pkt = GroupPacket::PeerInfo {
@@ -1362,58 +1365,43 @@ impl Subsystem for GroupSubsystem {
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetGroupName(name) => {
-                            self.group_name = name;
+                            self.rename(&name);
                             self.broadcast_status(role, &peers);
-                            self.emit_zone_if_changed(&peers, &mut last_advertise);
+                            self.update_zone(&peers);
                         }
                         GroupCmd::RequestStatus => {
                             self.broadcast_status(role, &peers);
                         }
-                        GroupCmd::PlayPause { action } => {
-                            if role == GroupRole::Leader {
-                                // We're the leader — route to local source
-                                if let Some(ref tx) = self.spotify_cmd_tx {
-                                    use encore_common::protocol::SpotifyAction;
-                                    match action.as_str() {
-                                        "play" => { let _ = tx.try_send(SpotifyAction::Play); }
-                                        "pause" => { let _ = tx.try_send(SpotifyAction::Pause); }
-                                        "next" => { let _ = tx.try_send(SpotifyAction::Next); }
-                                        "prev" => { let _ = tx.try_send(SpotifyAction::Previous); }
-                                        _ => {}
-                                    }
-                                }
-                            } else if role == GroupRole::Follower {
-                                // We're a follower — forward to leader
+                        GroupCmd::AskLeader(word, from) => {
+                            if role == GroupRole::Follower {
                                 if let Some(ref lid) = leader_id {
+                                    let source = match from {
+                                        Asker::Person => "group",
+                                        Asker::HomeAssistant => HOME_ASSISTANT,
+                                    };
                                     peer_mgr.send_to(lid, &GroupPacket::PlayPause {
-                                        source: "group".into(),
-                                        action,
+                                        source: source.into(),
+                                        action: word.into(),
                                     });
                                 }
+                            } else if let Some(desk) = &self.desk {
+                                // The leader has just gone, so it is up to this speaker.
+                                desk.asked_by_follower(&self.peer_id, word, from);
+                            }
+                        }
+                        GroupCmd::WaitForPhone => {
+                            let others = peers.keys().map(String::as_str);
+                            let coordinator = election::choose_coordinator(&self.peer_id, others);
+                            if coordinator != self.peer_id {
+                                peer_mgr.send_to(&coordinator, &GroupPacket::PlayPause {
+                                    source: "group".into(),
+                                    action: WAIT_FOR_PHONE.into(),
+                                });
                             }
                         }
                         GroupCmd::SetPartyMode(enabled) => {
                             info!("Group: SetPartyMode({})", enabled);
-                            self.party_mode = enabled;
-                            // Save to config
-                            let config_path = std::path::Path::new("/lsync/encore/config.toml");
-                            if let Ok(mut cfg) = encore_common::config::EncoreConfigFile::load(config_path) {
-                                cfg.group.party_mode = enabled;
-                                let _ = cfg.save(config_path);
-                            }
-                            self.broadcast_status(role, &peers);
-                        }
-                        GroupCmd::SetMeshEnabled(enabled) => {
-                            info!("Group: SetMeshEnabled({})", enabled);
-                            self.mesh_enabled = enabled;
-                            // Persist so the choice survives a reboot.
-                            let config_path = std::path::Path::new("/lsync/encore/config.toml");
-                            if let Ok(mut cfg) = encore_common::config::EncoreConfigFile::load(config_path) {
-                                cfg.bluetooth.mesh_enabled = enabled;
-                                let _ = cfg.save(config_path);
-                            }
-                            // Re-broadcast so BT picks up the new mesh name +
-                            // coordinator-only discoverability immediately.
+                            self.set_party_mode(enabled);
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetEnabled(enabled) => {
@@ -1443,7 +1431,7 @@ impl Subsystem for GroupSubsystem {
                                 peers.clear();
                                 reconnect_queue.clear();
                                 self.broadcast_status(role, &peers);
-                                self.emit_zone_if_changed(&peers, &mut last_advertise);
+                                self.update_zone(&peers);
                             } else {
                                 // Re-enabled: trigger election if we have audio and peers
                                 if !active_sources.is_empty() && !peers.is_empty() && role == GroupRole::Standalone {
@@ -1453,7 +1441,7 @@ impl Subsystem for GroupSubsystem {
                                     Self::handle_election_action(&action, &mut peer_mgr, &self.peer_id, our_score);
                                 }
                                 self.broadcast_status(role, &peers);
-                                self.emit_zone_if_changed(&peers, &mut last_advertise);
+                                self.update_zone(&peers);
                             }
                         }
                     }
@@ -1627,11 +1615,17 @@ impl Subsystem for GroupSubsystem {
                         }
                         self.broadcast_status(role, &peers);
                     }
-                    self.emit_zone_if_changed(&peers, &mut last_advertise);
+                    self.update_zone(&peers);
                 }
 
                 // ── Election timeout check ──
                 _ = election_check_interval.tick() => {
+                    // The sound may have ended before this speaker won the election.
+                    if role == GroupRole::Leader && active_sources.is_empty() && release_leadership_at.is_none() {
+                        let grace = if plays_alone { Duration::ZERO } else { LEADERSHIP_RELEASE_GRACE };
+                        release_leadership_at = Some(Instant::now() + grace);
+                    }
+
                     // Debounced leadership release: if the grace has elapsed and
                     // audio is still stopped while we are leader, release now.
                     if let Some(deadline) = release_leadership_at {
@@ -1653,7 +1647,7 @@ impl Subsystem for GroupSubsystem {
                     // A trigger suppressed during cooldown/active election is not
                     // dropped: fire it now that the cooldown has elapsed.
                     if election_state.has_pending() {
-                        let pending = election_state.poll_pending(election_state.cooldown_elapsed());
+                        let pending = election_state.poll_pending(election_state.cooldown_elapsed(), !active_sources.is_empty());
                         if matches!(pending, ElectionAction::StartElection { .. }) {
                             let avg_rtt = Self::compute_avg_rtt(&peers);
                             let our_score = election::election_score(avg_rtt, uptime_start.elapsed().as_secs(), &self.peer_id, !active_sources.is_empty());

@@ -26,18 +26,17 @@ recovery channel when WiFi or the access point is unavailable.
 4. For a shell, SSH in as `root`:
 
    ```bash
-   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
+   ssh -p 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
    ```
 
-   The password is `ridiculous`. The extra `-o` flags are needed because the speaker runs
-   Dropbear, an older SSH server that needs the legacy RSA host-key algorithms enabled.
-
-   If you are on an untrusted network, change the password with `passwd` after logging in.
-   It is the same on every device by default.
+   The password is always `ridiculous` here, on port 2222, whatever you have set for the WiFi. It
+   works even if Encore doesn't start, and only over the cable. The extra `-o` flags are needed
+   because the speaker runs Dropbear, an older SSH server that needs the legacy RSA host-key
+   algorithms enabled. See [SSH access](troubleshooting.md#ssh-access).
 
 WiFi access still works as before: join the `Invoke-XXXX` network (password `ridiculous`),
 let the captive portal open the dashboard, or browse to `http://192.168.43.1`. SSH reaches
-the speaker at its LAN or AP address the same way.
+the speaker at its LAN or AP address on port 22, with the password you set in the dashboard.
 
 ## How It Works
 

@@ -183,11 +183,10 @@ impl Default for PcmConfig {
         Self {
             card: 1,
             device: 0,
-            rate: 48000,
+            rate: super::MIXER_RATE,
             channels: 2,
-            // S32_LE = 8 bytes/frame; DMA max 2048 bytes/period → 256 frames
-            period_size: 256,
-            periods: 16,
+            period_size: super::PERIOD_FRAMES,
+            periods: super::PERIODS,
         }
     }
 }
@@ -291,13 +290,15 @@ impl AlsaPcm {
         })
     }
 
-    /// Write interleaved S32_LE frames via write() syscall. Returns number of frames written.
+    /// Write interleaved S32_LE frames via write() syscall. Returns whether the card had run
+    /// dry before that. Then it only begins to play again once it is full.
     /// The kernel PCM device supports write() for data transfer (not WRITEI ioctl).
     /// Blocks until all frames are written or an unrecoverable error occurs.
-    pub fn write_frames(&mut self, data: &[i32]) -> Result<u32> {
+    pub fn write_frames(&mut self, data: &[i32]) -> Result<bool> {
         let total_bytes = data.len() * 4; // i32 = 4 bytes
         let buf = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, total_bytes) };
         let mut offset = 0usize;
+        let mut ran_dry = false;
 
         while offset < total_bytes {
             match self.file.write(&buf[offset..]) {
@@ -310,6 +311,7 @@ impl AlsaPcm {
                 Err(e) if e.raw_os_error() == Some(32) => {
                     // EPIPE = XRUN
                     warn!("PCM XRUN, recovering");
+                    ran_dry = true;
                     let fd = self.file.as_raw_fd();
                     unsafe {
                         pcm_prepare(fd).context("XRUN recovery failed")?;
@@ -324,7 +326,7 @@ impl AlsaPcm {
             }
         }
 
-        Ok((total_bytes / self.frame_bytes as usize) as u32)
+        Ok(ran_dry)
     }
 
     /// Start playback explicitly (if start_threshold wasn't hit).

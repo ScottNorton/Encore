@@ -19,9 +19,12 @@ echo "Polling every 0.5s — waiting for SSH window..."
 echo ""
 
 ATTEMPT=0
+ERRORS=$(mktemp)
+trap 'rm -f "$ERRORS"' EXIT
 while true; do
     ATTEMPT=$((ATTEMPT + 1))
-    RESULT=$(sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@"$IP" "$CMD" 2>/dev/null)
+    RESULT=$(sshpass -e ssh $SSH_OPTS root@"$IP" "$CMD" 2>"$ERRORS")
+    RC=$?
     if [ "$RESULT" = "DISABLED" ]; then
         echo ""
         echo "=== SUCCESS on attempt $ATTEMPT ==="
@@ -30,10 +33,11 @@ while true; do
         echo ""
         echo "Verifying..."
         sleep 1
-        sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@"$IP" \
-            "ls -la /lsync/encore/disabled; cat /lsync/encore/boot_crashes; ps | grep -E 'encore|python|librespot' | grep -v grep" 2>/dev/null
+        sshpass -e ssh $SSH_OPTS root@"$IP" \
+            "ls -la /lsync/encore/disabled; cat /lsync/encore/boot_crashes; ps | grep -E 'encore|python|soloist' | grep -v grep" 2>/dev/null
         exit 0
     fi
+    encore_ssh_problem "$RC" "$(cat "$ERRORS")" && exit 1
     # Print dot every 10 attempts (5 seconds) to show progress
     if [ $((ATTEMPT % 10)) -eq 0 ]; then
         printf "." >&2

@@ -208,6 +208,7 @@ fn render_reboot(container: &web_sys::Element) {
 fn render_factory_reset(container: &web_sys::Element) {
     use crate::components::modal::Modal;
     use crate::dom;
+    use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
     let divider = dom::create_div();
@@ -230,6 +231,8 @@ fn render_factory_reset(container: &web_sys::Element) {
     dom::set_style(&msg, "margin-bottom", "16px");
     dom::append(container, &msg);
 
+    crate::ssh::before_reset(container);
+
     let btn_row = dom::create_div();
     dom::set_class(&btn_row, "flex mt-16");
     dom::set_style(&btn_row, "justify-content", "center");
@@ -248,7 +251,12 @@ fn render_factory_reset(container: &web_sys::Element) {
                     let opts = web_sys::RequestInit::new();
                     opts.set_method("POST");
                     if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
-                        let _ = JsFuture::from(window.fetch_with_request(&req)).await;
+                        let answer = JsFuture::from(window.fetch_with_request(&req)).await;
+                        // No answer can also mean that the speaker is already restarting.
+                        if answer.is_ok_and(|a| !a.unchecked_into::<web_sys::Response>().ok()) {
+                            crate::components::toast::error("Reset failed, try again");
+                            return;
+                        }
                     }
 
                     if let Some(el) = dom::get_el("panel-body") {

@@ -9,7 +9,7 @@ use web_sys::CanvasRenderingContext2d;
 /// Draw an arc knob.
 /// value: 0-100
 /// size: canvas logical dimension (square).
-pub fn draw(ctx: &CanvasRenderingContext2d, size: f64, value: u8, label: &str) {
+pub fn draw(ctx: &CanvasRenderingContext2d, size: f64, value: Option<u8>, label: &str) {
     ctx.clear_rect(0.0, 0.0, size, size);
     let is_dark = super::theme::is_dark();
 
@@ -22,7 +22,6 @@ pub fn draw(ctx: &CanvasRenderingContext2d, size: f64, value: u8, label: &str) {
     let start_angle = 135.0_f64.to_radians();
     let end_angle = 405.0_f64.to_radians();
     let sweep = end_angle - start_angle;
-    let value_angle = start_angle + sweep * (value as f64 / 100.0);
 
     // Ember track: a warm low-alpha gold so the unfilled arc reads on the stage.
     let (tr, tg, tb) = super::theme::accent_rgb(is_dark);
@@ -34,7 +33,8 @@ pub fn draw(ctx: &CanvasRenderingContext2d, size: f64, value: u8, label: &str) {
     ctx.stroke();
 
     // Value arc (fill): brand accent at normal levels, warning hues when loud.
-    if value > 0 {
+    if let Some(value) = value.filter(|v| *v > 0) {
+        let value_angle = start_angle + sweep * (value as f64 / 100.0);
         let accent = {
             let (r, g, b) = super::theme::accent_rgb(is_dark);
             super::rgb_str(r, g, b)
@@ -59,7 +59,8 @@ pub fn draw(ctx: &CanvasRenderingContext2d, size: f64, value: u8, label: &str) {
     ctx.set_font(&format!("bold {}px system-ui", (size / 4.0) as u32));
     ctx.set_text_align("center");
     ctx.set_text_baseline("middle");
-    ctx.fill_text(&format!("{}", value), cx, cy).ok();
+    let number = value.map_or("\u{2013}".to_string(), |v| v.to_string());
+    ctx.fill_text(&number, cx, cy).ok();
 
     // Caller-supplied label below the number (e.g. "VOL", "Volume").
     let (lr, lg, lb) = super::theme::ink_rgb(is_dark);
@@ -142,10 +143,9 @@ pub fn make_interactive(overlay: &web_sys::Element, on_change: impl Fn(u8) + 'st
         let overlay_kb = overlay_clone.clone();
         let on_change = on_change.clone();
         crate::dom::on_keydown(overlay, move |e: web_sys::KeyboardEvent| {
-            let cur: u8 = overlay_kb
+            let cur: Option<u8> = overlay_kb
                 .get_attribute("aria-valuenow")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
+                .and_then(|v| v.parse().ok());
             let delta: i8 = match e.key().as_str() {
                 "ArrowUp" | "ArrowRight" => 1,
                 "ArrowDown" | "ArrowLeft" => -1,
@@ -156,7 +156,10 @@ pub fn make_interactive(overlay: &web_sys::Element, on_change: impl Fn(u8) + 'st
                 _ => return,
             };
             e.prevent_default();
-            on_change(step_value(cur, delta));
+            // While the volume isn't known there is nothing to step from.
+            if let Some(cur) = cur {
+                on_change(step_value(cur, delta));
+            }
         });
     }
 

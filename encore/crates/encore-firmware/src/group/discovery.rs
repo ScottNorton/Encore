@@ -129,15 +129,10 @@ pub fn format_txt_records(
     group_name: &str,
     channel: ChannelAssignment,
 ) -> Vec<String> {
-    let ch = match channel {
-        ChannelAssignment::Left => "left",
-        ChannelAssignment::Right => "right",
-        ChannelAssignment::Stereo => "stereo",
-    };
     vec![
         format!("id={}", peer_id),
         format!("group={}", group_name),
-        format!("channel={}", ch),
+        format!("channel={}", channel.name()),
     ]
 }
 

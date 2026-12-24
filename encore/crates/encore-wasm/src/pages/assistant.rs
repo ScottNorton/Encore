@@ -1,4 +1,4 @@
-//! Assistant page — Wyoming Voice + Home Assistant config.
+//! Voice and Home Assistant, the lower half of the Services page.
 
 use crate::components::section_header;
 use crate::components::TextField;
@@ -12,7 +12,18 @@ pub fn render(container: &web_sys::Element) {
 
     let cfg = crate::state::with(|s| s.config.clone().unwrap_or_default());
 
-    dom::append(container, &section_header("Voice and home"));
+    let header = section_header("Voice and home ");
+    let badge = dom::el("span", "badge-experimental", Some("experimental"));
+    dom::append(&header, &badge);
+    dom::append(container, &header);
+
+    let note = dom::el("p", "service-restart", None);
+    let text = "Changes here take effect once the speaker has been restarted. ";
+    dom::append(&note, &dom::el("span", "", Some(text)));
+    let link = dom::el("a", "", Some("Restart it"));
+    dom::set_attr(&link, "href", "#settings/system/reboot");
+    dom::append(&note, &link);
+    dom::append(container, &note);
 
     // ── Wyoming Voice Satellite card ──
     let wy_card = dom::create_div();
@@ -224,8 +235,7 @@ fn save_assistant_config() {
         );
         return;
     }
-    let config = crate::state::with(|s| {
-        let mut cfg = s.config.clone().unwrap_or_default();
+    let saved = crate::saving::change(|cfg| {
         cfg.wyoming_enabled = get_checkbox("ast-wy-en");
         // Sent even when blank: leaving it out means "keep the stored one".
         cfg.wyoming_allowed_ip = Some(allowed_ip.trim().to_string());
@@ -235,8 +245,8 @@ fn save_assistant_config() {
         cfg.mqtt_port = get_input_value("ast-mqtt-port").parse().ok();
         cfg.mqtt_user = opt_input("ast-mqtt-user");
         cfg.mqtt_password = opt_input("ast-mqtt-pass");
-        cfg
     });
-    crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(config)));
-    crate::components::toast::success("Integration settings saved");
+    if saved {
+        crate::components::toast::success("Saved. Restart the speaker for this to take effect");
+    }
 }

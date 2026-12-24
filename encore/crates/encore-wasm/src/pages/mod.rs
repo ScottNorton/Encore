@@ -1,4 +1,4 @@
-//! Dashboard pages — 8 tabs + connect screen.
+//! Dashboard pages, and the connect screen.
 
 pub mod assistant;
 pub mod audio;
@@ -9,6 +9,8 @@ pub mod home;
 pub mod lights;
 pub mod logs;
 pub mod network;
+pub mod player;
+pub mod services;
 pub mod settings;
 pub mod setup;
 pub mod speakers;
@@ -18,9 +20,6 @@ pub mod spotify;
 pub fn render(page: &str, container: &web_sys::Element) {
     match page {
         "dashboard" => dashboard::render(container),
-        "assistant" => assistant::render(container),
-        // Standalone Spotify route folds into Stage (the rings live on Stage now).
-        "spotify" => home::render(container),
         "audio" => audio::render(container),
         "lights" => lights::render(container),
         "bluetooth" => bluetooth::render(container),
@@ -39,8 +38,6 @@ pub fn render(page: &str, container: &web_sys::Element) {
 pub fn update(page: &str) {
     match page {
         "dashboard" => dashboard::update(),
-        "assistant" => assistant::update(),
-        "spotify" => home::update(),
         "audio" => audio::update(),
         "lights" => lights::update(),
         "bluetooth" => bluetooth::update(),

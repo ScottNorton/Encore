@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::section_header;
@@ -110,50 +109,10 @@ pub fn render(container: &web_sys::Element) {
     });
     dom::append(&ctrl_card, &save_btn);
 
-    // Group volume slider
-    let vol_row = dom::create_div();
-    dom::set_class(&vol_row, "flex justify-between items-center mt-12");
-    let vol_label = dom::el("span", "", Some("Group volume"));
-    dom::append(&vol_row, &vol_label);
-
-    let vol_right = dom::create_div();
-    dom::set_class(&vol_right, "flex items-center gap-8");
-
-    let current_vol = crate::state::with(|s| s.group_status.as_ref().map_or(70u8, |g| g.volume));
-    let vol_value = dom::el("span", "text-muted", Some(&format!("{}%", current_vol)));
-    vol_value.set_id("group-vol-value");
-    dom::append(&vol_right, &vol_value);
-
-    let vol_slider = dom::create_el("input");
-    vol_slider.set_id("group-vol-slider");
-    dom::set_attr(&vol_slider, "type", "range");
-    dom::set_attr(&vol_slider, "min", "0");
-    dom::set_attr(&vol_slider, "max", "100");
-    dom::set_attr(&vol_slider, "value", &current_vol.to_string());
-    dom::set_class(&vol_slider, "slider");
-
-    let vol_cb = Closure::wrap(Box::new(|e: web_sys::Event| {
-        use wasm_bindgen::JsCast;
-        if let Some(target) = e
-            .target()
-            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-        {
-            if let Ok(vol) = target.value().parse::<u8>() {
-                if let Some(el) = dom::get_el("group-vol-value") {
-                    el.set_text_content(Some(&format!("{}%", vol)));
-                }
-                crate::ws::send_msg(&ClientMsg::SetGroupVolume(vol));
-            }
-        }
-    }) as Box<dyn FnMut(_)>);
-    vol_slider
-        .add_event_listener_with_callback("input", vol_cb.as_ref().unchecked_ref())
-        .ok();
-    vol_cb.forget();
-
-    dom::append(&vol_right, &vol_slider);
-    dom::append(&vol_row, &vol_right);
-    dom::append(&ctrl_card, &vol_row);
+    let volume = dom::el("div", "flex justify-between items-center gap-8 mt-12", None);
+    dom::append(&volume, &dom::el("span", "", Some("Group volume")));
+    crate::pages::player::render_volume(&volume);
+    dom::append(&ctrl_card, &volume);
 
     dom::append(container, &ctrl_card);
 
@@ -212,6 +171,7 @@ pub fn render(container: &web_sys::Element) {
 
 pub fn update() {
     crate::state::with(|state| {
+        crate::pages::player::show_volume(state.master_volume);
         if let Some(status) = &state.group_status {
             // ── Update enable toggle ──
             if let Some(el) = dom::get_el("group-enable") {
@@ -221,16 +181,6 @@ pub fn update() {
             // Update party mode toggle
             if let Some(el) = dom::get_el("group-party") {
                 dom::toggle_set(&el, status.party_mode);
-            }
-
-            // Update volume slider + label
-            if let Some(el) = dom::get_el("group-vol-slider") {
-                if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
-                    input.set_value(&status.volume.to_string());
-                }
-            }
-            if let Some(el) = dom::get_el("group-vol-value") {
-                el.set_text_content(Some(&format!("{}%", status.volume)));
             }
 
             // ── Update channel segmented control ──
@@ -484,14 +434,14 @@ fn add_bootstrap_peer() {
         return;
     }
 
-    crate::state::with_mut(|s| {
-        if let Some(ref mut cfg) = s.config {
-            if !cfg.group_peers.contains(&ip) {
-                cfg.group_peers.push(ip);
-            }
-            crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(cfg.clone())));
+    let added = crate::saving::change(|cfg| {
+        if !cfg.group_peers.contains(&ip) {
+            cfg.group_peers.push(ip);
         }
     });
+    if !added {
+        return;
+    }
     if let Some(el) = dom::get_el("bootstrap-peer-input") {
         if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
             input.set_value("");
@@ -501,12 +451,6 @@ fn add_bootstrap_peer() {
 }
 
 fn remove_bootstrap_peer(ip: &str) {
-    let ip_owned = ip.to_string();
-    crate::state::with_mut(|s| {
-        if let Some(ref mut cfg) = s.config {
-            cfg.group_peers.retain(|p| p != &ip_owned);
-            crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(cfg.clone())));
-        }
-    });
+    crate::saving::change(|cfg| cfg.group_peers.retain(|p| p != ip));
     crate::pages::update("speakers");
 }

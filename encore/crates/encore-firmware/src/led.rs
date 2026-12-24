@@ -4,6 +4,7 @@
 //! and writes 39-byte frames to the MCU via I2C.
 
 use crate::audio::subsystem::AudioCmd;
+use crate::lights::{Bluetooth, Front, Lights};
 use crate::mcu::{Mcu, McuEvent, LED_COUNT, LED_FRAME_SIZE};
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
@@ -11,7 +12,7 @@ use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
 use tracing::{debug, info};
 
@@ -29,6 +30,10 @@ pub enum LedCmd {
     SafeBootComplete,
     /// Update the volume ring step size (1-5% per detent click).
     SetVolStep(u8),
+    /// The connection has changed, for the light in front.
+    Front(Front),
+    /// Bluetooth has changed, for the light at its button.
+    Bluetooth(Bluetooth),
 }
 
 /// Physical button actions routed from MCU events to main.rs.
@@ -56,7 +61,7 @@ const GLIDE: f32 = 0.35;
 const FOLLOW_HAND: f32 = 0.7;
 
 /// Default volume at startup (percent).
-const DEFAULT_VOLUME: u8 = 30;
+pub const DEFAULT_VOLUME: u8 = 30;
 
 /// Cache of stock .bin animation files (loaded once at startup).
 struct AnimationCache {
@@ -162,6 +167,7 @@ pub struct LedSubsystem {
     mcu: Arc<std::sync::Mutex<Mcu>>,
     ws_tx: Option<broadcast::Sender<String>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    volume_tx: Option<watch::Sender<u8>>,
     brightness: u8,
     volume: u8,
     vol_step: u8,
@@ -182,6 +188,7 @@ impl LedSubsystem {
             mcu,
             ws_tx: None,
             group_cmd_tx: None,
+            volume_tx: None,
             brightness: 100,
             volume: DEFAULT_VOLUME,
             vol_step: vol_step.clamp(1, 5),
@@ -197,6 +204,11 @@ impl LedSubsystem {
         self.group_cmd_tx = Some(tx);
     }
 
+    /// Set where the current volume is published, for whoever shares it.
+    pub fn set_volume_tx(&mut self, tx: watch::Sender<u8>) {
+        self.volume_tx = Some(tx);
+    }
+
     fn broadcast_led(&self, anim: &LedAnimation) {
         if let Some(ref tx) = self.ws_tx {
             let msg = ServerMsg::LedStateChanged(anim.clone());
@@ -207,11 +219,11 @@ impl LedSubsystem {
     }
 
     fn broadcast_volume(&self) {
+        if let Some(tx) = &self.volume_tx {
+            tx.send_replace(self.volume);
+        }
         if let Some(ref tx) = self.ws_tx {
-            let msg = ServerMsg::VolumeChanged {
-                source: encore_common::protocol::SourceId::System,
-                level: self.volume,
-            };
+            let msg = ServerMsg::VolumeChanged { level: self.volume };
             if let Ok(json) = serde_json::to_string(&msg) {
                 let _ = tx.send(json);
             }
@@ -240,7 +252,10 @@ impl Subsystem for LedSubsystem {
         let mut display_volume: f32 = self.volume as f32;
         let mut turned_by_hand = false;
         let mut is_first_frame: bool = true;
+        let mut press_shown = false;
+        let now = std::time::Instant::now;
         let mut bin_playback: Option<BinPlayer> = None;
+        let mut lights = Lights::default();
         let mut ticker = interval(FRAME_INTERVAL);
 
         loop {
@@ -258,7 +273,7 @@ impl Subsystem for LedSubsystem {
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (+{})", self.volume, steps);
                             }
@@ -274,7 +289,7 @@ impl Subsystem for LedSubsystem {
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (-{})", self.volume, steps);
                             }
@@ -284,11 +299,18 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(McuEvent::TouchLongPress)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::VoiceTrigger);
                             }
+                            // Too short for the request below, but not meant for pairing either.
+                            Ok(Some(McuEvent::BluetoothShort))
+                                if crate::ssh::PRESS.is_waiting(now()) => {}
                             Ok(Some(McuEvent::BluetoothShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::BluetoothToggle);
                             }
                             Ok(Some(McuEvent::BluetoothLong)) => {
-                                debug!("MCU: bluetooth long press (reserved)");
+                                // keep: the only place that may confirm a request. It has to be
+                                // the real button, so nothing from the network may lead here.
+                                if !crate::ssh::PRESS.pressed(now()) {
+                                    debug!("MCU: bluetooth long press, nothing to confirm");
+                                }
                             }
                             Ok(Some(McuEvent::MicShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::MicToggle);
@@ -308,10 +330,28 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(event)) => {
                                 debug!("MCU event: {:?}", event);
                             }
-                            Ok(None) => {} // no event pending
+                            Ok(None) => crate::ssh::PRESS.no_event(now()),
                             Err(e) => {
                                 debug!("MCU read_event error: {}", e);
                             }
+                        }
+
+                        // While a request waits for the button, the ring shows that and nothing
+                        // else. Animations and volume from the network wait until it is over.
+                        let waiting = crate::ssh::PRESS.is_waiting(now());
+                        if waiting != press_shown {
+                            press_shown = waiting;
+                            is_first_frame = true;
+                            if let Some(player) = &mut bin_playback {
+                                player.is_first_batch = true;
+                            }
+                        }
+                        if waiting {
+                            let frame = render_waiting_for_press(frame_num);
+                            let _ = mcu.set_led_frames(&[frame], is_first_frame);
+                            is_first_frame = false;
+                            frame_num = frame_num.wrapping_add(1);
+                            continue;
                         }
                     }
 
@@ -374,6 +414,13 @@ impl Subsystem for LedSubsystem {
                         }
                     }
 
+                    if let Some(new) = lights.change() {
+                        info!("Lights: {:?}", new);
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            let _ = mcu.set_lights(new);
+                        }
+                    }
+
                     frame_num = frame_num.wrapping_add(1);
 
                     if frame_num.is_multiple_of(FPS as u32 * 10) {
@@ -423,6 +470,8 @@ impl Subsystem for LedSubsystem {
                                 info!("LED: animation '{}' not found in cache", name);
                             }
                         }
+                        Some(LedCmd::Front(front)) => lights.front = front,
+                        Some(LedCmd::Bluetooth(bluetooth)) => lights.bluetooth = bluetooth,
                         Some(LedCmd::SetVolStep(step)) => {
                             self.vol_step = step.clamp(1, 5);
                             debug!("LED: vol_step -> {}", self.vol_step);
@@ -533,6 +582,17 @@ impl Subsystem for LedSubsystem {
 
         Ok(())
     }
+}
+
+/// The ring while the speaker waits for the Bluetooth button: two white lights that circle
+/// opposite each other.
+fn render_waiting_for_press(frame_num: u32) -> [u8; LED_FRAME_SIZE] {
+    let mut frame = [0u8; LED_FRAME_SIZE];
+    let step = (frame_num / 3 % 12) as usize;
+    for led in [step, (step + 6) % 12] {
+        frame[led * 3..led * 3 + 3].fill(255);
+    }
+    frame
 }
 
 /// Render a single animation frame.

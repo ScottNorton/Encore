@@ -117,10 +117,11 @@ Key facts:
 
 - **Volume Ring**: Physical rotating ring on top, infinite rotation with no detent, generates VolumeUp/VolumeDown events via MCU
 - **Proximity Sensor**: Top center surface, registers tap and hold — full capabilities unknown
-- **Bluetooth Button**: MCU reports short and long press events. Bluetooth LED controlled via MCU I2C command 0x0B (byte1=1 on, byte1=0 off), read-back via 0x0C
+- **Bluetooth Button**: MCU reports short and long press events. Its light is set with MCU I2C command 0x09, byte 3
 - **Mic Mute Button**: On back panel, toggles mic array
 - **Reset Button**: Recessed on back panel, short and long press events
-- **LED Ring**: 15 RGB LEDs total; 13 controlled via 39-byte I2C frames (12 ring + 1 top center). Bluetooth indicator LED controlled via MCU I2C command 0x0B. 1 additional LED — control mechanism unknown
+- **LED Ring**: 13 RGB LEDs (12 ring + 1 top center), controlled via 39-byte I2C frames
+- **Front Light**: Amber and white, set with bytes 1 and 2 of MCU I2C command 0x09. See the [MCU reference](mcu-reference.md#command-0x09--front-light-and-bluetooth-light)
 
 ![LED ring — 12 perimeter + 1 center](reference/InvokeTopLEDs.jpg)
 
@@ -508,7 +509,7 @@ ADB).
 | Windows driver | Built-in RNDIS, bound automatically via Microsoft OS descriptors (no install) |
 
 Over the link you reach the web dashboard at `http://10.55.55.1/`, SSH at
-`root@10.55.55.1`, and the same HTTP/WebSocket API the desktop and mobile apps
+`root@10.55.55.1` (port 2222), and the same HTTP/WebSocket API the desktop and mobile apps
 use.
 
 **Known limitation — fixed 400-byte MTU.** The `mv_udc` controller stalls

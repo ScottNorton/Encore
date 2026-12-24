@@ -145,7 +145,6 @@ Encore incorporates or depends on the following open-source projects:
 
 | Project | License | Purpose |
 |---------|---------|---------|
-| [librespot](https://github.com/librespot-org/librespot) | MIT | Spotify Connect protocol implementation |
 | [Tokio](https://github.com/tokio-rs/tokio) | MIT | Asynchronous runtime |
 | [Axum](https://github.com/tokio-rs/axum) | MIT | HTTP/WebSocket server |
 | [nix](https://github.com/nix-rust/nix) | MIT | Unix system call bindings (ALSA PCM, BT sockets) |
@@ -162,10 +161,44 @@ Encore incorporates or depends on the following open-source projects:
 
 The complete Rust dependency list with pinned versions is in `encore/Cargo.toml`. Vendored
 C sources for the Bluetooth codecs are in `encore/crates/encore-firmware/csrc/` with their
-upstream license files preserved alongside the code. Two librespot crates are kept as local
-copies with small patches, `encore/vendor/librespot-audio` and
-`encore/crates/vendored/librespot-discovery`. They are MIT licensed, like the rest of
-librespot, and each keeps librespot's license file next to the code.
+upstream license files preserved alongside the code.
+
+### Spotify's player
+
+Spotify playback uses Soloist, a player made and owned by Spotify. It is not part of Encore and
+is not distributed with it. A speaker downloads it from Spotify once its owner has entered a key
+of their own and accepted the terms shown in the dashboard. Spotify's
+[Terms of Use](https://www.spotify.com/legal/end-user-agreement/) and
+[Developer Terms](https://developer.spotify.com/terms) apply to it.
+
+### Spotify's logo
+
+The dashboard shows Spotify's logo wherever it shows something from Spotify, because Spotify
+requires that. It says where the music comes from, and nothing about Spotify approving of Encore.
+
+The logo belongs to Spotify. Encore's license doesn't cover it, and this project can't give anyone
+a right to it. That is why the files aren't in this repository.
+[`scripts/build/fetch_spotify_logos.py`](scripts/build/fetch_spotify_logos.py) fetches them from
+Spotify, unchanged, and they become part of the binary. Whoever builds Encore with them or passes
+it on does that under Spotify's [Developer Terms](https://developer.spotify.com/terms) and
+[Branding Guidelines](https://developer.spotify.com/documentation/design).
+`SKIP_SPOTIFY=1 make encore` builds without them.
+
+### Libraries for Spotify's player
+
+Release binaries contain these files from Debian 13 for `armhf`, unmodified. Encore itself does
+not use them. They are separate files that are unpacked into RAM and only loaded by Soloist.
+
+| Files | Debian package | License | Source code |
+|-------|----------------|---------|-------------|
+| `ld-linux-armhf.so.3`, `libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `librt.so.1`, `libresolv.so.2`, `libutil.so.1`, `libanl.so.1` | `libc6` 2.41-12+deb13u6 | LGPL-2.1-or-later | [glibc](https://snapshot.debian.org/package/glibc/2.41-12%2Bdeb13u6/) |
+| `libgcc_s.so.1`, `libstdc++.so.6`, `libatomic.so.1` | `libgcc-s1`, `libstdc++6`, `libatomic1` 14.2.0-19 | GPL-3.0-or-later with the GCC Runtime Library Exception 3.1 | [gcc-14](https://snapshot.debian.org/package/gcc-14/14.2.0-19/) |
+| `ca-certificates.crt` | `ca-certificates` 20250419+deb13u1 | MPL-2.0 (Mozilla's list of certificate authorities) | [ca-certificates](https://snapshot.debian.org/package/ca-certificates/20250419%2Bdeb13u1/) |
+
+The links lead to the complete corresponding source code, free of charge.
+[`scripts/build/build_spotify_runtime.py`](scripts/build/build_spotify_runtime.py) fetches the
+packages, checks them against Debian's checksums, and packs them. To use changed versions, change
+the list in that script and build Encore again.
 
 ## Contact
 

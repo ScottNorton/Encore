@@ -6,7 +6,7 @@
 
 use crate::audio::alsa_ctl::AlsaCtl;
 use crate::audio::capture::{CaptureChannel, CaptureConsumer, CaptureManager};
-use crate::audio::mixer::MixerSlot;
+use crate::audio::mixer::{MixerSlot, Rhythm};
 use crate::audio::pcm::{AlsaPcm, PcmConfig};
 use crate::mcu::dac::Dac;
 use crate::mcu::dsp::Dsp;
@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use encore_common::protocol::SubsystemState;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -1384,18 +1385,18 @@ impl DrcProcessor {
     }
 }
 
-/// Dedicated mixer thread — reads from all active slots, sums, writes to ALSA.
-/// Runs on a real OS thread (not tokio) for deterministic timing.
-/// Supports parking (standby mode): closes PCM and waits on condvar until unparked.
-/// Move a Q16 gain toward `target` by at most `step` (click-free ducking ramp).
-fn ramp_gain(cur: u32, target: u32, step: u32) -> u32 {
-    if cur < target {
-        (cur + step).min(target)
-    } else {
-        cur.saturating_sub(step).max(target)
+/// Gives one period to the sound card, as soon as there is room for it.
+fn play(card: &mut AlsaPcm, period: &[i32], rhythm: &mut Rhythm) {
+    match card.write_frames(period) {
+        Ok(false) => {}
+        Ok(true) => rhythm.ran_dry(),
+        Err(e) => warn!("Mixer: PCM write error: {}", e),
     }
 }
 
+/// Dedicated mixer thread — reads from all active slots, sums, writes to ALSA.
+/// Runs on a real OS thread (not tokio) for deterministic timing.
+/// Supports parking (standby mode): closes PCM and waits on condvar until unparked.
 #[allow(clippy::too_many_arguments)]
 fn mixer_thread(
     pcm: AlsaPcm,
@@ -1418,6 +1419,7 @@ fn mixer_thread(
 
     let mut pcm: Option<AlsaPcm> = Some(pcm);
     let mut mix_buf = vec![0i32; samples_per_period];
+    let mut rhythm = Rhythm::default();
     let mut logged_first_audio = false;
 
     // While this speaker leads a group stream, its own DAC output is delayed to
@@ -1482,35 +1484,27 @@ fn mixer_thread(
             if !running.load(Ordering::Acquire) {
                 break;
             }
+        }
 
-            // Reopen PCM after unpark
+        let Some(card) = &mut pcm else {
+            // Reopen PCM after unpark. Without it, nothing is taken from the sources.
             match AlsaPcm::open(&PcmConfig::default()) {
                 Ok(new_pcm) => {
                     debug!("Mixer: PCM reopened after standby");
-                    pcm = Some(new_pcm);
+                    (pcm, rhythm) = (Some(new_pcm), Rhythm::default());
                 }
                 Err(e) => {
                     warn!("Mixer: PCM reopen failed: {}", e);
-                    // Try again next iteration
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    continue;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
                 }
             }
-        }
+            continue;
+        };
 
         // Zero the mix buffer
         for s in mix_buf.iter_mut() {
             *s = 0;
         }
-
-        // Duck music under the voice/TTS source (wires the tts_duck_percent setting).
-        let voice_active = sources
-            .iter()
-            .any(|s| s.is_voice() && s.is_active() && s.available() >= samples_per_period);
-        let duck = duck_percent.load(Ordering::Relaxed).min(100) as u32;
-        let duck_q16 = crate::audio::mixer::GAIN_UNITY * (100 - duck) / 100;
-        // Ramp toward target each period (~0.5s full transition) so ducking is click-free.
-        const GAIN_STEP: u32 = crate::audio::mixer::GAIN_UNITY / 48;
 
         // When this speaker is a group follower, the leader's already-EQ/DRC'd
         // audio arrives in `network_in`. Play it straight through — re-applying
@@ -1525,20 +1519,12 @@ fn mixer_thread(
             .as_ref()
             .is_some_and(|a| a.load(Ordering::Relaxed));
 
-        // Sum all active sources
-        let mut any_active = false;
-        for slot in &sources {
-            let target = if slot.is_voice() || !voice_active {
-                crate::audio::mixer::GAIN_UNITY
-            } else {
-                duck_q16
-            };
-            slot.set_gain(ramp_gain(slot.gain(), target, GAIN_STEP));
-            if slot.is_active() && slot.available() >= samples_per_period {
-                slot.read_add(&mut mix_buf);
-                any_active = true;
-            }
-        }
+        // Sum all active sources, with music turned down under the voice (tts_duck_percent).
+        let duck = duck_percent.load(Ordering::Relaxed).min(100) as u32;
+        let duck_q16 = crate::audio::mixer::GAIN_UNITY * (100 - duck) / 100;
+        let due = rhythm.come(Instant::now());
+        let any_active = crate::audio::mixer::mix(&sources, duck_q16, &mut mix_buf);
+        sources.iter().for_each(|s| s.mark(due));
 
         if any_active {
             bridge.silence_count.store(0, Ordering::Release);
@@ -1677,11 +1663,7 @@ fn mixer_thread(
             leader_delay.process(&mut mix_buf, leading);
 
             // Write i32 samples directly as S32_LE to PCM
-            if let Some(ref mut p) = pcm {
-                if let Err(e) = p.write_frames(&mix_buf) {
-                    warn!("Mixer: PCM write error: {}", e);
-                }
-            }
+            play(card, &mix_buf, &mut rhythm);
         } else {
             // Increment silence count atomically
             bridge.silence_count.fetch_add(1, Ordering::Release);
@@ -1708,11 +1690,7 @@ fn mixer_thread(
             // delayed tail: push the silence through the delay so the ring
             // finishes playing out instead of freezing stale audio.
             leader_delay.process(&mut mix_buf, leading);
-            if let Some(ref mut p) = pcm {
-                if let Err(e) = p.write_frames(&mix_buf) {
-                    warn!("Mixer: PCM silence write error: {}", e);
-                }
-            }
+            play(card, &mix_buf, &mut rhythm);
         }
     }
 

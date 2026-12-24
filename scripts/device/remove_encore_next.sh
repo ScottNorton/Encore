@@ -26,12 +26,13 @@ else
 fi
 '
 
-RESULT=$(sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@"$IP" "$CMD" 2>&1)
+RESULT=$(sshpass -e ssh $SSH_OPTS root@"$IP" "$CMD" 2>&1)
 RC=$?
 
 if [ $RC -ne 0 ]; then
     echo "ERROR: SSH failed (rc=$RC)"
     echo "$RESULT"
+    encore_ssh_problem "$RC" "$RESULT"
     exit 1
 fi
 

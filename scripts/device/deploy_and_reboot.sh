@@ -2,7 +2,7 @@
 set -euo pipefail
 . "$(dirname "$0")/../common.sh"
 DEVICE_IP="${1:-$ENCORE_DEVICE_IP}"
-SSH="sshpass -p $ENCORE_SSH_PASS ssh $ENCORE_SSH_OPTS -o ConnectTimeout=10 root@$DEVICE_IP"
+SSH="sshpass -e ssh $ENCORE_SSH_OPTS -o ConnectTimeout=10 root@$DEVICE_IP"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 echo "=== Uploading dsp_init_stock.py ==="

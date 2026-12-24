@@ -1,4 +1,4 @@
-//! About panel — device info, version, SSH credentials.
+//! About panel — device info, version, SSH access.
 
 use crate::components::stat_row;
 use crate::dom;
@@ -28,21 +28,7 @@ pub fn render(container: &web_sys::Element) {
 
     dom::append(container, &card);
 
-    // SSH card
-    let ssh_card = dom::create_div();
-    dom::set_class(&ssh_card, "card mt-12");
-
-    let ssh_title = dom::el("div", "card-title", Some("SSH Access"));
-    dom::append(&ssh_card, &ssh_title);
-
-    stat_row(&ssh_card, "User", "root");
-    stat_row(&ssh_card, "Password", "ridiculous");
-    stat_row(&ssh_card, "Port", "22 (Dropbear)");
-
-    let note = dom::el("div", "text-sm text-muted mt-8", Some("Dropbear is an older SSH server: add -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa. Same password on every device, so change it with passwd if your network isn't trusted."));
-    dom::append(&ssh_card, &note);
-
-    dom::append(container, &ssh_card);
+    crate::ssh::card(container);
 
     // TLS Certificate card
     let tls_card = dom::create_div();

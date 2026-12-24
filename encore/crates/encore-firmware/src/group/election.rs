@@ -57,31 +57,32 @@ pub fn choose_coordinator<'a>(
     min.to_string()
 }
 
-/// Decide what this node should advertise for Spotify Connect.
-/// Returns `(advertise, zone_name)`.
-///
-/// - Not grouped (disabled, or no peers): advertise under the device's own name.
-/// - Grouped coordinator: advertise under the group name (or device name if unnamed).
-/// - Grouped non-coordinator (follower): do not advertise -- disappear from the picker.
+/// How this speaker shows up in the Spotify apps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Zone {
+    /// Under its own name.
+    #[default]
+    Alone,
+    /// For the whole group, under this name.
+    Group(String),
+    /// Not at all, because another speaker stands for the group.
+    Hidden,
+}
+
+/// Decide what this node should advertise for Spotify Connect. Of a group, only the
+/// coordinator shows up. A group without a name goes by the coordinator's own.
 pub fn decide_spotify_zone(
     enabled: bool,
     has_peers: bool,
     is_coordinator: bool,
     group_name: &str,
-    device_name: &str,
-) -> (bool, String) {
-    let grouped = enabled && has_peers;
-    if !grouped {
-        (true, device_name.to_string())
+) -> Zone {
+    if !enabled || !has_peers || (is_coordinator && group_name.is_empty()) {
+        Zone::Alone
     } else if is_coordinator {
-        let name = if group_name.is_empty() {
-            device_name
-        } else {
-            group_name
-        };
-        (true, name.to_string())
+        Zone::Group(group_name.to_string())
     } else {
-        (false, String::new())
+        Zone::Hidden
     }
 }
 
@@ -227,12 +228,13 @@ impl ElectionState {
     /// Fire a deferred trigger once we are clear to run. `cooldown_elapsed` is
     /// the caller's authoritative view of whether the cooldown has passed; the
     /// deferred election starts only if it has elapsed and no election is
-    /// already active.
-    pub fn poll_pending(&mut self, cooldown_elapsed: bool) -> ElectionAction {
+    /// already active. It is dropped if nothing plays here any more: a leader without sound
+    /// is of no use to anyone.
+    pub fn poll_pending(&mut self, cooldown_elapsed: bool, has_audio: bool) -> ElectionAction {
         if self.active.is_some() || !cooldown_elapsed {
             return ElectionAction::None;
         }
-        let Some(p) = self.pending.take() else {
+        let Some(p) = self.pending.take().filter(|_| has_audio) else {
             return ElectionAction::None;
         };
         // We are committing to a fresh election; clear any lingering cooldown.
@@ -570,9 +572,20 @@ mod tests {
         );
 
         // Once the cooldown has elapsed, the deferred change fires.
-        let fired = es.poll_pending(/*cooldown_elapsed*/ true);
+        let fired = es.poll_pending(/*cooldown_elapsed*/ true, /*has_audio*/ true);
         assert!(matches!(fired, ElectionAction::StartElection { .. }));
         assert!(!es.has_pending(), "pending consumed once fired");
+    }
+
+    #[test]
+    fn a_deferred_election_is_dropped_once_it_is_silent() {
+        let mut es = ElectionState::new();
+        let _ = es.trigger("src", "me", 100, 0);
+        let _ = es.resolve("me");
+        let _ = es.trigger("src", "me", 100, 1);
+        assert!(es.has_pending());
+        assert!(matches!(es.poll_pending(true, false), ElectionAction::None));
+        assert!(!es.has_pending() && !es.is_active());
     }
 
     #[test]
@@ -722,38 +735,14 @@ mod tests {
     }
 
     #[test]
-    fn zone_standalone_advertises_device_name() {
-        assert_eq!(
-            decide_spotify_zone(false, false, true, "Home", "Kitchen"),
-            (true, "Kitchen".to_string())
-        );
-        assert_eq!(
-            decide_spotify_zone(true, false, true, "Home", "Kitchen"),
-            (true, "Kitchen".to_string())
-        );
-    }
-
-    #[test]
-    fn zone_coordinator_advertises_group_name() {
-        assert_eq!(
-            decide_spotify_zone(true, true, true, "Home", "Kitchen"),
-            (true, "Home".to_string())
-        );
-    }
-
-    #[test]
-    fn zone_coordinator_falls_back_to_device_name_when_group_unnamed() {
-        assert_eq!(
-            decide_spotify_zone(true, true, true, "", "Kitchen"),
-            (true, "Kitchen".to_string())
-        );
-    }
-
-    #[test]
-    fn zone_follower_is_suppressed() {
-        assert_eq!(
-            decide_spotify_zone(true, true, false, "Home", "Kitchen"),
-            (false, String::new())
-        );
+    fn only_the_coordinator_shows_up_for_a_group() {
+        let zone = |enabled, peers, coordinator, name| {
+            decide_spotify_zone(enabled, peers, coordinator, name)
+        };
+        assert_eq!(zone(false, false, true, "Home"), Zone::Alone);
+        assert_eq!(zone(true, false, true, "Home"), Zone::Alone);
+        assert_eq!(zone(true, true, true, "Home"), Zone::Group("Home".into()));
+        assert_eq!(zone(true, true, true, ""), Zone::Alone, "it has no name");
+        assert_eq!(zone(true, true, false, "Home"), Zone::Hidden);
     }
 }

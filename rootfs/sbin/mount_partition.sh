@@ -31,6 +31,12 @@ if [ -d /lsync/halo ] && [ ! -d /lsync/encore ]; then
     logger -t init "Migrated /lsync/halo to /lsync/encore"
 fi
 
+# ── 2aa. This speaker's own SSH password and host key ──
+# keep: here, before anything below creates /lsync/encore (a speaker without that folder
+# counts as new) and before init starts SSH. It can't stop the boot: it always returns,
+# and nothing below depends on it.
+sh /sbin/ssh_access.sh
+
 # ── 2b. Self-heal /lsync if wiped ──
 # /config → /lsync/misc/config, /data → /lsync/data1 (symlinks in stock rootfs).
 # If these are missing, WiFi/AP won't start. Restore from factory defaults baked
@@ -58,12 +64,15 @@ mkdir -p /lsync/data1/wifi /lsync/encore
 # that previously raced Encore for the single radio. start_ap.sh remains only as
 # the supervisor's crash/safe-mode fallback (encore_supervisor.sh), where Encore
 # is not running and cannot race.
-cd /sbin/ && ./wpa_supplicant_setup.sh & cd /
+(cd /sbin && /bin/sh ./wpa_supplicant_setup.sh) &
 /sbin/auto_wifi_firewall.sh &
 # USB RNDIS gadget: SSH/terminal/web over the USB cable, independent of WiFi.
 # Backgrounded and fully non-fatal — never blocks boot or WiFi recovery.
 # Run via `sh` so it works even if the +x bit didn't survive the overlay copy.
 [ -f /sbin/usb_gadget.sh ] && sh /sbin/usb_gadget.sh &
+# SSH over that cable, always with the default password, on port 2222. Doesn't need Encore.
+# keep: this is the way back in when nothing else works, so it is started again if it ends.
+[ -x /usr/bin/usb_ssh ] && (while :; do /usr/bin/usb_ssh >/tmp/usb_ssh.log 2>&1; sleep 5; done) &
 mkdir -p /data/spotify /lsync/encore
 
 # Create TUN device node for VPN (kernel has CONFIG_TUN=y)

@@ -7,9 +7,11 @@
 pub mod avdtp;
 pub mod avrcp;
 pub mod config;
+pub mod door;
 pub mod dsp;
 pub mod protocol;
 pub mod sdp;
+pub mod service;
 pub mod status;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

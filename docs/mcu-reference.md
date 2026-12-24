@@ -167,7 +167,7 @@ during MCU firmware update operations, not a user command.
 | 0x24DD | 1 | LED animation frame index |
 | 0x24E8 | 1 | LED external mode state (4=external active) |
 | 0x24E9 | 1 | TX active flag |
-| 0x2515 | 1 | Bluetooth LED state (set by cmd 0x0B, queried by cmd 0x0C) |
+| 0x2515 | 1 | Housing color (set by cmd 0x0B, queried by cmd 0x0C) |
 | 0x2516 | 1 | Mode variable (set by cmd 0x20) |
 | 0x2517 | 1 | Ack variable (set by cmd 0x22, queried by cmd 0x23) |
 | 0x2518 | 1 | Status variable (queried by cmd 0x26, cleared after read) |
@@ -218,11 +218,11 @@ if-else chain for 0x20-0x26.
 | 0x06 | 0xD79A | 6 | **NO-OP** | Falls through to dispatcher exit |
 | 0x07 | 0xD748 | 6 | Query mode | Response: [0x07, 0x256C contents] |
 | 0x08 | 0xD742 | 6 | LED fixed pattern | Sets r12=14, calls func_f67a (LED drawing with value 14). ARM sends this with 3s sleep before; not a reset |
-| 0x09 | 0xD722 | 6 | RGB LED set | Sets 3 LED channels: byte1=R(ch0), byte2=**G(ch2)**, byte3=**B(ch1)**. G/B swapped in hw channel routing — does NOT affect raw 39-byte frames |
+| 0x09 | 0xD722 | 6 | **Front and Bluetooth light** | byte1 = front amber (ch0), byte2 = front white (ch2), byte3 = light at the Bluetooth button (ch1). See below for the values |
 | 0x0A | 0xD718 | 6 | Single LED brightness | Sets brightness for currently selected LED |
-| 0x0B | 0xD710 | 6 | **Bluetooth LED** | Stores byte1 to 0x2515 — controls BT indicator LED. byte1=1 on, byte1=0 off. Read-back via 0x0C |
-| 0x0C | 0xD6FC | 6 | Query BT LED state | Response: [0x0C, 0x2515 contents] |
-| 0x0D | 0xD6F0 | 6 | Set LED index | Selects which LED (0-12) for 0x09/0x0A to address |
+| 0x0B | 0xD710 | 6 | Housing color | Stores byte1 to 0x2515: 0 is black, 1 is white. Read-back via 0x0C |
+| 0x0C | 0xD6FC | 6 | Query housing color | Response: [0x0C, 0x2515 contents] |
+| 0x0D | 0xD6F0 | 6 | Set LED index | Selects which LED (0-12) for 0x0A to address |
 | 0x0E | — | 41 | LED reset + frame | Handled in multi-byte RX path (not jump table). See LED protocol below |
 | 0x0F | 0xD618 | 6 | Button mode set | Clamps byte1 to max 7, looks up table at 0x2626 |
 | 0x10 | 0xD6EC | 6 | Bootloader transition | Sets r12=2, calls func_f67a. ARM sends this after bootloader version response (0x01,0x00), before firmware data upload |
@@ -251,20 +251,44 @@ Similarly for 0x11 (6 bytes) and 0x12 (129 bytes).
 | 0x21 | Exit external LED mode (return to internal/volume arc mode) |
 | 0x22 | Enter firmware upgrade mode (sets flag 0x24E8=1) |
 
-#### Commands 0x09/0x0A/0x0D — Individual LED Control
+#### Command 0x09 — Front Light and Bluetooth Light
+
+`09 <amber> <white> <bluetooth> 00 00` sets the two lights beside the ring. The front one has
+two colors, amber and white. The third byte is the light at the Bluetooth button. The MCU does
+the blinking by itself.
+
+| Value | Light |
+|-------|-------|
+| 0 | Off |
+| 1 | On |
+| 2 | Dim |
+| 3 | Blinks slowly |
+| 4 | Blinks fast |
+
+The MCU starts with the front light on amber. The original firmware used them like this:
+
+| Light | Shows | When |
+|-------|-------|------|
+| Front | White | Connected and ready |
+| Front | Amber | Otherwise |
+| Front | Amber, blinking fast | WiFi setup |
+| Front | White, blinking fast | Downloading an update |
+| Bluetooth | Blinks slowly | Pairing |
+| Bluetooth | On | A phone is connected |
+
+This comes from the `ledSet` handler in the original `mcu-interface` and from `audio-ui`, which
+calls it. An earlier version of this page took 0x09 for an RGB command for the ring.
+
+#### Commands 0x0A/0x0D — Single LED Control
 
 - `0D <index>`: Select LED 0-12 (0-11 = ring, 12 = center)
-- `09 <R> <G> <B>`: Set RGB (channel mapping: R=ch0, **G=ch2, B=ch1** — G/B swapped in hw routing; raw 39-byte frames use standard RGB, no swap needed)
-- `0A <brightness>`: Set single LED brightness
+- `0A <brightness>`: Set its brightness
 
-#### Command 0x0B — Bluetooth LED
+#### Command 0x0B — Housing Color
 
-Controls the dedicated BT indicator LED. `byte1=1` turns it on, `byte1=0` turns
-it off. Read-back via command 0x0C. Cross-referenced with ARM-side
-`mcu-interface.c` which calls this for BT pairing/connected states.
-
-This resolves the former "unknown Bluetooth LED mechanism" mystery — it was always
-an MCU I2C command.
+Tells the MCU the color of the speaker's housing: 0 is black, 1 is white. Command 0x0C reads it
+back. The original firmware calls these `setDeviceColor` and `getDeviceColor`. An earlier version
+of this page took them for the Bluetooth light.
 
 ### Volume Command (0x03) Details
 

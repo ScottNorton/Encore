@@ -1,11 +1,11 @@
 //! Subsystem vitality classification.
 //!
-//! Vital subsystems (watchdog, network, web, audio) trigger firmware
-//! restart if they crash beyond MAX_RESTARTS. Non-vital subsystems
-//! (Spotify, Bluetooth) degrade gracefully.
+//! Vital subsystems are started again however often they crash. The others
+//! (Spotify, Bluetooth) are given up after a few times, and the rest carries on.
 
-/// Vital subsystems that must never stop
-pub const VITAL_SUBSYSTEMS: &[&str] = &["watchdog", "network", "web", "audio"];
+/// Subsystems that must never stop. "services" isn't a music service, but
+/// decides which of them may play.
+pub const VITAL_SUBSYSTEMS: &[&str] = &["watchdog", "network", "web", "audio", "services"];
 
 /// Check if a subsystem name is vital
 pub fn is_vital(name: &str) -> bool {
@@ -22,6 +22,7 @@ mod tests {
         assert!(is_vital("network"));
         assert!(is_vital("web"));
         assert!(is_vital("audio"));
+        assert!(is_vital("services"));
     }
 
     #[test]

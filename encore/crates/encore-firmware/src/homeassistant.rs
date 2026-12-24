@@ -8,10 +8,12 @@
 
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
-use encore_common::protocol::{ClientMsg, LedAnimation, SpotifyAction, SubsystemState};
+use encore_common::protocol::{ClientMsg, LedAnimation, SubsystemState};
+use encore_common::service::Order;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
@@ -319,8 +321,10 @@ pub struct HomeAssistantSubsystem {
     client_tx: Option<mpsc::Sender<ClientMsg>>,
     /// WebSocket broadcast subscriber for caching group status.
     ws_rx: Option<tokio::sync::broadcast::Receiver<String>>,
+    /// How many connections there have been, also before the bridge had to start over.
+    connections: u64,
     /// Optional acoustic-sense update receiver (published under `encore/<slug>/sense/*`).
-    sense_rx: Option<mpsc::Receiver<crate::sense::SenseUpdate>>,
+    sense_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<crate::sense::SenseUpdate>>>>,
     /// Per-device topic slug for sense topics (config device name, sanitized).
     device_slug: String,
     names: Names,
@@ -342,6 +346,7 @@ impl HomeAssistantSubsystem {
             mqtt_password: password,
             client_tx,
             ws_rx: None,
+            connections: 0,
             sense_rx: None,
             device_slug: "invoke".to_string(),
             names: Names::default(),
@@ -374,7 +379,7 @@ impl HomeAssistantSubsystem {
         } else {
             slug
         };
-        self.sense_rx = Some(rx);
+        self.sense_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
     }
 
     fn handle_command(&mut self, topic: &str, payload: &[u8]) {
@@ -430,21 +435,16 @@ impl HomeAssistantSubsystem {
         } else if topic.ends_with("/media/command") {
             debug!("HA: media command: {}", payload_str);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&payload_str) {
-                match json.get("command").and_then(|v| v.as_str()).unwrap_or("") {
-                    "play" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Play));
-                    }
-                    "pause" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Pause));
-                    }
-                    "next" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Next));
-                    }
-                    "previous" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Previous));
-                    }
-                    _ => {}
-                }
+                let command = json.get("command").and_then(|v| v.as_str());
+                let order = match command.unwrap_or("") {
+                    "play" => Order::Play,
+                    "pause" => Order::Pause,
+                    "next" => Order::Next,
+                    "previous" => Order::Previous,
+                    _ => return,
+                };
+                let service = None; // whatever is in front
+                let _ = tx.try_send(ClientMsg::Order { service, order });
             }
         }
     }
@@ -454,6 +454,10 @@ impl HomeAssistantSubsystem {
 impl Subsystem for HomeAssistantSubsystem {
     fn name(&self) -> &'static str {
         "homeassistant"
+    }
+
+    fn can_restart(&self) -> bool {
+        true
     }
 
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
@@ -484,14 +488,22 @@ impl Subsystem for HomeAssistantSubsystem {
 
         // The connection has a task of its own, so nothing the bridge does can hold it up or
         // cut an attempt short. The task ends together with this function.
-        let (link_tx, mut link) = watch::channel(Link::default());
+        let (link_tx, mut link) = watch::channel(Link {
+            number: self.connections,
+            ..Default::default()
+        });
         let (command_tx, mut commands) = mpsc::channel(64);
         let mut connection = tokio::task::JoinSet::new();
         connection.spawn(keep_connected(eventloop, link_tx, command_tx));
 
         let mut ticker = interval(STATE_INTERVAL);
-        let mut ws_rx = self.ws_rx.take();
-        let mut sense_rx = self.sense_rx.take();
+        // Both are needed again if the bridge has to start over.
+        let next = self.ws_rx.as_ref().map(|rx| rx.resubscribe());
+        let mut ws_rx = std::mem::replace(&mut self.ws_rx, next);
+        let mut sense_rx = match &self.sense_rx {
+            Some(rx) => Some(rx.clone().lock_owned().await),
+            None => None,
+        };
         let sense_base = match self.names.id {
             Some(_) => self.names.topic("sense"),
             None => format!("{}/{}/sense", PREFIX, self.device_slug),
@@ -509,7 +521,10 @@ impl Subsystem for HomeAssistantSubsystem {
             tokio::select! {
                 changed = link.changed() => {
                     changed.context("the MQTT connection task ended")?;
-                    connected = link.borrow_and_update().up;
+                    (connected, self.connections) = {
+                        let link = link.borrow_and_update();
+                        (link.up, link.number)
+                    };
                     if connected {
                         info!("HA: MQTT connected");
                         // Every connection starts from nothing: the broker has forgotten the

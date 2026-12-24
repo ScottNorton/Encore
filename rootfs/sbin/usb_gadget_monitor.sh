@@ -11,6 +11,9 @@
 #
 # Lightweight: wakes every 10s, trivial CPU, never touches the watchdog.
 LOG=/lsync/usbg_monitor.log
+# keep: a command whose output can't be redirected isn't run at all. With /lsync broken, that
+# would be every step below, on the one link that has to work then.
+{ true >>"$LOG"; } 2>/dev/null || LOG=/tmp/usbg_monitor.log
 PIDFILE=/var/run/usb_gadget_monitor.pid
 IFIP=10.55.55.1
 IFMASK=255.255.255.0
@@ -58,6 +61,8 @@ reload_stack(){
   # 5s, not 1s: if Windows selective-suspended the port, a brief disconnect goes
   # unnoticed and it won't re-enumerate. A ~5s drop forces the host to notice.
   sleep 5
+  # Normally still loaded, and then this does nothing. The others need it.
+  insmod "$G/udc-core.ko" 2>/dev/null
   insmod "$G/mv_udc.ko" 2>/dev/null
   insmod "$G/libcomposite.ko" 2>/dev/null
   insmod "$G/g_ether.ko" 2>/dev/null

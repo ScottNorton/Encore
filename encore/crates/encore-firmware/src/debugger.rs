@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use tracing::{info, warn};
 
-const CRASH_DIR: &str = "/lsync/encore/crashes";
+pub const CRASH_DIR: &str = "/lsync/encore/crashes";
 const MAX_CRASHES: usize = 16;
 
 /// Global crash store — accessed by manager and web API.
@@ -87,30 +87,20 @@ impl CrashLog {
 }
 
 fn persist_crash(crash: &CrashSummary) {
-    if let Err(e) = std::fs::create_dir_all(CRASH_DIR) {
-        warn!("Debugger: failed to create crash dir: {}", e);
-        return;
-    }
-
-    let filename = format!(
-        "{}/{}-{}.json",
-        CRASH_DIR, crash.timestamp_secs, crash.subsystem
-    );
-
-    match serde_json::to_string_pretty(crash) {
-        Ok(json) => {
-            if let Err(e) = std::fs::write(&filename, json) {
-                warn!("Debugger: failed to write crash file: {}", e);
-            } else {
-                info!(
-                    "Debugger: crash recorded for [{}]: {}",
-                    crash.subsystem, crash.message
-                );
-            }
-        }
-        Err(e) => {
-            warn!("Debugger: failed to serialize crash: {}", e);
-        }
+    let written = crate::crashlog::LOGBOOK.write(|| {
+        std::fs::create_dir_all(CRASH_DIR)?;
+        let filename = format!(
+            "{}/{}-{}.json",
+            CRASH_DIR, crash.timestamp_secs, crash.subsystem
+        );
+        std::fs::write(filename, serde_json::to_string_pretty(crash)?)
+    });
+    match written {
+        Ok(()) => info!(
+            "Debugger: crash recorded for [{}]: {}",
+            crash.subsystem, crash.message
+        ),
+        Err(e) => warn!("Debugger: failed to write crash file: {}", e),
     }
 
     // Prune old crash files beyond MAX_CRASHES

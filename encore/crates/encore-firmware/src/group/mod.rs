@@ -11,6 +11,8 @@ pub mod follower;
 pub mod leader;
 pub mod peer;
 pub mod relay;
+#[cfg(test)]
+mod tests;
 pub mod tsf;
 pub mod wire;
 
@@ -21,7 +23,6 @@ use crate::plugin::Volume;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
 use clock::ClockSync;
-use discovery::PeerTable;
 use election::{ElectionAction, ElectionState, Zone};
 use encore_common::protocol::SubsystemState;
 use follower::JitterBuffer;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 use wire::{ChannelAssignment, GossipEntry, GroupPacket};
 
@@ -133,6 +135,8 @@ pub struct BtMeshSignal {
 
 /// State of a connected peer.
 struct ConnectedPeer {
+    /// The number of the connection that counts.
+    connection: u64,
     name: String,
     address: std::net::IpAddr,
     channel: ChannelAssignment,
@@ -628,11 +632,17 @@ impl Subsystem for GroupSubsystem {
             PeerManager::new(self.peer_id.clone(), self.device_name.clone(), self.channel);
         let mut peer_events = peer_mgr.take_event_rx();
 
-        // Start TCP listener
-        let _listener_handle = peer_mgr.start_listener();
+        // They end with this function. If it runs again, the ports have to be free.
+        let mut servers = JoinSet::new();
+
+        // Start TCP listener. Soloist runs on this speaker, too, and has no business here.
+        #[cfg(target_os = "linux")]
+        servers.spawn(peer_mgr.listen(crate::spotify::room::is_welcome));
+        #[cfg(not(target_os = "linux"))]
+        servers.spawn(peer_mgr.listen(|_| true));
 
         // UDP socket for audio streaming (fire-and-forget, no backpressure)
-        let udp_socket = match UdpSocket::bind(("0.0.0.0", peer::GROUP_AUDIO_PORT)).await {
+        let udp_socket = match UdpSocket::bind((peer::HERE, peer::GROUP_AUDIO_PORT)).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 warn!(
@@ -640,7 +650,7 @@ impl Subsystem for GroupSubsystem {
                     peer::GROUP_AUDIO_PORT,
                     e
                 );
-                Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
+                Arc::new(UdpSocket::bind((peer::HERE, 0)).await?)
             }
         };
         info!(
@@ -663,9 +673,12 @@ impl Subsystem for GroupSubsystem {
         // (tsf_us, mono_us, err_us, source ip) — a peer's shared-clock anchor.
         let (udp_tsfmap_tx, mut udp_tsfmap_rx) =
             mpsc::channel::<(u64, u64, u32, std::net::IpAddr)>(16);
+        // Where the members are. Nobody else is listened to here. A program on this speaker can't
+        // send from the address of another one, so this keeps Soloist out, too.
+        let (members, members_rx) = watch::channel::<Vec<std::net::IpAddr>>(Vec::new());
         {
             let sock = udp_socket.clone();
-            tokio::spawn(async move {
+            servers.spawn(async move {
                 let mut buf = vec![0u8; 8192]; // max AudioChunk ~3.9KB
                 loop {
                     let (n, src) = match sock.recv_from(&mut buf).await {
@@ -675,6 +688,9 @@ impl Subsystem for GroupSubsystem {
                     // Stamp arrival before any parsing so a ClockSyncResp's t4
                     // measures the wire, not our decode.
                     let arrival_us = clock::now_us();
+                    if !members_rx.borrow().contains(&src.ip()) {
+                        continue;
+                    }
                     if n < wire::HEADER_SIZE {
                         continue;
                     }
@@ -765,7 +781,6 @@ impl Subsystem for GroupSubsystem {
         // Live follower target set, re-read by the leader streaming task each
         // tick. Updated on every membership change while we are the leader.
         let shared_targets = leader::SharedTargets::new();
-        let mut discovery_table = PeerTable::new();
         let mut active_sources: HashSet<String> = HashSet::new();
         let mut election_state = ElectionState::new();
         let uptime_start = Instant::now();
@@ -781,8 +796,6 @@ impl Subsystem for GroupSubsystem {
         let mut release_leadership_at: Option<Instant> = None;
         let mut plays_alone = false;
         const LEADERSHIP_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-        // Track peers with pending duplicate disconnect events to ignore
-        let mut pending_dup_disconnects: HashMap<String, u32> = HashMap::new();
         // Reconnect queue: (peer_id, address, next_attempt_time, attempt_count)
         let mut reconnect_queue: VecDeque<(String, std::net::IpAddr, Instant, u32)> =
             VecDeque::new();
@@ -810,7 +823,6 @@ impl Subsystem for GroupSubsystem {
         // Timers
         let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(5));
         let mut clock_sync_interval = tokio::time::interval(std::time::Duration::from_millis(500));
-        let mut discovery_interval = tokio::time::interval(std::time::Duration::from_secs(30));
         let mut follower_drain_interval =
             tokio::time::interval(std::time::Duration::from_millis(2));
         let mut status_interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -840,43 +852,45 @@ impl Subsystem for GroupSubsystem {
             // instead of at every assignment. A follower's local sources (BT/Spotify/
             // Wyoming) pause so they can't play over the leader's synced stream.
             self.set_following(role == GroupRole::Follower);
+            members.send_if_modified(|now| {
+                let changed = !now.iter().eq(peers.values().map(|p| &p.address));
+                if changed {
+                    *now = peers.values().map(|p| p.address).collect();
+                }
+                changed
+            });
 
             tokio::select! {
                 // ── Peer events from TCP connections ──
                 event = peer_events.recv() => {
                     let Some(event) = event else { break };
                     match event {
-                        PeerEvent::Connected { peer_id, name, address, channel, writer } => {
-                            // Skip self-connections (shouldn't reach here after peer.rs fix, but guard)
-                            if peer_id == self.peer_id {
-                                info!("Group: ignoring self-connection event");
-                                continue;
-                            }
-
+                        // Whoever is refused here is disconnected, because `writer` is dropped.
+                        PeerEvent::Connected { connection, peer_id, name, address, channel, writer } => {
                             // Group mode off = deliberately ungrouped: reject inbound
                             // peers too, so another node still re-dialing us can't pull
-                            // us back in. Dropping `writer` here closes the connection.
-                            if !self.enabled {
-                                info!("Group: rejecting inbound peer {} ({}) — group mode off", name, peer_id);
-                                continue;
-                            }
-
-                            // If already connected to this peer, drop the duplicate
-                            if peers.contains_key(&peer_id) {
-                                info!("Group: dropping duplicate connection from {} ({})", name, peer_id);
-                                // Track that we expect a spurious Disconnected event
-                                *pending_dup_disconnects.entry(peer_id.clone()).or_insert(0) += 1;
-                                // Don't register writer — let the channel drop,
-                                // which closes the TCP write task and read loop
+                            // us back in.
+                            let refusal = if !self.enabled {
+                                Some("group mode is off")
+                            } else if peers.contains_key(&peer_id) {
+                                Some("this speaker is connected already")
+                            } else if peers.len() >= peer::MOST_PEERS {
+                                Some("the group is full")
+                            } else {
+                                None
+                            };
+                            if let Some(why) = refusal {
+                                peer_mgr.refuse(address, why);
                                 continue;
                             }
 
                             info!("Group: peer connected: {} ({}) at {}", name, peer_id, address);
 
                             // Register writer so PeerManager can send to this peer
-                            peer_mgr.add_writer(peer_id.clone(), writer);
+                            peer_mgr.add_writer(peer_id.clone(), address, writer);
 
                             peers.insert(peer_id.clone(), ConnectedPeer {
+                                connection,
                                 name,
                                 address,
                                 channel,
@@ -925,14 +939,9 @@ impl Subsystem for GroupSubsystem {
                             self.update_zone(&peers);
                             ctx.health.inc_msg();
                         }
-                        PeerEvent::Disconnected { peer_id } => {
-                            // Ignore disconnect events from dropped duplicate connections
-                            if let Some(count) = pending_dup_disconnects.get_mut(&peer_id) {
-                                *count -= 1;
-                                if *count == 0 {
-                                    pending_dup_disconnects.remove(&peer_id);
-                                }
-                                info!("Group: ignoring duplicate disconnect for {}", peer_id);
+                        PeerEvent::Disconnected { connection, peer_id } => {
+                            // Not if it was refused, or if it has come back already.
+                            if peers.get(&peer_id).is_none_or(|p| p.connection != connection) {
                                 continue;
                             }
 
@@ -943,7 +952,8 @@ impl Subsystem for GroupSubsystem {
                             peer_mgr.remove_writer(&peer_id);
 
                             // Schedule reconnect with exponential backoff
-                            if let Some(addr) = peer_addr {
+                            reconnect_queue.retain(|(id, ..)| *id != peer_id);
+                            if let Some(addr) = peer_addr.filter(|_| reconnect_queue.len() < peer::MOST_PEERS) {
                                 reconnect_queue.push_back((
                                     peer_id.clone(),
                                     addr,
@@ -989,12 +999,15 @@ impl Subsystem for GroupSubsystem {
                             self.update_zone(&peers);
                             ctx.health.inc_msg();
                         }
-                        PeerEvent::Packet { peer_id, packet } => {
+                        PeerEvent::Packet { connection, peer_id, packet } => {
+                            // Only members have a say, and not those who were refused.
+                            let member = peers.get_mut(&peer_id);
+                            let Some(peer) = member.filter(|p| p.connection == connection) else {
+                                continue;
+                            };
                             // Every packet proves liveness — update last_seen
-                            if let Some(peer) = peers.get_mut(&peer_id) {
-                                peer.last_seen = Instant::now();
-                                peer.missed_heartbeats = 0;
-                            }
+                            peer.last_seen = Instant::now();
+                            peer.missed_heartbeats = 0;
                             match packet {
                                 GroupPacket::ClockSyncReq { originate_us } => {
                                     // We're the leader: respond with timestamps
@@ -1080,7 +1093,8 @@ impl Subsystem for GroupSubsystem {
                                 GroupPacket::Heartbeat => {
                                     // last_seen already updated at top of Packet handler
                                 }
-                                GroupPacket::PeerInfo { name, channel } => {
+                                GroupPacket::PeerInfo { mut name, channel } => {
+                                    encore_common::service::tidy(&mut name, peer::LONGEST_NAME);
                                     if let Some(peer) = peers.get_mut(&peer_id) {
                                         peer.name = name;
                                         peer.channel = channel;
@@ -1104,16 +1118,6 @@ impl Subsystem for GroupSubsystem {
                                         // Skip already-connected peers
                                         if peers.contains_key(&entry.peer_id) { continue; }
 
-                                        info!("Group: gossip discovered peer {} at {}", entry.peer_id, entry.address);
-                                        discovery_table.upsert(discovery::DiscoveredPeer {
-                                            peer_id: entry.peer_id.clone(),
-                                            name: String::new(),
-                                            address: entry.address,
-                                            port: peer::GROUP_PORT,
-                                            channel: entry.channel,
-                                            group_name: entry.group_name.clone(),
-                                            last_seen: Instant::now(),
-                                        });
                                         peer_mgr.connect_to_peer(&entry.peer_id, entry.address);
                                     }
                                 }
@@ -1124,6 +1128,8 @@ impl Subsystem for GroupSubsystem {
                                     Self::handle_election_action(&action, &mut peer_mgr, &self.peer_id, our_score);
                                 }
                                 GroupPacket::ElectionVote { election_id, score, peer_id: voter_id } => {
+                                    // Everyone has one vote, and tells it to everyone.
+                                    if voter_id != peer_id { continue; }
                                     let action = election_state.handle_vote(election_id, &voter_id, score, &self.peer_id);
                                     if let ElectionAction::Winner { election_id: eid, ref winner_id, ref source, winner_score } = action {
                                         Self::apply_election_result(
@@ -1163,6 +1169,7 @@ impl Subsystem for GroupSubsystem {
                                     }
                                 }
                                 GroupPacket::RelayAssignment { target_peer_id, relay_peer_id } => {
+                                    if !peers.contains_key(&target_peer_id) { continue; }
                                     info!("Group: relay assignment: {} via {}", target_peer_id, relay_peer_id);
                                     if let Some(peer) = peers.get_mut(&target_peer_id) {
                                         peer.upstream_id = Some(relay_peer_id.clone());
@@ -1510,11 +1517,6 @@ impl Subsystem for GroupSubsystem {
                     }
                 }
 
-                // ── Discovery: expire old peers ──
-                _ = discovery_interval.tick() => {
-                    discovery_table.expire();
-                }
-
                 // ── Follower: drain jitter buffer into network_slot ──
                 _ = follower_drain_interval.tick() => {
                     if role == GroupRole::Follower {
@@ -1697,20 +1699,6 @@ impl Subsystem for GroupSubsystem {
                             && (self.party_mode || disc.group_name == self.group_name || disc.group_name.is_empty())
                         {
                             info!("Group: mDNS discovered peer {} ({}) at {}", disc.name, disc.peer_id, disc.address);
-                            let channel = match disc.channel.as_str() {
-                                "left" => wire::ChannelAssignment::Left,
-                                "right" => wire::ChannelAssignment::Right,
-                                _ => wire::ChannelAssignment::Stereo,
-                            };
-                            discovery_table.upsert(discovery::DiscoveredPeer {
-                                peer_id: disc.peer_id.clone(),
-                                name: disc.name,
-                                address: disc.address,
-                                port: disc.port,
-                                channel,
-                                group_name: disc.group_name,
-                                last_seen: Instant::now(),
-                            });
                             peer_mgr.connect_to_peer(&disc.peer_id, disc.address);
                         }
                     }

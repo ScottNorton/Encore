@@ -9,6 +9,7 @@ use super::protocol::{
     OutgoingMessage, PairAbort, PskCategory, BIN_TYPE_AUDIO, BIN_TYPE_JSON, CIPHER_SUITE_CHACHA,
     PROTOCOL_VERSION,
 };
+use crate::tickets::Ticket;
 use anyhow::{bail, ensure, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -79,14 +80,14 @@ pub struct Link {
     /// Attempts to pair since the last handshake.
     pairings: u32,
     /// Counts for as long as the connection exists.
-    _ticket: Arc<()>,
+    _ticket: Ticket,
 }
 
 impl Link {
     /// Answers a server that has just connected. How long that may take is up to the caller.
     pub async fn accept(
         stream: TcpStream,
-        ticket: Arc<()>,
+        ticket: Ticket,
         identity: Arc<Identity>,
     ) -> Result<Link> {
         stream.set_nodelay(true).ok();

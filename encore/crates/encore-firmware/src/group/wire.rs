@@ -17,7 +17,10 @@ const MAGIC: [u8; 2] = *b"HG";
 /// Wire protocol version.
 const VERSION: u8 = 1;
 /// Maximum payload size (1 MB) — prevents OOM on malformed packets.
-const MAX_PAYLOAD: u32 = 1_048_576;
+/// The longest are lists of speakers, and pieces of sound from older versions.
+const MAX_PAYLOAD: u32 = 16 * 1024;
+/// How many speakers one message can name.
+const MOST_IN_GOSSIP: usize = super::peer::MOST_PEERS;
 
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 12;
@@ -556,6 +559,7 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
             let count = u16::from_le_bytes(payload[0..2].try_into().unwrap()) as usize;
+            let count = count.min(MOST_IN_GOSSIP);
             let mut pos = 2;
             let mut peers = Vec::with_capacity(count);
             for _ in 0..count {

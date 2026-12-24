@@ -1,55 +1,72 @@
-//! TCP peer connection manager for the speaker group mesh.
+//! The TCP connections between the speakers of a group.
 //!
-//! Each group member listens on port 48200 and connects to discovered peers.
-//! To avoid duplicate connections, the speaker with the lexicographically
-//! smaller peer_id initiates the connection.
+//! Each speaker listens on port 48200 and connects to those it finds. So that there is only one
+//! connection between two of them, the one with the lower ID makes it.
+//!
+//! There are no passwords here, so everyone on the network can come in and pose as a speaker. All
+//! that a connection may take up is limited: time, places, and how much it says at once.
 
-use super::wire::{self, ChannelAssignment, GroupPacket, HEADER_SIZE};
+use super::wire::{self, ChannelAssignment, GroupPacket, PacketType, HEADER_SIZE};
+use crate::plugin::quota::Quota;
+use crate::tickets::{Ticket, Tickets};
+use anyhow::{bail, ensure, Context, Result};
+use encore_common::service::tidy;
 use std::collections::HashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
 use tracing::{info, trace, warn};
 
 /// TCP listen port for group mesh control connections.
 pub const GROUP_PORT: u16 = 48200;
 /// UDP port for group audio streaming (fire-and-forget, no backpressure).
 pub const GROUP_AUDIO_PORT: u16 = 48201;
+/// Tests stay on this computer.
+pub const HERE: Ipv4Addr = if cfg!(test) {
+    Ipv4Addr::LOCALHOST
+} else {
+    Ipv4Addr::UNSPECIFIED
+};
 
-/// Information about a connected peer.
-#[derive(Debug, Clone)]
-pub struct PeerState {
-    pub peer_id: String,
-    pub name: String,
-    pub address: std::net::IpAddr,
-    pub channel: ChannelAssignment,
-    pub clock: Option<ClockSyncState>,
-    pub connected: bool,
-}
+/// How many other speakers a group can have.
+pub const MOST_PEERS: usize = 32;
+/// Places for speakers that come back before anyone has noticed that they were gone.
+const SPARE: usize = 8;
+const MOST_FROM_ONE_ADDRESS: usize = 4;
+/// How long the other side may take to say who it is.
+const INTRODUCTION: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// Someone who takes nothing any more for this long is gone. Bluetooth can hold up the Wi-Fi of a
+/// speaker for more than ten seconds.
+const STUCK: Duration = Duration::from_secs(30);
+const LONGEST_ID: usize = 64;
+pub const LONGEST_NAME: usize = 64;
+/// The others decide how often they give a reason to write to the log.
+static LOG: Quota = Quota::new("Group");
 
-/// Serializable clock sync state for status reporting.
-#[derive(Debug, Clone)]
-pub struct ClockSyncState {
-    pub offset_us: i64,
-    pub rtt_us: u64,
-    pub samples: u32,
-}
-
-/// Events from the peer layer to the group subsystem.
+/// Events from the peer layer to the group subsystem. Each connection has its own number, because
+/// a speaker can have several for a moment, and only one of them counts.
 #[derive(Debug)]
 pub enum PeerEvent {
-    /// A new peer connected (either inbound or outbound).
+    /// A new peer connected (either inbound or outbound). It stays for as long as `writer` does.
     Connected {
+        connection: u64,
         peer_id: String,
         name: String,
-        address: std::net::IpAddr,
+        address: IpAddr,
         channel: ChannelAssignment,
         writer: PeerWriter,
     },
     /// A peer disconnected.
-    Disconnected { peer_id: String },
+    Disconnected { connection: u64, peer_id: String },
     /// Received a packet from a peer.
     Packet {
+        connection: u64,
         peer_id: String,
         packet: GroupPacket,
     },
@@ -74,25 +91,67 @@ impl PeerWriter {
     }
 }
 
+/// What a speaker says about itself.
+#[derive(Clone)]
+struct Introduction {
+    id: String,
+    name: String,
+    channel: ChannelAssignment,
+}
+
+/// Where connections have failed. Whoever has no luck tries again and again, so the reason is only
+/// logged once for each address, until it works from there.
+#[derive(Clone, Default)]
+struct Failures(Arc<Mutex<Vec<IpAddr>>>);
+
+impl Failures {
+    /// After this many addresses, someone is making them up.
+    const MOST: usize = 256;
+
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<IpAddr>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_news(&self, address: IpAddr) -> bool {
+        let mut list = self.list();
+        let is_news = list.len() < Failures::MOST && !list.contains(&address);
+        if is_news {
+            list.push(address);
+        }
+        is_news
+    }
+
+    fn tell(&self, address: IpAddr, why: impl std::fmt::Display) {
+        if self.is_news(address) {
+            info!("Group: no connection with {address}, and this is only said once: {why}");
+        }
+    }
+
+    fn forget(&self, address: IpAddr) {
+        self.list().retain(|a| *a != address);
+    }
+}
+
 /// Manages all TCP connections to group peers.
 pub struct PeerManager {
-    pub local_id: String,
-    pub local_name: String,
-    pub local_channel: ChannelAssignment,
+    us: Arc<Introduction>,
     writers: HashMap<String, PeerWriter>,
+    /// For the connections that this speaker is making.
+    calls: Tickets,
+    failures: Failures,
     event_tx: mpsc::Sender<PeerEvent>,
     event_rx: Option<mpsc::Receiver<PeerEvent>>,
     seq: u32,
 }
 
 impl PeerManager {
-    pub fn new(local_id: String, local_name: String, local_channel: ChannelAssignment) -> Self {
+    pub fn new(id: String, name: String, channel: ChannelAssignment) -> Self {
         let (event_tx, event_rx) = mpsc::channel(256);
         Self {
-            local_id,
-            local_name,
-            local_channel,
+            us: Arc::new(Introduction { id, name, channel }),
             writers: HashMap::new(),
+            calls: Tickets::new(1, MOST_PEERS),
+            failures: Failures::default(),
             event_tx,
             event_rx: Some(event_rx),
             seq: 0,
@@ -104,108 +163,67 @@ impl PeerManager {
         self.event_rx.take().expect("event_rx already taken")
     }
 
-    /// Start the TCP listener for inbound connections.
-    pub fn start_listener(&self) -> tokio::task::JoinHandle<()> {
-        let local_id = self.local_id.clone();
-        let local_name = self.local_name.clone();
-        let local_channel = self.local_channel;
-        let event_tx = self.event_tx.clone();
-
-        tokio::spawn(async move {
-            let listener = match TcpListener::bind(("0.0.0.0", GROUP_PORT)).await {
+    /// Lets other speakers in. `is_welcome` says whether an address may connect at all.
+    pub fn listen(
+        &self,
+        is_welcome: fn(SocketAddr) -> bool,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let (us, event_tx) = (self.us.clone(), self.event_tx.clone());
+        let failures = self.failures.clone();
+        async move {
+            let listener = match TcpListener::bind((HERE, GROUP_PORT)).await {
                 Ok(l) => l,
                 Err(e) => {
-                    warn!(
-                        "Group: failed to bind TCP listener on port {}: {}",
-                        GROUP_PORT, e
-                    );
+                    warn!("Group: failed to bind TCP listener on port {GROUP_PORT}: {e}");
                     return;
                 }
             };
             info!("Group: listening on port {}", GROUP_PORT);
-
-            loop {
-                match listener.accept().await {
-                    Ok((stream, addr)) => {
-                        info!("Group: inbound connection from {}", addr);
-                        let local_id = local_id.clone();
-                        let local_name = local_name.clone();
-                        let event_tx = event_tx.clone();
-                        tokio::spawn(async move {
-                            handle_connection(
-                                stream,
-                                addr.ip(),
-                                local_id,
-                                local_name,
-                                local_channel,
-                                event_tx,
-                                false,
-                            )
-                            .await;
-                        });
-                    }
-                    Err(e) => {
-                        warn!("Group: TCP accept error: {}", e);
-                    }
-                }
-            }
-        })
+            serve(listener, is_welcome, us, event_tx, failures).await
+        }
     }
 
     /// Initiate a connection to a discovered peer (if we should be the initiator).
-    pub fn connect_to_peer(
-        &self,
-        peer_id: &str,
-        address: std::net::IpAddr,
-    ) -> Option<tokio::task::JoinHandle<()>> {
+    pub fn connect_to_peer(&mut self, peer_id: &str, address: IpAddr) {
         // Only the speaker with the smaller peer_id initiates
-        if self.local_id.as_str() >= peer_id {
-            return None;
+        if self.us.id.as_str() >= peer_id {
+            return;
         }
-
         // Don't reconnect if already connected
-        if self.writers.contains_key(peer_id) {
-            return None;
+        if self.writers.contains_key(peer_id) || self.writers.len() >= MOST_PEERS {
+            return;
         }
+        // One attempt at a time is enough. Others will be made if this one fails.
+        let Some(ticket) = self.calls.take(address) else {
+            return;
+        };
 
-        let local_id = self.local_id.clone();
-        let local_name = self.local_name.clone();
-        let local_channel = self.local_channel;
-        let event_tx = self.event_tx.clone();
-        let peer_id_owned = peer_id.to_string();
-
-        Some(tokio::spawn(async move {
-            let addr = std::net::SocketAddr::new(address, GROUP_PORT);
-            info!("Group: connecting to peer {} at {}", peer_id_owned, addr);
-
-            match tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(addr))
-                .await
-            {
-                Ok(Ok(stream)) => {
-                    handle_connection(
-                        stream,
-                        address,
-                        local_id,
-                        local_name,
-                        local_channel,
-                        event_tx,
-                        true,
-                    )
-                    .await;
-                }
-                Ok(Err(e)) => {
-                    warn!("Group: connect to {} failed: {}", addr, e);
-                }
-                Err(_) => {
-                    warn!("Group: connect to {} timed out", addr);
-                }
+        let (us, event_tx) = (self.us.clone(), self.event_tx.clone());
+        let failures = self.failures.clone();
+        tokio::spawn(async move {
+            let calling = async {
+                let mut stream = TcpStream::connect((address, GROUP_PORT)).await?;
+                let them = introduce(&mut stream, &us, true).await?;
+                anyhow::Ok((stream, them))
+            };
+            let met = timeout(INTRODUCTION, calling).await;
+            drop(ticket);
+            match met.context("no answer").and_then(|met| met) {
+                Ok((stream, them)) => converse(stream, address, them, event_tx).await,
+                Err(why) => failures.tell(address, format!("{why:#}")),
             }
-        }))
+        });
     }
 
     /// Register a writer for a connected peer.
-    pub fn add_writer(&mut self, peer_id: String, writer: PeerWriter) {
+    pub fn add_writer(&mut self, peer_id: String, address: IpAddr, writer: PeerWriter) {
+        self.failures.forget(address);
         self.writers.insert(peer_id, writer);
+    }
+
+    /// Says why a speaker that has introduced itself can't stay.
+    pub fn refuse(&self, address: IpAddr, why: &str) {
+        self.failures.tell(address, why);
     }
 
     /// Remove a disconnected peer's writer.
@@ -246,183 +264,307 @@ impl PeerManager {
     }
 }
 
-/// Handle a TCP connection (either inbound or outbound).
-/// Performs PeerInfo handshake, then reads packets and forwards to event_tx.
-async fn handle_connection(
-    mut stream: TcpStream,
-    address: std::net::IpAddr,
-    local_id: String,
-    local_name: String,
-    local_channel: ChannelAssignment,
+async fn serve(
+    listener: TcpListener,
+    is_welcome: fn(SocketAddr) -> bool,
+    us: Arc<Introduction>,
     event_tx: mpsc::Sender<PeerEvent>,
-    is_initiator: bool,
+    failures: Failures,
 ) {
+    let mut tickets = Tickets::new(MOST_FROM_ONE_ADDRESS, MOST_PEERS + SPARE);
+    loop {
+        let (stream, from) = match listener.accept().await {
+            Ok(new) => new,
+            Err(e) => {
+                // Too many open files, for example. That doesn't change at once.
+                if LOG.take() {
+                    warn!("Group: TCP accept error: {}", e);
+                }
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let address = from.ip();
+        if !is_welcome(from) {
+            failures.tell(address, "a program on this speaker has no business here");
+            continue;
+        }
+        let Some(ticket) = tickets.take(address) else {
+            failures.tell(address, "too many connections at once");
+            continue;
+        };
+        let (us, event_tx, failures) = (us.clone(), event_tx.clone(), failures.clone());
+        tokio::spawn(async move {
+            match meet(stream, &us).await {
+                Ok((stream, them)) => converse(stream, address, them, event_tx).await,
+                Err(why) => failures.tell(address, format!("{why:#}")),
+            }
+            drop::<Ticket>(ticket);
+        });
+    }
+}
+
+/// Someone has connected.
+async fn meet(mut stream: TcpStream, us: &Introduction) -> Result<(TcpStream, Introduction)> {
+    let met = timeout(INTRODUCTION, introduce(&mut stream, us, false)).await;
+    let them = met.context("it didn't say who it is in time")??;
+    Ok((stream, them))
+}
+
+/// Both sides say who they are.
+async fn introduce(
+    stream: &mut TcpStream,
+    us: &Introduction,
+    we_called: bool,
+) -> Result<Introduction> {
     // Disable Nagle for low-latency audio streaming
     let _ = stream.set_nodelay(true);
 
-    // Handshake: send our PeerInfo with peer_id embedded in the name field
-    // Format: "peer_id\0display_name"
-    let our_info = wire::encode(
-        &GroupPacket::PeerInfo {
-            name: format!("{}\0{}", local_id, local_name),
-            channel: local_channel,
-        },
-        0,
+    // The ID is in front of the name: "peer_id\0display_name"
+    let hello = GroupPacket::PeerInfo {
+        name: format!("{}\0{}", us.id, us.name),
+        channel: us.channel,
+    };
+    stream.write_all(&wire::encode(&hello, 0)).await?;
+
+    let (kind, payload) = read_packet(stream).await?;
+    let Some(PacketType::PeerInfo) = kind else {
+        bail!("it doesn't introduce itself");
+    };
+    let GroupPacket::PeerInfo { name, channel } =
+        wire::decode_payload(PacketType::PeerInfo, &payload)?
+    else {
+        bail!("it doesn't introduce itself");
+    };
+    let (id, name) = name.split_once('\0').unwrap_or((&name, &name));
+    let mut name = name.to_string();
+    tidy(&mut name, LONGEST_NAME);
+    ensure!(
+        (1..=LONGEST_ID).contains(&id.len()) && !id.contains(char::is_control),
+        "its ID isn't one"
     );
-    if stream.write_all(&our_info).await.is_err() {
-        return;
-    }
+    // mDNS can discover our own service.
+    ensure!(id != us.id, "that is this speaker itself");
+    // When both connect at the same time, only one connection may stay.
+    ensure!(
+        we_called == (us.id.as_str() < id),
+        "the connection has to come from the other side"
+    );
+    Ok(Introduction {
+        id: id.to_string(),
+        name,
+        channel,
+    })
+}
 
-    // Read their PeerInfo
-    let mut header_buf = [0u8; HEADER_SIZE];
-    if stream.read_exact(&mut header_buf).await.is_err() {
-        return;
-    }
-    let (ptype_opt, _, payload_len) = match wire::read_header(&header_buf) {
-        Ok(h) => h,
-        Err(_) => return,
-    };
-    let ptype = match ptype_opt {
-        Some(p) => p,
-        None => return,
-    };
-    if ptype != wire::PacketType::PeerInfo {
-        warn!("Group: expected PeerInfo handshake, got {:?}", ptype);
-        return;
-    }
-    let mut payload = vec![0u8; payload_len as usize];
-    if stream.read_exact(&mut payload).await.is_err() {
-        return;
-    }
-    let peer_info = match wire::decode_payload(ptype, &payload) {
-        Ok(GroupPacket::PeerInfo { name, channel }) => (name, channel),
-        _ => return,
-    };
+async fn read_packet(
+    from: &mut (impl AsyncRead + Unpin),
+) -> io::Result<(Option<PacketType>, Vec<u8>)> {
+    let mut header = [0u8; HEADER_SIZE];
+    from.read_exact(&mut header).await?;
+    let (kind, _, length) = wire::read_header(&header)?;
+    let mut payload = vec![0u8; length as usize];
+    from.read_exact(&mut payload).await?;
+    Ok((kind, payload))
+}
 
-    // Parse peer_id and display name from "peer_id\0display_name"
-    let (peer_id, peer_name) = if let Some(idx) = peer_info.0.find('\0') {
-        (
-            peer_info.0[..idx].to_string(),
-            peer_info.0[idx + 1..].to_string(),
-        )
-    } else {
-        (peer_info.0.clone(), peer_info.0)
-    };
-    let peer_channel = peer_info.1;
-
-    // Reject self-connections (mDNS can discover our own service)
-    if peer_id == local_id {
-        info!(
-            "Group: dropping self-connection at {} [{}]",
-            address,
-            if is_initiator { "outbound" } else { "inbound" }
-        );
-        return;
-    }
-
-    info!(
-        "Group: handshake complete with {} ({}) at {} [{}]",
-        peer_name,
-        peer_id,
+/// Passes on what a speaker says until it is gone, or until nobody here wants to talk to it any
+/// more. The latter is so when its [`PeerWriter`] is dropped.
+async fn converse(
+    stream: TcpStream,
+    address: IpAddr,
+    them: Introduction,
+    event_tx: mpsc::Sender<PeerEvent>,
+) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let connection = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    let peer_id = them.id;
+    let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(512);
+    let hello = PeerEvent::Connected {
+        connection,
+        peer_id: peer_id.clone(),
+        name: them.name,
         address,
-        if is_initiator { "outbound" } else { "inbound" }
-    );
-
-    // Duplicate connection resolution: when both sides connect simultaneously,
-    // only the connection initiated by the smaller peer_id survives.
-    // The inbound side (larger peer_id) drops its inbound if it also initiated outbound.
-    if !is_initiator && local_id < peer_id {
-        // We have the smaller ID, so we should be the initiator.
-        // Drop this inbound — our outbound will be the canonical connection.
-        info!(
-            "Group: dropping duplicate inbound from {} (we should be initiator)",
-            peer_id
-        );
-        return;
-    }
-    if is_initiator && local_id >= peer_id {
-        // We have the larger ID, so we should NOT be the initiator.
-        // This shouldn't happen with the connect_to_peer guard, but defend against it.
-        info!(
-            "Group: dropping outbound to {} (they should be initiator)",
-            peer_id
-        );
+        channel: them.channel,
+        writer: PeerWriter { tx },
+    };
+    if event_tx.send(hello).await.is_err() {
         return;
     }
 
-    // Set up write channel
-    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(512);
-    let peer_writer = PeerWriter { tx: write_tx };
-
-    // Notify group subsystem of connection (includes writer for PeerManager)
-    let _ = event_tx
-        .send(PeerEvent::Connected {
-            peer_id: peer_id.clone(),
-            name: peer_name,
-            address,
-            channel: peer_channel,
-            writer: peer_writer,
-        })
-        .await;
-
-    // Split stream
     let (mut reader, mut writer) = stream.into_split();
-
-    // Write task: drain the mpsc channel and write to TCP
-    let write_handle = tokio::spawn(async move {
-        while let Some(data) = write_rx.recv().await {
-            if writer.write_all(&data).await.is_err() {
+    let writing = async {
+        while let Some(data) = outgoing.recv().await {
+            if !matches!(timeout(STUCK, writer.write_all(&data)).await, Ok(Ok(()))) {
                 break;
             }
         }
-    });
-
-    // Read loop: read header + payload, decode, forward
-    loop {
-        let mut hdr = [0u8; HEADER_SIZE];
-        if reader.read_exact(&mut hdr).await.is_err() {
-            break;
-        }
-        let (ptype_opt, _seq, payload_len) = match wire::read_header(&hdr) {
-            Ok(h) => h,
-            Err(e) => {
-                warn!("Group: bad header from {}: {}", peer_id, e);
-                break;
-            }
-        };
-        let mut payload = vec![0u8; payload_len as usize];
-        if payload_len > 0 && reader.read_exact(&mut payload).await.is_err() {
-            break;
-        }
-        // Unknown packet types are silently skipped (forward compatibility)
-        let Some(ptype) = ptype_opt else { continue };
-        match wire::decode_payload(ptype, &payload) {
-            Ok(packet) => {
-                if event_tx
-                    .send(PeerEvent::Packet {
-                        peer_id: peer_id.clone(),
-                        packet,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
+    };
+    let reading = async {
+        while let Ok((kind, payload)) = read_packet(&mut reader).await {
+            // Unknown packet types are silently skipped (forward compatibility)
+            let Some(kind) = kind else { continue };
+            let packet = match wire::decode_payload(kind, &payload) {
+                Ok(packet) => packet,
+                Err(e) => {
+                    if LOG.take() {
+                        warn!("Group: decode error from {}: {}", peer_id, e);
+                    }
+                    continue;
                 }
+            };
+            let event = PeerEvent::Packet {
+                connection,
+                peer_id: peer_id.clone(),
+                packet,
+            };
+            if event_tx.send(event).await.is_err() {
+                break;
             }
-            Err(e) => {
-                warn!("Group: decode error from {}: {}", peer_id, e);
-            }
+        }
+    };
+    tokio::select! {
+        _ = writing => {}
+        _ = reading => {}
+    }
+
+    let gone = PeerEvent::Disconnected {
+        connection,
+        peer_id,
+    };
+    let _ = event_tx.send(gone).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FREE_PORT: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
+
+    struct Port {
+        address: SocketAddr,
+        events: mpsc::Receiver<PeerEvent>,
+        failures: Failures,
+    }
+
+    async fn port(is_welcome: fn(SocketAddr) -> bool) -> Port {
+        let listener = TcpListener::bind(FREE_PORT).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, events) = mpsc::channel(16);
+        let failures = Failures::default();
+        let serving = serve(
+            listener,
+            is_welcome,
+            Arc::new(speaker("m")),
+            tx,
+            failures.clone(),
+        );
+        tokio::spawn(serving);
+        Port {
+            address,
+            events,
+            failures,
         }
     }
 
-    write_handle.abort();
+    fn speaker(id: &str) -> Introduction {
+        Introduction {
+            id: id.into(),
+            name: format!("Speaker {id}"),
+            channel: ChannelAssignment::Left,
+        }
+    }
 
-    // Notify disconnection
-    let _ = event_tx
-        .send(PeerEvent::Disconnected {
-            peer_id: peer_id.clone(),
-        })
-        .await;
+    /// Everything the other side still sends until it hangs up.
+    async fn rest(mut stream: TcpStream) -> usize {
+        let mut all = Vec::new();
+        let reading = stream.read_to_end(&mut all);
+        let _ = timeout(Duration::from_secs(5), reading)
+            .await
+            .expect("still connected");
+        all.len()
+    }
 
-    info!("Group: peer {} disconnected", peer_id);
+    #[tokio::test]
+    async fn who_isnt_welcome_hears_nothing() {
+        let port = port(|_| false).await;
+        let stream = TcpStream::connect(port.address).await.unwrap();
+        assert_eq!(rest(stream).await, 0);
+        assert_eq!(port.failures.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn who_says_nothing_has_to_go() {
+        let mut port = port(|_| true).await;
+        let stream = TcpStream::connect(port.address).await.unwrap();
+        assert!(rest(stream).await > 0, "our own introduction");
+        assert!(port.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn one_address_cant_take_all_places() {
+        let port = port(|_| true).await;
+        let mut waiting = Vec::new();
+        for _ in 0..MOST_FROM_ONE_ADDRESS {
+            let mut stream = TcpStream::connect(port.address).await.unwrap();
+            stream.read_u8().await.unwrap();
+            waiting.push(stream);
+        }
+        let one_more = TcpStream::connect(port.address).await.unwrap();
+        assert_eq!(rest(one_more).await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_real_speakers_get_in() {
+        let mut port = port(|_| true).await;
+        let long = "a".repeat(LONGEST_ID + 1);
+        for (id, why) in [
+            ("", "no ID"),
+            (&*long, "too long"),
+            ("a\nb", "would make up lines in the log"),
+            ("m", "itself"),
+            ("z", "should wait for our connection"),
+        ] {
+            let mut stream = TcpStream::connect(port.address).await.unwrap();
+            let _ = introduce(&mut stream, &speaker(id), true).await;
+            rest(stream).await;
+            assert!(port.events.try_recv().is_err(), "{why}");
+        }
+
+        let mut stream = TcpStream::connect(port.address).await.unwrap();
+        let them = introduce(&mut stream, &speaker("a"), true).await.unwrap();
+        assert_eq!((&*them.id, &*them.name), ("m", "Speaker m"));
+        let Some(PeerEvent::Connected {
+            connection,
+            peer_id,
+            writer,
+            ..
+        }) = port.events.recv().await
+        else {
+            panic!("not connected");
+        };
+        assert_eq!(peer_id, "a");
+
+        // Nobody wants to talk to it any more, so it can't go on talking.
+        drop(writer);
+        rest(stream).await;
+        let gone = port.events.recv().await;
+        assert!(
+            matches!(gone, Some(PeerEvent::Disconnected { connection: c, .. }) if c == connection)
+        );
+    }
+
+    #[test]
+    fn a_failure_is_only_news_once() {
+        let failures = Failures::default();
+        let from = |n: u16| IpAddr::from([192, 0, (n >> 8) as u8, n as u8]);
+        assert!(failures.is_news(from(1)) && !failures.is_news(from(1)));
+        assert!(failures.is_news(from(2)));
+        failures.forget(from(1));
+        assert!(failures.is_news(from(1)), "it had worked in between");
+        for n in 0..2_000 {
+            failures.is_news(from(n));
+        }
+        assert_eq!(failures.list().len(), Failures::MOST);
+    }
 }

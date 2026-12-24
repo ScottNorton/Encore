@@ -294,6 +294,7 @@ peers = ["192.168.1.100"]
 
 - All speakers on the same LAN subnet (or use bootstrap `peers` for cross-subnet)
 - TCP port 48200 and UDP port 48201 open between speakers
+- At most 33 speakers in a group
 - mDNS (UDP port 5353) for automatic discovery
 - No AP isolation / client isolation between speakers
 - Recommended: 5 GHz WiFi for lower jitter

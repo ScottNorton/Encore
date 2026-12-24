@@ -33,6 +33,7 @@ mod sense;
 mod spotify;
 mod ssh;
 mod subsystem;
+mod tickets;
 #[cfg(target_os = "linux")]
 mod vpn;
 mod wakeword;
@@ -105,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("Warning: could not rotate encore.log: {}", e);
         }
         let file_layer = match crashlog::RotatingWriter::new(
+            &crashlog::LOGBOOK,
             std::path::PathBuf::from("/lsync/encore/encore.log"),
             crashlog::LOG_MAX_BYTES,
         ) {

@@ -322,7 +322,8 @@ One limit remains. A speaker that never gets onto a network cannot learn the dat
 The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.).
 
 The simplest way is **Settings > System > Reboot > Factory Reset** in the dashboard. It clears
-the settings and the WiFi network, and the speaker comes back in setup mode. Your SSH password
+the settings, the WiFi network, the paired phones and all logs, and the speaker comes back in setup
+mode. Your SSH password
 stays. To remove it too, for example before giving the speaker away, use **Close SSH** above
 **Factory Reset** first and confirm with the Bluetooth button. SSH is then closed until a new
 password is set. A speaker still on the old shared password is closed by the reset.
@@ -337,8 +338,8 @@ previously saved wpa_supplicant networks.
 
 ```bash
 ssh root@encore.local
-rm -f /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
-rm -rf /lsync/encore/crashes
+rm -f /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/config.toml.tmp /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+rm -rf /lsync/encore/crashes /lsync/encore/encore.log* /lsync/encore/panic.log /lsync/data1/logs
 reboot
 ```
 
@@ -351,8 +352,8 @@ mode and present the setup wizard when you connect to the `Invoke-XXXX` access p
 ssh root@encore.local
 
 # Clear Encore config, and forget all paired phones
-rm -f /lsync/encore/bt_keys /lsync/encore/bt_names /lsync/encore/bt_last /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
-rm -rf /lsync/encore/crashes
+rm -f /lsync/encore/bt_keys /lsync/encore/bt_names /lsync/encore/bt_last /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/config.toml.tmp /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+rm -rf /lsync/encore/crashes /lsync/encore/encore.log* /lsync/encore/panic.log /lsync/data1/logs
 
 # Clear saved WiFi networks from wpa_supplicant
 wpa_cli -i wlan0 list_networks | tail -n +2 | cut -f1 | while read id; do

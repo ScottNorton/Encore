@@ -432,10 +432,12 @@ from `/dev/mtd1` and creates MTD sub-partitions in userspace.
 | SHM region 1 | 0x12000000 | 214 MB | Galois SHM driver — AMP/fusion IPC |
 | SHM region 2 | 0x1F600000 | 9 MB | Galois SHM driver — AMP/fusion IPC |
 
-How much memory Linux sees isn't the same in every measurement. One reading showed **248 MB**
-(MemTotal: 253952 kB), as if all of the SHM regions (214 + 9 = 223 MB) were held back. A
-speaker measured in December 2026 reports **451 MB** (MemTotal: 462308 kB), so that one doesn't hold all of it back. We don't
-know yet whether speakers differ. Check yours with `grep MemTotal /proc/meminfo`.
+The speaker has **512 MB** of RAM, and Linux can use most of it: a speaker measured in December 2026
+reports 451 MB (MemTotal: 462308 kB). An older reading showed only 248 MB (MemTotal: 253952 kB), as if
+all of the SHM regions (214 + 9 = 223 MB) were held back. Check yours with `grep MemTotal /proc/meminfo`.
+
+Nobody knows for sure what the rest is for. One guess is that it is shared with the GPU, which Encore
+never starts.
 
 The SHM regions are meant for Marvell's AMP framework and IPC with the **ZSP media co-processor** (Xtensa-based, MMIO
 0xF7C00000). The ZSP handles video decode/post-processing on Berlin media players via ICC

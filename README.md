@@ -39,9 +39,10 @@ the device works and pick up where the current work stops.
 
 | Area | Status |
 |------|--------|
-| Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware |
-| Music Assistant, multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
-| Home Assistant (MQTT) | Proof of concept: tested against a live Home Assistant instance with a single speaker. Group entities untested |
+| Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware. The new rule for pairing phones and the fixes for Bluetooth at 48 kHz still need a try with real phones |
+| Multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
+| Music Assistant | Implemented. Tested with the library that Music Assistant is built on, **not yet with a real Music Assistant** |
+| Home Assistant (MQTT) | Proof of concept: an earlier version was tested against a live Home Assistant instance with a single speaker, the current one only against a stand-in for the broker. Group entities untested |
 | Wyoming voice satellite | Implemented, **not yet validated end-to-end against a live instance** |
 | Wake word detection | Framework only. The built-in detector is a stub that never triggers; it needs a real engine |
 | Linux 6.1 kernel via kexec | Research in progress, documented in [docs/kernel-porting.md](docs/kernel-porting.md) |
@@ -95,7 +96,7 @@ you switch it on. See [Music Assistant](docs/sendspin.md).
 
 A single-page app compiled to WebAssembly, embedded in the firmware binary, and served from
 the speaker. Setup wizard, network configuration, Bluetooth pairing, EQ, LED animation editor,
-Spotify controls, speaker grouping, logs, and OTA updates all live here. It also installs as
+switches for the music services, speaker grouping, logs, and OTA updates all live here. It also installs as
 a PWA on a phone or desktop, and it comes in dark and light themes or follows your device.
 
 <p align="center">
@@ -132,11 +133,11 @@ channels to form pairs. See [docs/groups.md](docs/groups.md).
 
 ### Home Assistant (experimental)
 
-> Proof-of-concept stage: tested against a live Home Assistant instance with a single
-> speaker. The group-related entities have not been tested. Feedback is welcome.
+> Proof-of-concept stage: an earlier version was tested against a live Home Assistant instance
+> with a single speaker. The group-related entities have not been tested. Feedback is welcome.
 
 MQTT integration with auto-discovery. The speaker shows up as a light (the LED ring), a volume
-control, and sensors in Home Assistant. See [docs/home-assistant.md](docs/home-assistant.md).
+control, a switch for group mode, and sensors in Home Assistant. See [docs/home-assistant.md](docs/home-assistant.md).
 
 ### Wyoming Voice Satellite (experimental)
 
@@ -166,7 +167,7 @@ The two other lights work as they did in the original firmware:
 
 First boot brings up a setup AP (`Invoke-XXXX`, unique per device). A captive portal opens
 the dashboard, you enter WiFi credentials, and the speaker joins your network and announces
-itself as `encore.local` via mDNS. WireGuard
+itself as `encore.local` via mDNS, or under the name you give it. WireGuard
 ([boringtun](https://github.com/cloudflare/boringtun)) is available for remote access. A USB
 RNDIS gadget exposes the speaker at `10.55.55.1` over a USB cable, independent of WiFi, for
 setup and recovery (see [docs/usb-access.md](docs/usb-access.md)).
@@ -202,27 +203,29 @@ on the Invoke's dual-core Cortex-A7. Measured on the developer's device, idle us
 around 40 MB of RAM and a few percent CPU. Spotify's player is a program of its own and comes
 on top of that while Spotify is set up.
 
-| Subsystem | Purpose | Auto-Restart |
+| Subsystem | Purpose | Always restarts |
 |-----------|---------|:---:|
 | MCU | I2C hardware control: touch ring, DAC, IO expander, DSP firmware upload | |
 | Audio | Direct ALSA PCM (48 kHz, 32-bit stereo), lock-free mixer, capture path, resampler | Yes |
 | Network | WiFi (wpa_supplicant), access point, firewall, mDNS | Yes |
 | Web | HTTPS server, REST API, WebSocket, embedded WASM dashboard | Yes |
 | Watchdog | SoC hardware watchdog, 10 s pet interval (the MCU has no watchdog of its own) | Yes |
+| Services | The socket that Spotify, Bluetooth, and Music Assistant plug into: whose turn it is, and who gets the button | Yes |
 | Spotify | Spotify Connect through Spotify's own player, run from RAM in a sandbox | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
 | Sendspin | Player for Music Assistant, in time with other speakers | |
 | Wyoming | Voice satellite (TCP port 10700), mic streaming | |
 | Home Assistant | MQTT bridge with auto-discovery | |
 | VPN | WireGuard tunnel via boringtun | |
-| LED | Ring animations at 30 fps, MCU button events | |
+| LED | Ring animations at 30 fps, the two other lights, buttons and volume ring | |
 | Group | Multi-speaker synchronized playback | |
 | Wake Word | Detection framework (stub detector, needs an engine) | |
 | Sense | Optional: reports to Home Assistant whether the room is quiet, active, or loud | |
 
-Subsystems marked auto-restart recover from crashes automatically. The audio mixer is
-lock-free (ring buffers, no mutexes on the real-time path) and mixes all sources with
-automatic ducking during voice playback.
+Every subsystem is started again after a crash. Those marked here always are, the others up to three
+times. After that, the Health page has a **Restart** button for most of them. The audio mixer is
+lock-free (ring buffers, no mutexes on the real-time path). Music gets quieter while the voice
+assistant speaks, and Spotify pauses.
 
 ```
 encore/                   Rust workspace
@@ -267,7 +270,7 @@ assignments, and audio signal path.
 - A Harman Kardon Invoke (any revision)
 - A computer with Linux or [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) (Ubuntu) for firmware packaging
 - A USB-A to USB Mini-B cable (first flash only)
-- [Rust](https://rustup.rs/) with `cargo-zigbuild` and `wasm-pack`
+- [Rust](https://rustup.rs/) with `cargo-zigbuild` and `wasm-pack`, and Python 3
 
 ### Build
 
@@ -288,9 +291,11 @@ to get it and how to set up the `uboot/` directory. After the first flash, updat
 the air:
 
 1. In the dashboard, open **Settings > System > Firmware update**
-2. Upload `rootfs.squashfs` for a full system update, or just the Encore binary for a
-   firmware-only update
+2. Upload `rootfs.squashfs` for a full system update, or just the Encore binary for a quicker one
 3. The speaker flashes itself and reboots
+
+Coming from version 0.1? Read [what to do after the update](docs/flashing.md#updating-from-01-to-02):
+Spotify needs a new setup, for example.
 
 ### First Boot
 
@@ -326,7 +331,7 @@ Guides for using and building Encore:
 | Guide | |
 |-------|-|
 | [Build Guide](docs/build-guide.md) | Toolchain setup, end-to-end build |
-| [Flashing](docs/flashing.md) | USB boot, OTA updates, recovery |
+| [Flashing](docs/flashing.md) | USB boot, OTA updates, updating from 0.1, recovery |
 | [USB Access](docs/usb-access.md) | Reach the speaker over USB at `10.55.55.1` (dashboard, SSH, recovery) |
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
 | [Spotify](docs/spotify.md) | Setup, what to do when it doesn't work, how it works |
@@ -350,6 +355,7 @@ extend the platform:
 | [Kernel Porting](docs/kernel-porting.md) | Boot security analysis, Linux 6.1 porting status |
 | [Kexec Method](docs/kexec-method.md) | Runtime kernel replacement, research log |
 | [Porting Status](docs/encore-porting-status.md) | Stock component cross-reference audit |
+| [Feature Gaps](docs/feature-and-hardware-gaps.md) | What the original firmware does that Encore doesn't |
 
 ## Credits
 
@@ -368,14 +374,17 @@ work on this device possible.
 
 Thanks to everyone who has sent in fixes and features:
 
-- [SoyG](https://github.com/SoyG): Bluetooth sound over SBC, Wi-Fi at boot, and Home Assistant
-  settings that survive a restart
+- [SoyG](https://github.com/SoyG): Bluetooth sound over SBC, aptX, and aptX HD, Wi-Fi at boot, and
+  Home Assistant settings that survive a restart
 - [Coasterfreak212](https://github.com/Coasterfreak212): the player for Music Assistant, live
   Health and Logs pages, the version check before an update, and the smooth volume ring
 - [sp45m](https://github.com/sp45m): the firmware update page, and Wi-Fi at boot in images built
   on Linux
 - [Saied Tahaghoghi](https://github.com/saiedtahaghoghi): found and fixed the Home Assistant
   settings bug independently
+- [mikefarinha](https://github.com/mikefarinha): the
+  [report](https://github.com/ScottNorton/Encore/issues/29) that led to the right speed and steady
+  sound over Bluetooth
 
 ## Contributing
 
@@ -407,5 +416,5 @@ under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 The stock firmware itself (the kernel image, the bootloader, and the vendor's userland) is not
 in this repository, and neither are Spotify's player and logo. A few pieces from other projects are, each under its own license: the
-Bluetooth codecs, the dashboard font, the USB gadget kernel modules, and some Marvell WLAN
-configuration files. [LEGAL.md](LEGAL.md) lists them and says where their source is.
+Bluetooth codecs, the dashboard font, the USB gadget kernel modules, some Marvell WLAN
+configuration files, and the Gradle wrapper for the Android app. [LEGAL.md](LEGAL.md) lists them and says where their source is.

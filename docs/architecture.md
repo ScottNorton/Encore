@@ -12,50 +12,53 @@ Stock vendor components (kernel, bootloader, init, WiFi drivers) are preserved, 
 Power on
   → Bootloader (Marvell, NAND partition 0)
   → Kernel 3.8.13 (encrypted, NAND partition 2)
-  → init.rc (Android-style init)
-    → servicemanager (binder IPC — wpa_supplicant, adbd, dhcpcd depend on it)
-    → startup.sh (stock — launches LibreEnv, LibreManager, yani_service)
-    → run-podium.sh (our no-op stub — satisfies init.rc service entry)
-    → /etc/init.d/S00audiomute  — mute amplifier via i2c_mute (C binary)
-    → /etc/init.d/S01firewall   — iptables rules
-    → /etc/init.d/S02bootlog    — persistent boot logging
+  → init.rc (Android-style init, stock)
     → /sbin/mount_partition.sh  — OUR MAIN ENTRY POINT
+      → i2c_mute                  (mute the amplifier)
       → mount /factory_setting and /lsync (persistent storage)
       → ssh_access.sh             (this speaker's own SSH password and host key)
-      → wpa_supplicant_setup.sh (stock WiFi init)
-      → auto_wifi_firewall.sh &   (backgrounded — connect WiFi + activate firewall)
+      → wpa_supplicant_setup.sh & (backgrounded — loads the WiFi driver)
+      → auto_wifi_firewall.sh &   (backgrounded — waits for WiFi, sets DNS, runs S01firewall)
       → usb_gadget.sh &           (backgrounded — USB RNDIS gadget: usb0 at 10.55.55.1)
       → usb_ssh &                 (backgrounded — SSH over the USB cable, port 2222)
-      → encore_supervisor.sh      (foreground — watchdog + crash monitor + Encore launch)
+      → put a staged update in place
+      → encore_supervisor.sh &    (backgrounded — watchdog + crash monitor + Encore launch)
+    → Dropbear (SSH, port 22)
+    → startup.sh (stock — launches servicemanager, LibreEnv, LibreManager, yani_service)
+    → run-podium.sh (our no-op stub — satisfies init.rc service entry)
 ```
+
+The image also contains `S00audiomute` and `S02bootlog` in `/etc/init.d/`. `init.rc` doesn't start
+them, and neither does any script in this repository, so they may never run.
 
 ### Why Keep Stock Services?
 
-`servicemanager` is critical — it provides the binder IPC that `wpa_supplicant`, `adbd` (ADB daemon), and `dhcpcd` use. Removing it breaks WiFi and remote access. Other stock services (`LibreEnv`, `LibreManager`, `yani_service`) are harmless behind the firewall and may have undocumented dependencies.
+`servicemanager` is critical — it provides the binder IPC that `wpa_supplicant` and `dhcpcd` use. Removing it breaks WiFi. Other stock services (`LibreEnv`, `LibreManager`, `yani_service`) are harmless behind the firewall and may have undocumented dependencies.
 
 `run-podium.sh` is replaced with a no-op (`exec sleep 999999`) to satisfy init.rc's service entry without actually starting the Harman service orchestrator.
 
 ## Encore Subsystems
 
-Encore is a single binary that handles all device functionality. Each subsystem implements an async `Subsystem` trait with independent lifecycle management. Vital subsystems auto-restart on crash.
+Encore is a single binary that handles all device functionality. Each subsystem implements an async `Subsystem` trait and runs in a task of its own (`manager.rs`). One that crashes is started again after a second. A vital one is started again each time, up to 255 times. The others are given up after three crashes and shown as `Degraded` on the Health page, until somebody presses **Restart** there. Bluetooth, the music services, voice, Home Assistant, and the room sensor have that button. A music service also tries again when its switch is used.
 
 | Subsystem | Purpose | Vital |
 |-----------|---------|-------|
-| `mcu/` | I2C hardware: MCU (0x36), IO Expander (0x20), DAC (0x4C), DSP SPI upload | no |
+| `mcu/` | I2C hardware: MCU (0x36), IO Expander (0x20), DAC (0x4C), DSP SPI upload. Drivers that `audio/` and `led.rs` use, not a task of its own | – |
 | `audio/` | Direct ALSA PCM (48kHz S32_LE), lock-free mixer, resampler | yes |
-| `network/` | wpa_supplicant control, firewall, AP mode, mDNS (`encore.local`), NTP, DNS management, RPS | yes |
+| `network/` | wpa_supplicant control, firewall, AP mode, mDNS (`encore.local`), DNS management, RPS | yes |
 | `web/` | Axum HTTPS server, REST API, WebSocket, embedded WASM dashboard | yes |
 | `watchdog.rs` | SoC `/dev/watchdog` (10s pet) — MCU has no watchdog | yes |
-| `plugin/` | The socket every music service plugs into: whose turn it is, orders, what the dashboard shows ([details](plugins.md)) | yes |
+| `plugin/` | The socket every music service plugs into: whose turn it is, orders, what the dashboard shows ([details](plugins.md)). `services` on the Health page | yes |
 | `spotify/` | Plugin: downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
 | `sendspin/` | Plugin: lets Music Assistant play here, in time with other speakers ([details](sendspin.md)) | no |
 | `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ). Uses the same socket | no |
 | `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
 | `vpn/` | WireGuard via boringtun (userspace TUN) | no |
-| `led.rs` | LED animation (13 of 15 LEDs controlled, 30fps), MCU events | no |
+| `led.rs`, `lights.rs` | LED ring (13 LEDs, 30fps), the front light and the one at the Bluetooth button, buttons and volume ring | no |
+| `ssh/` | This speaker's own SSH password and host key ([below](#ssh-access)). Runs once at the start and when asked | – |
 | `group/` | Multi-speaker sync: mDNS discovery, leader/follower, clock sync, jitter buffer | no |
-| `wakeword/` | Wake word framework (pluggable detector trait, stub currently) | no |
+| `wakeword/` | Wake word framework (pluggable detector trait, stub currently). A plain task, not a subsystem | – |
 | `sense.rs` | Optional: watches the microphone level and reports quiet, activity, and loud sounds over MQTT | no |
 
 ### Hardware Constraints
@@ -98,10 +101,11 @@ The AP is kept active for remote access.
 |-------------|-----------|---------|
 | `/factory_setting` | yaffs2 | Factory calibration data (read-only in practice) |
 | `/lsync` | yaffs2 | User data: config, logs, WiFi credentials, Encore binary |
-| `/data` | tmpfs | Runtime data: WiFi state |
+| `/data` | link to `/lsync/data1` | Saved WiFi networks (`/data/wifi`) and boot logs |
+| `/tmp`, `/run` | tmpfs | Script logs, uploads of the full firmware |
 | `/run/encore-spotify` | tmpfs | Spotify's player with its libraries, data and cache |
 
-Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at startup).
+Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at startup). The dashboard and the parts that change settings all save it through one place (`plugin/settings.rs`).
 
 ## Firewall
 
@@ -184,7 +188,7 @@ The WebSocket at `/ws` carries bidirectional messages:
   EQ/DRC state, DSP info, group sync status, boot mode, WiFi connect results,
   time sync status, network info with signal quality
 - **ClientMsg** (dashboard → firmware): volume control, orders for whatever plays, Bluetooth
-  management, LED animations, WiFi config, EQ/DRC parameters, DSP register access,
+  management, LED animations, WiFi config, EQ/DRC parameters, DAC register access, DSP messages,
   speaker group settings, group channel assignment, debug mode, subsystem restart
 
 Messages use JSON encoding. See `encore-common/src/protocol.rs` for the complete
@@ -202,11 +206,11 @@ The web dashboard is a single-page WASM application (`encore-wasm` crate) embedd
 
 ## Wake Word Framework
 
-Encore includes a pluggable wake word detection framework in the `wakeword/` subsystem. It runs continuously on microphone input and triggers voice sessions when a wake word is detected.
+Encore includes a pluggable wake word detection framework in `wakeword/`. It runs continuously on microphone input and is meant to start a voice session when a wake word is detected. It isn't finished: see [what is missing](#implementing-a-custom-engine).
 
 ### WakeWordDetector Trait
 
-The detection engine is abstracted behind a `WakeWordDetector` trait that accepts 16 kHz mono S16 (signed 16-bit) audio samples and returns an optional detection result. Any engine that implements this trait can be plugged into Encore without modifying the subsystem wiring.
+The detection engine is abstracted behind a `WakeWordDetector` trait that accepts 16 kHz mono S16 (signed 16-bit) audio samples and returns an optional detection result.
 
 The current implementation uses a **stub detector** that always returns `None` -- it never triggers. This allows the framework to compile and run without pulling in a real inference engine.
 
@@ -220,17 +224,18 @@ Idle  -->  Active  -->  Responding  -->  Idle
 ```
 
 - **Idle**: Microphone audio flows to the wake word detector. LED ring is in its normal state.
-- **Active**: Wake word detected. LED ring shows a listening animation. Microphone audio is streamed to the Wyoming voice pipeline (or other STT backend) for speech-to-text processing.
-- **Responding**: STT result received and sent to the assistant. TTS audio plays through the speaker. LED ring shows a speaking animation. Once playback completes, the session returns to Idle.
+- **Active**: Wake word detected here or by Home Assistant. Encore asks for the listening animation (`L_101_c_listening`, which Harman's last firmware [doesn't have](mcu-reference.md#animation-files)).
+- **Responding**: The answer from Home Assistant plays through the speaker. Once playback completes, the session returns to Idle. Active and Responding both end after 30 seconds without news.
 
 ### Implementing a Custom Engine
 
 To add a real wake word engine:
 
 1. Implement the `WakeWordDetector` trait in a new module under `wakeword/`.
-2. The `detect` method receives a slice of `i16` samples (16 kHz, mono) and returns `Option<Detection>` with the wake word label and confidence score.
-3. Register the new detector in the subsystem initialization (replace the stub).
-4. The engine should be lightweight enough to run continuously on a single Cortex-A7 core alongside all other subsystems.
+2. The `feed` method receives a slice of `i16` samples (16 kHz, mono) and returns `Option<Detection>`: the name of the wake word, and how many samples ago it started. `reset` clears the engine's state after a session.
+3. Put the new detector in place of `StubDetector` in `main.rs`.
+4. Connect a detection to the voice pipeline. So far it only changes the state above and the LED ring: nothing receives the `VoiceEvent`s yet, and the Wyoming satellite isn't told.
+5. The engine should be lightweight enough to run continuously on a single Cortex-A7 core alongside all other subsystems.
 
 ### Potential Engines
 

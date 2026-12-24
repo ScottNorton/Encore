@@ -32,6 +32,7 @@ enum Do {
     Turn(bool),
     Order(Order),
     Open(&'static str),
+    OpenSettings,
 }
 
 impl Do {
@@ -39,16 +40,24 @@ impl Do {
         match self {
             Do::Order(order) => services::order_shown(order),
             Do::Open(place) => dom::go_to(place),
+            Do::OpenSettings => open_settings(),
             Do::Turn(on) => {
-                let id = crate::state::with(|s| s.services.shown().map(|s| s.id.clone()));
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Some(id) = id {
+                if let Some(id) = shown() {
+                    wasm_bindgen_futures::spawn_local(async move {
                         services::change(&id, Change::power(on)).await;
-                    }
-                });
+                    });
+                }
             }
         }
     }
+}
+
+fn shown() -> Option<String> {
+    crate::state::with(|s| s.services.shown().map(|s| s.id.clone()))
+}
+
+fn open_settings() {
+    crate::pages::services::open(&shown().unwrap_or_default());
 }
 
 /// `None` if this dashboard doesn't know how to do it. The button is left out then.
@@ -57,7 +66,9 @@ fn meaning(press: Press, service: &Service) -> Option<Do> {
         Press::TurnOn => Do::Turn(true),
         Press::TurnOff => Do::Turn(false),
         Press::Retry => Do::Order(Order::Retry),
-        Press::OpenPage => Do::Open(services::page(service)?.0),
+        Press::OpenPage => {
+            services::page(service).map_or(Do::OpenSettings, |(place, _)| Do::Open(place))
+        }
         Press::Unknown => return None,
     })
 }
@@ -135,10 +146,7 @@ fn render_credit(player: &web_sys::Element) {
 
     let settings = dom::el("button", "player-settings", None);
     settings.set_id("player-settings");
-    dom::on_click(&settings, || {
-        let id = crate::state::with(|s| s.services.shown().map(|s| s.id.clone()));
-        crate::pages::services::open(&id.unwrap_or_default());
-    });
+    dom::on_click(&settings, open_settings);
     dom::append(player, &settings);
 }
 
@@ -376,7 +384,12 @@ mod tests {
         let retry = Do::Order(Order::Retry);
         let page = Do::Open("settings/devices");
         assert_eq!(does("bluetooth"), [on, retry, page, off]);
-        assert_eq!(does("radio"), [on, retry, off], "it has no page here");
+        let settings = Do::OpenSettings;
+        assert_eq!(
+            does("radio"),
+            [on, retry, settings, off],
+            "it has no page here"
+        );
     }
 
     #[test]

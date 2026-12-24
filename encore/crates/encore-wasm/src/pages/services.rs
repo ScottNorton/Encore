@@ -9,7 +9,8 @@ use crate::components::{logo, section_header, toast};
 use crate::dom;
 use crate::services::{self, change};
 use encore_common::service::{Change, Control, Service, Setting, Value};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use wasm_bindgen::JsCast;
 
@@ -18,8 +19,8 @@ thread_local! {
     static DRAWN: RefCell<Vec<Service>> = const { RefCell::new(Vec::new()) };
     /// The service that someone wants to see on this page.
     static WANTED: RefCell<String> = const { RefCell::new(String::new()) };
-    /// How often a number has been set.
-    static SET: Cell<u32> = const { Cell::new(0) };
+    /// How often each number has been set.
+    static SET: RefCell<HashMap<String, u32>> = RefCell::default();
 }
 
 /// Leads to the settings of a service.
@@ -220,15 +221,14 @@ fn number(
     }
     let place = (id.to_string(), service.to_string(), setting.key.clone());
     let (typed_into, limits) = (place.clone(), range.clone());
-    dom::on_change(&field, move |text| {
-        if let Ok(n) = text.trim().parse::<u32>() {
-            set_number(&typed_into, n.clamp(*limits.start(), *limits.end()));
-        }
+    dom::on_change(&field, move |text| match text.trim().parse::<u32>() {
+        Ok(n) => set_number(&typed_into, n.clamp(*limits.start(), *limits.end())),
+        Err(_) => dom::set_value(&typed_into.0, &value.to_string()),
     });
     let button = |sign: &str, what: &str, up: bool| {
         let button = dom::el("button", "btn", Some(sign));
         button.set_id(&format!("{id}-{what}"));
-        dom::set_attr(&button, "aria-label", &format!("{what} {}", setting.name));
+        dom::set_attr(&button, "aria-label", &format!("{}, {what}", setting.name));
         let (place, limits) = (place.clone(), range.clone());
         dom::on_click(&button, move || {
             let now = dom::value(&place.0).and_then(|text| text.parse().ok());
@@ -237,7 +237,7 @@ fn number(
         button
     };
     let unit = dom::el("span", "text-muted text-sm", Some(unit));
-    let (less, more) = (button("\u{2212}", "Less", false), button("+", "More", true));
+    let (less, more) = (button("\u{2212}", "less", false), button("+", "more", true));
     for el in [&less, &field, &unit, &more] {
         dom::append(&all, el);
     }
@@ -259,12 +259,15 @@ fn stepped(from: u32, up: bool, step: u32, range: &RangeInclusive<u32>) -> u32 {
 /// the speaker's flash. So only the last one goes there.
 fn set_number((id, service, key): &(String, String, String), n: u32) {
     dom::set_value(id, &n.to_string());
-    let turn = SET.get().wrapping_add(1);
-    SET.set(turn);
-    let (service, key) = (service.clone(), key.clone());
+    let turn = SET.with_borrow_mut(|set| {
+        let times = set.entry(id.clone()).or_default();
+        *times = times.wrapping_add(1);
+        *times
+    });
+    let (id, service, key) = (id.clone(), service.clone(), key.clone());
     dom::set_timeout(
         move || {
-            if SET.get() == turn {
+            if SET.with_borrow(|set| set.get(&id) == Some(&turn)) {
                 send(&service, &key, Value::Number(n));
             }
         },

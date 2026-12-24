@@ -7,8 +7,14 @@
 //!
 //! So the thread knocks and waits, before it reads or sends anything. The main loop reads everything
 //! the kernel has said so far, turns away whoever has to go, and only answers then.
+//!
+//! The device may have left in the meantime, and be back with another connection, or somebody else
+//! with its address. What it has sent before could still be read. So a yes only counts for a
+//! connection that is still there: with one address, there is only one link at a time.
 
+use super::l2cap;
 use encore_common::door::Address;
+use std::os::fd::{AsRawFd, OwnedFd};
 use tokio::sync::{mpsc, oneshot};
 
 /// What a connection is for.
@@ -39,20 +45,23 @@ impl Knocks {
     }
 
     /// Waits for the answer. If nobody is there to give one, that is a no.
-    pub fn lets_in(&self, who: &Address, wants: Wants) -> bool {
+    pub fn lets_in(&self, connection: &OwnedFd, who: &Address, wants: Wants) -> bool {
         let (answer, answered) = oneshot::channel();
         let knock = Knock {
             who: *who,
             wants,
             answer,
         };
-        self.0.blocking_send(knock).is_ok() && answered.blocking_recv().unwrap_or(false)
+        let yes = self.0.blocking_send(knock).is_ok() && answered.blocking_recv().unwrap_or(false);
+        yes && !l2cap::has_hung_up(connection.as_raw_fd())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
     const PHONE: Address = [1; 6];
@@ -63,7 +72,10 @@ mod tests {
         let ask = move || {
             let (done, is_done) = std::sync::mpsc::channel();
             let knocks = knocks.clone();
-            std::thread::spawn(move || done.send(knocks.lets_in(&PHONE, Wants::Sound)));
+            std::thread::spawn(move || {
+                let (here, _there) = UnixStream::pair().unwrap();
+                done.send(knocks.lets_in(&here.into(), &PHONE, Wants::Sound))
+            });
             is_done
         };
         let limit = Duration::from_secs(5);
@@ -82,5 +94,21 @@ mod tests {
         assert_eq!(result.recv_timeout(limit), Ok(false));
         drop(door);
         assert_eq!(ask().recv_timeout(limit), Ok(false));
+    }
+
+    #[test]
+    fn whoever_leaves_before_the_answer_stays_out() {
+        let (knocks, mut door) = Knocks::new();
+        let (here, mut there) = UnixStream::pair().unwrap();
+        let here = OwnedFd::from(here);
+        assert!(!l2cap::has_hung_up(here.as_raw_fd()));
+        // It says something, which can still be read, and goes.
+        there.write_all(b"volume 100%").unwrap();
+        assert!(!l2cap::has_hung_up(here.as_raw_fd()));
+        let thread = std::thread::spawn(move || knocks.lets_in(&here, &PHONE, Wants::Remote));
+        let knock = door.blocking_recv().unwrap();
+        drop(there);
+        knock.answer.send(true).unwrap();
+        assert!(!thread.join().unwrap());
     }
 }

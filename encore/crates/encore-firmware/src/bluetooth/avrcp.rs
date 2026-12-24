@@ -97,7 +97,7 @@ pub fn spawn_avctp(listener: OwnedFd, knocks: Knocks, handles: AvrcpHandles) {
             let lfd = listener.as_raw_fd();
             loop {
                 match l2cap::l2cap_accept(lfd) {
-                    Ok((_, addr)) if !knocks.lets_in(&addr, Wants::Remote) => {}
+                    Ok((fd, addr)) if !knocks.lets_in(&fd, &addr, Wants::Remote) => {}
                     Ok((fd, addr)) => {
                         let addr_str = l2cap::bdaddr_to_string(&addr);
                         info!("AVRCP: AVCTP connection from {}", addr_str);
@@ -142,7 +142,7 @@ pub fn spawn_avctp_initiator(
                 addr_str, PSM_AVCTP
             );
             match l2cap::l2cap_connect(&bdaddr, PSM_AVCTP) {
-                Ok(_) if !knocks.lets_in(&bdaddr, Wants::Remote) => {}
+                Ok(fd) if !knocks.lets_in(&fd, &bdaddr, Wants::Remote) => {}
                 Ok(fd) => {
                     info!("AVRCP: outbound AVCTP connected to {}", addr_str);
                     run_avctp_session(fd, "outbound", &handles);

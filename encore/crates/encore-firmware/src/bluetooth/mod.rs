@@ -161,6 +161,7 @@ pub struct BluetoothSubsystem {
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
     suspend_rx: Option<watch::Receiver<bool>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    led_tx: Option<mpsc::Sender<crate::led::LedCmd>>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
 }
@@ -193,6 +194,7 @@ impl BluetoothSubsystem {
             ws_tx,
             suspend_rx: None,
             group_cmd_tx: None,
+            led_tx: None,
             latency_target_ms: transport::resolve_latency_target_ms(0),
         }
     }
@@ -210,6 +212,11 @@ impl BluetoothSubsystem {
     /// Set the channel AVRCP uses to push absolute-volume changes (0..=100).
     pub fn set_avrcp_vol_tx(&mut self, tx: mpsc::Sender<u8>) {
         self.avrcp_vol_tx = Some(tx);
+    }
+
+    /// Set the channel to the light at the Bluetooth button.
+    pub fn set_led_tx(&mut self, tx: mpsc::Sender<crate::led::LedCmd>) {
+        self.led_tx = Some(tx);
     }
 
     /// Set the suspend channel for group sync (follower mode pauses BT).
@@ -244,6 +251,9 @@ impl BluetoothSubsystem {
         } else {
             None
         };
+        if let Some(ref tx) = self.led_tx {
+            let _ = tx.try_send(crate::led::LedCmd::PhoneConnected(connected.is_some()));
+        }
         // Reconnecting = the boot-time paging window is still open and nothing
         // has connected. Derived from the retry budget so the four sites that
         // zero it (connect, cancel paths, natural exhaustion) all end the hint

@@ -756,6 +756,8 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": reason})));
     }
 
+    let light = crate::lights::Update::start();
+
     // Ensure staging directory exists on writable partition
     if let Err(e) = std::fs::create_dir_all("/lsync/encore") {
         warn!("OTA: failed to create staging dir: {}", e);
@@ -784,6 +786,7 @@ pub async fn update_handler(body: Bytes) -> (StatusCode, Json<Value>) {
         }
     }
 
+    light.done();
     info!(
         "OTA: staged {} bytes to {}, rebooting in 3s",
         size, OTA_NEXT_PATH
@@ -918,6 +921,9 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
         total
     );
 
+    // keep: from here until the restart, pulling the plug breaks the speaker.
+    let light = crate::lights::Update::start();
+
     // Flash to NAND via stock flash_image utility
     let output = tokio::task::spawn_blocking(|| {
         std::process::Command::new("flash_image")
@@ -972,6 +978,8 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
             );
         }
     }
+
+    light.done();
 
     // Clean up staging file
     let _ = tokio::fs::remove_file(FIRMWARE_STAGING_PATH).await;

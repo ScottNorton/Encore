@@ -19,6 +19,8 @@ mod group;
 mod homeassistant;
 #[cfg(target_os = "linux")]
 mod led;
+#[cfg(target_os = "linux")]
+mod lights;
 mod manager;
 #[cfg(target_os = "linux")]
 mod mcu;
@@ -598,6 +600,9 @@ async fn main() -> anyhow::Result<()> {
                         }
                     });
                     bt_sub.set_avrcp_vol_tx(avrcp_vol_tx);
+                }
+                if let Some(ref tx) = led_tx {
+                    bt_sub.set_led_tx(tx.clone());
                 }
                 mgr.start(Box::new(bt_sub));
             } else {

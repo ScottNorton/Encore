@@ -4,6 +4,7 @@
 //! and writes 39-byte frames to the MCU via I2C.
 
 use crate::audio::subsystem::AudioCmd;
+use crate::lights::{Front, Lights};
 use crate::mcu::{Mcu, McuEvent, LED_COUNT, LED_FRAME_SIZE};
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
@@ -29,6 +30,10 @@ pub enum LedCmd {
     SafeBootComplete,
     /// Update the volume ring step size (1-5% per detent click).
     SetVolStep(u8),
+    /// The connection has changed, for the light in front.
+    Front(Front),
+    /// A phone has connected or disconnected, for the light at the Bluetooth button.
+    PhoneConnected(bool),
 }
 
 /// Physical button actions routed from MCU events to main.rs.
@@ -241,6 +246,7 @@ impl Subsystem for LedSubsystem {
         let mut turned_by_hand = false;
         let mut is_first_frame: bool = true;
         let mut bin_playback: Option<BinPlayer> = None;
+        let mut lights = Lights::default();
         let mut ticker = interval(FRAME_INTERVAL);
 
         loop {
@@ -374,6 +380,13 @@ impl Subsystem for LedSubsystem {
                         }
                     }
 
+                    if let Some(new) = lights.change() {
+                        info!("Lights: {:?}", new);
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            let _ = mcu.set_lights(new);
+                        }
+                    }
+
                     frame_num = frame_num.wrapping_add(1);
 
                     if frame_num.is_multiple_of(FPS as u32 * 10) {
@@ -423,6 +436,8 @@ impl Subsystem for LedSubsystem {
                                 info!("LED: animation '{}' not found in cache", name);
                             }
                         }
+                        Some(LedCmd::Front(front)) => lights.front = front,
+                        Some(LedCmd::PhoneConnected(yes)) => lights.phone_connected = yes,
                         Some(LedCmd::SetVolStep(step)) => {
                             self.vol_step = step.clamp(1, 5);
                             debug!("LED: vol_step -> {}", self.vol_step);

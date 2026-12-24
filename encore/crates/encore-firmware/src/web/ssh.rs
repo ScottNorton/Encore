@@ -4,7 +4,7 @@
 //! once somebody presses the button on the speaker. Nothing here returns a password or its
 //! hash, and errors never repeat what was sent.
 
-use crate::ssh::press::{Progress, Refusal, WAIT};
+use crate::press::{Progress, Refusal, WAIT};
 use crate::ssh::{self, shadow::Password, Change};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::DefaultBodyLimit;

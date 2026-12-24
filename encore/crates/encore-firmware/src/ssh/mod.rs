@@ -1,7 +1,7 @@
 //! Who can log in to this speaker over SSH.
 //!
 //! Every speaker has a password of its own, set in the dashboard and confirmed with a long
-//! press of the Bluetooth button (`press.rs`). Only its hash is kept (`shadow.rs`), on
+//! press of the Bluetooth button (`crate::press`). Only its hash is kept (`shadow.rs`), on
 //! `/lsync`, and mounted over `/etc/shadow` (`store.rs`). At boot, before SSH and Encore
 //! start, `rootfs/sbin/ssh_access.sh` does the same. The speaker also gets an SSH host key of
 //! its own (`host_key.rs`).
@@ -10,21 +10,17 @@
 
 #[cfg(target_os = "linux")]
 mod host_key;
-pub mod press;
 pub mod shadow;
 #[cfg(target_os = "linux")]
 mod store;
-
-/// The one button of the one speaker this runs on.
-pub static PRESS: press::Press = press::Press::new();
 
 #[cfg(target_os = "linux")]
 pub use on_speaker::*;
 
 #[cfg(target_os = "linux")]
 mod on_speaker {
-    use super::press::{Id, Progress, Refusal};
-    use super::{host_key, shadow, store, PRESS};
+    use super::{host_key, shadow, store};
+    use crate::press::{Id, Progress, Refusal, PRESS};
     use rand::RngCore;
     use std::time::Instant;
     use tracing::{info, warn};

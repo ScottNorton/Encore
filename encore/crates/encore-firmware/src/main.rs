@@ -28,6 +28,7 @@ mod mcu;
 #[cfg(target_os = "linux")]
 mod network;
 mod plugin;
+mod press;
 mod sendspin;
 #[cfg(target_os = "linux")]
 mod sense;

@@ -80,6 +80,9 @@ struct Inner {
 
 pub struct Press(Mutex<Inner>);
 
+/// There is only one button, so there is only one of these, whatever is to be confirmed.
+pub static PRESS: Press = Press::new();
+
 impl Press {
     pub const fn new() -> Self {
         Self(Mutex::new(Inner {

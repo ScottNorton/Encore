@@ -301,14 +301,14 @@ impl Subsystem for LedSubsystem {
                             }
                             // Too short for the request below, but not meant for pairing either.
                             Ok(Some(McuEvent::BluetoothShort))
-                                if crate::ssh::PRESS.is_waiting(now()) => {}
+                                if crate::press::PRESS.is_waiting(now()) => {}
                             Ok(Some(McuEvent::BluetoothShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::BluetoothToggle);
                             }
                             Ok(Some(McuEvent::BluetoothLong)) => {
                                 // keep: the only place that may confirm a request. It has to be
                                 // the real button, so nothing from the network may lead here.
-                                if !crate::ssh::PRESS.pressed(now()) {
+                                if !crate::press::PRESS.pressed(now()) {
                                     debug!("MCU: bluetooth long press, nothing to confirm");
                                 }
                             }
@@ -330,7 +330,7 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(event)) => {
                                 debug!("MCU event: {:?}", event);
                             }
-                            Ok(None) => crate::ssh::PRESS.no_event(now()),
+                            Ok(None) => crate::press::PRESS.no_event(now()),
                             Err(e) => {
                                 debug!("MCU read_event error: {}", e);
                             }
@@ -338,7 +338,7 @@ impl Subsystem for LedSubsystem {
 
                         // While a request waits for the button, the ring shows that and nothing
                         // else. Animations and volume from the network wait until it is over.
-                        let waiting = crate::ssh::PRESS.is_waiting(now());
+                        let waiting = crate::press::PRESS.is_waiting(now());
                         if waiting != press_shown {
                             press_shown = waiting;
                             is_first_frame = true;

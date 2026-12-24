@@ -38,7 +38,7 @@ async fn not_while_waiting_for_press(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use crate::ssh::PRESS;
+    use crate::press::PRESS;
     use std::time::Instant;
 
     let changes = req.method() != axum::http::Method::GET;

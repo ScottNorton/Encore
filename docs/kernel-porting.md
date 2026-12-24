@@ -221,8 +221,8 @@ Physical Address    Size        Description
 0x1F600000          0x00900000  SHM region 2 (9 MB) — Marvell inter-processor shared memory
 
 One reading showed Linux with 248 MB (MemTotal: 253952 kB), as if the two SHM regions
-(214 + 9 MB, Galois SHM driver, AMP/fusion IPC) were held back completely. Another speaker
-reports 451 MB (MemTotal: 462308 kB). It is not known yet whether speakers differ.
+(214 + 9 MB, Galois SHM driver, AMP/fusion IPC) were held back completely. A speaker
+measured in December 2026 reports 451 MB (MemTotal: 462308 kB). It is not known yet whether speakers differ.
 The 6.1 kernel does not use SHM and can reclaim this memory.
 
 MMIO Regions (from /proc/iomem):
@@ -503,7 +503,7 @@ infinite `cpu_relax()` loop with IRQs disabled. No HOTPLUG_CPU needed.
 4. `kexec -l /lsync/kexec/zImage-dtb` loads the new kernel via /dev/kexec ioctl
 5. `kexec -e` executes: `machine_shutdown()` → `machine_kexec()` → custom 6.1 kernel boots
 
-**Critical implementation details:** See `docs/kexec-method.md` for the full technical
+**Critical implementation details:** See [kexec-method.md](kexec-method.md) for the full technical
 reference. Key insight: identity mapping must use Normal WB-WA memory type (section
 descriptor 0x40E, not 0x402) because Cortex-A7 cannot fetch instructions from Strongly
 Ordered memory under TEX remap. Our custom `machine_kexec()` uses `setup_mm_for_reboot()`

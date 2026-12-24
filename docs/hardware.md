@@ -249,7 +249,7 @@ The WiFi stack uses Marvell's custom vendor driver (NOT mainline `mwifiex`):
 
 The driver creates two interfaces:
 - `wlan0` — Station mode (connects to your network)
-- `p2p0` — uAP mode (always-on `Invoke-XXXX` access point)
+- `p2p0` — uAP mode (`Invoke-XXXX` access point, up when there is no WiFi connection)
 
 ### WiFi Firmware & Calibration Files
 
@@ -364,8 +364,8 @@ programmed). The boot script handles this:
 The 88W8887 has a single radio shared between STA and uAP modes. It **cannot
 operate STA and AP on different frequency bands simultaneously**. If STA connects
 on 5 GHz while AP runs on 2.4 GHz (or vice versa), the driver kills the AP after
-~35 seconds. Encore handles this by restarting the AP on the same band as the STA
-connection after WiFi associates.
+~35 seconds. Encore therefore switches the AP off once WiFi is connected. If something
+needs the AP at the same time, Encore starts it on the same band as the STA connection.
 
 ### Bluetooth
 
@@ -433,8 +433,8 @@ from `/dev/mtd1` and creates MTD sub-partitions in userspace.
 | SHM region 2 | 0x1F600000 | 9 MB | Galois SHM driver — AMP/fusion IPC |
 
 How much memory Linux sees isn't the same in every measurement. One reading showed **248 MB**
-(MemTotal: 253952 kB), as if all of the SHM regions (214 + 9 = 223 MB) were held back. Another
-speaker reports **451 MB** (MemTotal: 462308 kB), so that one doesn't hold all of it back. We don't
+(MemTotal: 253952 kB), as if all of the SHM regions (214 + 9 = 223 MB) were held back. A
+speaker measured in December 2026 reports **451 MB** (MemTotal: 462308 kB), so that one doesn't hold all of it back. We don't
 know yet whether speakers differ. Check yours with `grep MemTotal /proc/meminfo`.
 
 The SHM regions are meant for Marvell's AMP framework and IPC with the **ZSP media co-processor** (Xtensa-based, MMIO
@@ -461,28 +461,28 @@ driver parameters, and firmware files.
 | Interface | Mode | IP Range | Purpose |
 |-----------|------|----------|---------|
 | `wlan0` | Station | DHCP from router | Connects to user's WiFi network |
-| `p2p0` | uAP (Access Point) | 192.168.43.0/27 | Always-on `Invoke-XXXX` for setup and emergency access |
+| `p2p0` | uAP (Access Point) | 192.168.43.0/24 | `Invoke-XXXX` for setup and emergency access |
 
 ### WiFi Boot Sequence
 
-1. `mount_partition.sh` launches `wpa_supplicant_setup.sh`, `start_ap.sh`, and `auto_wifi_firewall.sh` in parallel
-2. `wpa_supplicant_setup.sh`: loads `mlan.ko` + `sd8xxx.ko`, waits for `wlan0`, sets MAC, configures RPS + HT capabilities, copies wpa_supplicant config, signals ready
-3. `start_ap.sh`: waits for `p2p0`, detects STA band, starts hostapd (falls back to uAP firmware mode if hostapd fails)
-4. `auto_wifi_firewall.sh`: configures wpa_supplicant networks from Encore config, applies firewall rules
-5. Encore starts after all three scripts and monitors the WiFi state machine
+1. `mount_partition.sh` launches `wpa_supplicant_setup.sh` and `auto_wifi_firewall.sh` in parallel, then the supervisor, which starts Encore after 5 seconds
+2. `wpa_supplicant_setup.sh`: loads `mlan.ko` + `sd8xxx.ko`, waits for `wlan0`, sets MAC, configures RPS + HT capabilities, creates the wpa_supplicant config if it is missing or damaged
+3. `auto_wifi_firewall.sh`: waits for wpa_supplicant to join a saved network, sets the DNS servers, applies firewall rules
+4. Encore applies the firewall rules too, connects to the network from its config, and runs the AP when there is no WiFi connection
+5. `start_ap.sh` runs only after a crash or in safe mode: waits for `p2p0`, detects STA band, starts hostapd
 
 ### wpa_supplicant
 
 - Binary: `/bin/wpa_supplicant` (stock, compiled with nl80211 driver)
-- Config: `/data/wifi/wpa_supplicant.conf` (copied from `/system/etc/wpa_supplicant.conf.in` at boot)
+- Config: `/data/wifi/wpa_supplicant.conf` (created from `/system/etc/wpa_supplicant.conf.in` if missing, so saved networks survive a reboot)
 - Template: `ctrl_interface=/data/wifi`, `update_config=1`, `country=US`
 - Control socket: `/data/wifi/wlan0` (wpa_cli connects here)
 - Networks are added dynamically via `wpa_cli` commands from Encore
 
 ### DHCP
 
-- Client: `dhcpcd` with `-B --noarp -h encore` (no ARP probe, hostname "encore")
-- Server (AP mode): `dnsmasq` or `dhcpd` — range 192.168.43.100-155, 12h lease
+- Client: `dhcpcd` with `--noarp -h <hostname> --timeout 15` (no ARP probe, hostname from the device name)
+- Server (AP mode): `dnsmasq` — range 192.168.43.100-155, 12h lease
 - Config: `/etc/dhcpcd/dhcpcd.conf` — `noipv6rs`, requests only subnet/router/DNS
 
 ### Access Point
@@ -490,7 +490,7 @@ driver parameters, and firmware files.
 - SSID: `Invoke-XXXX` (last 4 hex of WiFi MAC, unique per device, WPA2 passphrase: `ridiculous`)
 - Primary: `hostapd` on `p2p0` with band-matched channel (same band as STA connection)
 - Fallback: Marvell uAP firmware mode via `uaputl.exe` (open network, no WPA2 — emergency only)
-- IP: 192.168.43.1/27, dnsmasq for DHCP + captive portal DNS redirect
+- IP: 192.168.43.1/24, dnsmasq for DHCP + captive portal DNS redirect
 
 ## USB Network Gadget
 

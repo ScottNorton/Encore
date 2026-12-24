@@ -23,11 +23,6 @@ const MAX_DATA_LEN: usize = 64 * 1024;
 /// Most binary payload accepted per event. Home Assistant sends 2 KiB chunks.
 const MAX_PAYLOAD_LEN: usize = 64 * 1024;
 
-/// Sample rates accepted for speech playback. Resampling makes audio longer the
-/// lower its rate is, so the lower bound also limits memory use.
-const TTS_RATES: std::ops::RangeInclusive<u64> = 8_000..=192_000;
-const DEFAULT_TTS_RATE: u64 = 22_050;
-
 /// A Wyoming protocol event.
 #[derive(Debug, Clone)]
 pub struct WyomingEvent {
@@ -76,16 +71,6 @@ impl WyomingEvent {
             payload,
         }
     }
-}
-
-/// Sample rate announced by an `audio-start` event.
-pub fn tts_rate(data: &Value) -> Result<u32> {
-    let rate = data
-        .get("rate")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_TTS_RATE);
-    ensure!(TTS_RATES.contains(&rate), "unsupported sample rate {rate}");
-    Ok(rate as u32)
 }
 
 /// Read a single event from the TCP stream.
@@ -411,16 +396,6 @@ mod tests {
         let bytes = serialize_event(&event).unwrap();
         let read = read_raw(bytes).await.unwrap().unwrap();
         assert_eq!(read.payload.len(), MAX_PAYLOAD_LEN);
-    }
-
-    #[test]
-    fn tts_rate_is_limited_to_real_audio_rates() {
-        assert_eq!(tts_rate(&json!({})).unwrap(), 22050);
-        assert_eq!(tts_rate(&json!({"rate": 16000})).unwrap(), 16000);
-        assert_eq!(tts_rate(&json!({"rate": 48000})).unwrap(), 48000);
-        for rate in [0, 1, 7_999, 192_001, (1u64 << 32) + 16_000] {
-            assert!(tts_rate(&json!({ "rate": rate })).is_err(), "rate {rate}");
-        }
     }
 
     /// Connection close returns None.

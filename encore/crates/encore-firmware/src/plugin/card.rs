@@ -3,7 +3,7 @@
 //! All of this is fixed when Encore is built. The dashboard draws the Services page from it.
 
 use super::turns::Manners;
-use encore_common::config::EncoreConfigFile as Config;
+use encore_common::config::{parse_client_ip, EncoreConfigFile as Config};
 use encore_common::service::{Change, Choice, Control, Playing, Press, Prompt};
 use encore_common::service::{Service, Setting, Value};
 
@@ -66,6 +66,11 @@ pub enum Kind {
         get: fn(&Config) -> u32,
         set: fn(&mut Config, u32),
     },
+    /// The IPv4 address of a single device, or nothing.
+    Address {
+        get: fn(&Config) -> &str,
+        set: fn(&mut Config, String),
+    },
 }
 
 impl Card {
@@ -78,6 +83,7 @@ impl Card {
             on: (self.power.get)(config),
             has_logo: self.has_logo,
             has_page: self.has_page,
+            is_assistant: self.manners == Manners::Voice,
             settings: self.fields.iter().map(|f| f.describe(config)).collect(),
             ..Default::default()
         }
@@ -107,6 +113,14 @@ impl Card {
                 let set = *set;
                 (*min..=*max).contains(&n).then_some(())?;
                 Some(Box::new(move |config| set(config, n)))
+            }
+            (Kind::Address { set, .. }, Value::Choice(text)) => {
+                let (set, text) = (*set, text.trim());
+                let address = match text {
+                    "" => String::new(),
+                    text => parse_client_ip(text)?.to_string(),
+                };
+                Some(Box::new(move |config| set(config, address)))
             }
             _ => None,
         }
@@ -174,6 +188,9 @@ impl Field {
                 max: *max,
                 step: *step,
                 unit: (*unit).into(),
+            },
+            Kind::Address { get, .. } => Control::Address {
+                value: get(config).into(),
             },
         };
         Setting {
@@ -265,6 +282,25 @@ pub fn check(card: &Card) {
                     assert!(!tried(&mut config, field.key, Value::Number(odd)));
                 }
                 assert!(!tried(&mut config, field.key, Value::Switch(true)));
+            }
+            Control::Address { .. } => {
+                for address in ["192.0.2.7", ""] {
+                    assert!(tried(&mut config, field.key, Value::Choice(address.into())));
+                    let value = address.to_string();
+                    assert_eq!(now(&config), Control::Address { value });
+                }
+                for no in [
+                    "0.0.0.0",
+                    "192.0.2.0/24",
+                    "home.local",
+                    "::1",
+                    "255.255.255.255",
+                ] {
+                    assert!(
+                        !tried(&mut config, field.key, Value::Choice(no.into())),
+                        "{no}"
+                    );
+                }
             }
             Control::Unknown => panic!("{} can't be changed", field.key),
         }

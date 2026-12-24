@@ -130,6 +130,10 @@ impl Talk {
         self.connected
     }
 
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
     pub fn has_wake_word(&self) -> bool {
         self.has_wake_word
     }
@@ -256,11 +260,8 @@ impl Talk {
                     return self.heard(at);
                 }
             }
-            Event::Asks => match state {
-                Speaking => self.asks = true,
-                Resting | Arming | Armed => return self.listen(at),
-                _ => {}
-            },
+            // It can ask something, but not just begin to listen.
+            Event::Asks => self.asks |= state == Speaking,
             Event::Ended => {
                 self.armed = false;
                 if matches!(state, Arming | Armed | Listening | Thinking | Dismissed) {
@@ -466,7 +467,14 @@ mod tests {
     fn nobody_can_open_the_microphones_from_afar() {
         let mut t = Test::armed();
         t.on(Failed { no_wake_word: true }, State::Resting, &[]);
-        for event in [Woken, Listening, Understood, Armed, Received { asks: true }] {
+        for event in [
+            Woken,
+            Listening,
+            Understood,
+            Armed,
+            Asks,
+            Received { asks: true },
+        ] {
             t.on(event, State::Resting, &[]);
             assert!(!t.talk.is_open(), "{event:?}");
             t.talk.armed = false;

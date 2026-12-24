@@ -24,7 +24,10 @@ pub struct EncoreConfigFile {
     #[serde(default)]
     pub homeassistant: HomeAssistantConfig,
     #[serde(default)]
-    pub wyoming: WyomingConfig,
+    pub voice: VoiceConfig,
+    /// What `voice` was called before. It is only read, see [`EncoreConfigFile::take_over`].
+    #[serde(default, skip_serializing)]
+    pub wyoming: Option<OldVoiceConfig>,
     #[serde(default)]
     pub network: NetworkConfig,
     #[serde(default)]
@@ -349,27 +352,44 @@ pub struct HomeAssistantConfig {
     pub speaker_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct WyomingConfig {
-    #[serde(default)]
+/// The voice assistant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
     pub enabled: bool,
-    pub server_host: Option<String>,
-    pub server_port: Option<u16>,
-    /// IPv4 address of the Home Assistant that may use the voice satellite.
-    /// Home Assistant stores only a host and port for a Wyoming device, so its
-    /// address is the one thing the speaker can check.
-    pub allowed_ip: Option<String>,
+    /// IPv4 address of the Home Assistant that may use it. It is the one thing about Home Assistant
+    /// that the speaker can check. Without a valid one, nothing can connect.
+    pub allowed_ip: String,
+    pub port: u16,
+    /// While Home Assistant waits for the wake word, it only gets sound when somebody speaks.
+    pub only_speech: bool,
+    /// Encore's own ring animations instead of Harman's.
+    pub classic_ring: bool,
 }
 
-impl WyomingConfig {
-    /// The one address that may connect, or `None` when the voice port must
-    /// stay closed: voice is off, or no usable address is set.
-    pub fn allowed_client(&self) -> Option<Ipv4Addr> {
-        if !self.enabled {
-            return None;
+impl VoiceConfig {
+    pub const PORT: u16 = 10700;
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_ip: String::new(),
+            port: Self::PORT,
+            only_speech: true,
+            classic_ring: false,
         }
-        parse_client_ip(self.allowed_ip.as_deref()?)
     }
+}
+
+/// `[wyoming]`, as it was up to 0.2.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct OldVoiceConfig {
+    enabled: bool,
+    server_port: Option<u16>,
+    allowed_ip: Option<String>,
 }
 
 /// Parse the address of a single IPv4 host. Host names, ranges and addresses
@@ -573,11 +593,29 @@ impl EncoreConfigFile {
         };
         // Only the line number: toml's own message quotes the line, which may hold a
         // password, and callers log this error.
-        toml::from_str(&content).map_err(|e| {
+        let mut config: Self = toml::from_str(&content).map_err(|e| {
             let start = e.span().map_or(0, |s| s.start);
             let line = 1 + content.bytes().take(start).filter(|b| *b == b'\n').count();
             anyhow::anyhow!("not a valid config, look at line {line}")
-        })
+        })?;
+        config.take_over();
+        Ok(config)
+    }
+
+    /// Brings settings from an older version to where they are now. It only ever takes what was
+    /// there: nothing is switched on by this.
+    pub fn take_over(&mut self) {
+        let Some(old) = self.wyoming.take() else {
+            return;
+        };
+        if self.voice == VoiceConfig::default() {
+            self.voice = VoiceConfig {
+                enabled: old.enabled,
+                allowed_ip: old.allowed_ip.unwrap_or_default(),
+                port: (old.server_port.filter(|port| *port > 0)).unwrap_or(VoiceConfig::PORT),
+                ..VoiceConfig::default()
+            };
+        }
     }
 
     /// Where `save` keeps config files that couldn't be read: `config.toml.bad`, then
@@ -692,7 +730,7 @@ mod tests {
             "spotify",
             "bluetooth",
             "homeassistant",
-            "wyoming",
+            "voice",
             "network",
             "vpn",
             "group",
@@ -702,10 +740,9 @@ mod tests {
             assert!(parsed.is_ok(), "[{section}]: {}", parsed.unwrap_err());
         }
 
-        let text =
-            "[homeassistant]\nmqtt_host = \"broker.example\"\n\n[wyoming]\nserver_port = 10700\n";
+        let text = "[homeassistant]\nmqtt_host = \"broker.example\"\n\n[voice]\nport = 10700\n";
         let config: EncoreConfigFile = toml::from_str(text).unwrap();
-        assert!(!config.homeassistant.enabled && !config.wyoming.enabled);
+        assert!(!config.homeassistant.enabled && !config.voice.enabled);
         assert_eq!(
             config.homeassistant.mqtt_host.as_deref(),
             Some("broker.example")
@@ -799,7 +836,7 @@ mod tests {
         assert_eq!(cfg.spotify.loudness(), "auto");
         assert!(cfg.bluetooth.enabled);
         assert!(!cfg.homeassistant.enabled);
-        assert!(!cfg.wyoming.enabled);
+        assert!(!cfg.voice.enabled);
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
         assert!(!cfg.sendspin.enabled);
@@ -882,12 +919,14 @@ mqtt_port = 1883
                 mqtt_password: Some("pass".into()),
                 speaker_id: Some("kitchen".into()),
             },
-            wyoming: WyomingConfig {
+            voice: VoiceConfig {
                 enabled: true,
-                server_host: Some("ha.local".into()),
-                server_port: Some(10300),
-                allowed_ip: Some("192.168.1.10".into()),
+                allowed_ip: "192.168.1.10".into(),
+                port: 10701,
+                only_speech: false,
+                classic_ring: true,
             },
+            wyoming: None,
             network: NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
                 wifi_password: Some("secret".into()),
@@ -917,9 +956,7 @@ mqtt_port = 1883
             parsed.homeassistant.mqtt_host.as_deref(),
             Some("mqtt.local")
         );
-        assert!(parsed.wyoming.enabled);
-        assert_eq!(parsed.wyoming.server_port, Some(10300));
-        assert_eq!(parsed.wyoming.allowed_ip.as_deref(), Some("192.168.1.10"));
+        assert_eq!(parsed.voice, original.voice);
         assert_eq!(parsed.network.wifi_ssid.as_deref(), Some("MyWifi"));
     }
 
@@ -1285,44 +1322,52 @@ channels = "both"
     }
 
     #[test]
-    fn wyoming_section_from_before_allowed_ip_still_loads() {
-        let cfg: EncoreConfigFile = toml::from_str(
-            "[device]\nname = \"Den\"\n[wyoming]\nenabled = true\nserver_host = \"ha.local\"\n",
-        )
-        .unwrap();
-        assert_eq!(cfg.device.name, "Den");
-        assert!(cfg.wyoming.enabled);
-        // On, but with no address set nobody may connect.
-        assert_eq!(cfg.wyoming.allowed_client(), None);
-        // A section without `enabled` is off, not a parse error.
-        let cfg: EncoreConfigFile =
-            toml::from_str("[wyoming]\nallowed_ip = \"192.168.1.10\"\n").unwrap();
-        assert_eq!(cfg.wyoming.allowed_client(), None);
+    fn old_voice_settings_are_taken_over() {
+        let load = |text: &str| {
+            let mut cfg: EncoreConfigFile = toml::from_str(text).unwrap();
+            cfg.take_over();
+            assert!(cfg.wyoming.is_none());
+            // The next time it is saved, only the new section is left.
+            assert!(!toml::to_string(&cfg).unwrap().contains("wyoming"));
+            cfg.voice
+        };
+        let text =
+            "[wyoming]\nenabled = true\nallowed_ip = \"192.168.1.10\"\nserver_port = 10800\n";
+        let voice = load(text);
+        assert!(voice.enabled && voice.only_speech && !voice.classic_ring);
+        assert_eq!((&*voice.allowed_ip, voice.port), ("192.168.1.10", 10800));
+
+        // Nobody gets it switched on, and what was no address before still isn't.
+        assert_eq!(load("[wyoming]\n"), VoiceConfig::default());
+        let text = "[wyoming]\nallowed_ip = \"192.168.1.10\"\nserver_host = \"ha.local\"\n";
+        assert!(!load(text).enabled);
+        let voice = load("[wyoming]\nenabled = true\nserver_port = 0\n");
+        assert_eq!((&*voice.allowed_ip, voice.port), ("", VoiceConfig::PORT));
+
+        // Whoever has both has already chosen.
+        let text = "[wyoming]\nenabled = true\n[voice]\nport = 10701\n";
+        assert!(!load(text).enabled);
     }
 
     #[test]
-    fn wyoming_allows_one_valid_address_only_while_enabled() {
-        let mut cfg = WyomingConfig {
-            enabled: true,
-            allowed_ip: Some(" 192.168.1.10 ".into()),
-            ..Default::default()
-        };
-        assert_eq!(cfg.allowed_client(), Some(Ipv4Addr::new(192, 168, 1, 10)));
-        cfg.enabled = false;
-        assert_eq!(cfg.allowed_client(), None);
-
-        for bad in [
+    fn only_one_valid_address_can_be_allowed() {
+        assert_eq!(
+            parse_client_ip(" 192.168.1.10 "),
+            Some(Ipv4Addr::new(192, 168, 1, 10))
+        );
+        for text in [
             "",
+            " ",
             "0.0.0.0",
             "255.255.255.255",
-            "224.0.0.251",
+            "224.0.0.1",
             "192.168.1.0/24",
-            "192.168.1.10:10700",
-            "homeassistant.local",
             "*",
+            "ha.local",
             "::1",
+            "192.168.1.10:10700",
         ] {
-            assert_eq!(parse_client_ip(bad), None, "accepted {bad:?}");
+            assert_eq!(parse_client_ip(text), None, "{text:?}");
         }
     }
 

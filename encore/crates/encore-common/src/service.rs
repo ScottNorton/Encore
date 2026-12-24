@@ -33,6 +33,8 @@ pub struct Service {
     pub has_logo: bool,
     /// Switching it on isn't all there is to do, so the dashboard has a page for it.
     pub has_page: bool,
+    /// It talks instead of playing music, so it has no place on the Stage.
+    pub is_assistant: bool,
     /// Of whatever does the work, such as "Soloist 2.1.0". Empty if there is nothing to tell.
     pub version: String,
     pub settings: Vec<Setting>,
@@ -87,6 +89,10 @@ pub enum Control {
         /// What it counts, such as "ms".
         unit: String,
     },
+    /// The IPv4 address of a device. Empty if there is none.
+    Address {
+        value: String,
+    },
     /// From a speaker that is newer than the dashboard. It can't be changed there.
     #[serde(other)]
     Unknown,
@@ -124,6 +130,7 @@ impl Change {
 pub enum Value {
     Switch(bool),
     Number(u32),
+    /// Or an address.
     Choice(String),
 }
 

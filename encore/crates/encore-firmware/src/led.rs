@@ -7,6 +7,7 @@ use crate::audio::subsystem::AudioCmd;
 use crate::lights::{Bluetooth, Front, Lights};
 use crate::mcu::{Mcu, McuEvent, LED_COUNT, LED_FRAME_SIZE};
 use crate::subsystem::{Subsystem, SubsystemContext};
+use crate::voice::ring::{Light, Look, Ring};
 use anyhow::Result;
 use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState};
 use std::collections::HashMap;
@@ -158,6 +159,88 @@ struct BinPlayer {
     is_first_batch: bool,
 }
 
+impl BinPlayer {
+    fn new(frames: &[[u8; LED_FRAME_SIZE]], repeat: bool) -> Self {
+        Self {
+            frames: frames.to_vec(),
+            position: 0,
+            repeat,
+            is_first_batch: true,
+        }
+    }
+
+    /// Hands the next few frames to the MCU, which plays them by itself. Returns whether that was
+    /// all. Call it in every frame: it only acts every 8 of them (264 ms, stock takes ~280 ms).
+    fn play(&mut self, mcu: &mut Mcu, frame_num: u32) -> Result<bool> {
+        if !frame_num.is_multiple_of(8) {
+            return Ok(false);
+        }
+        if self.position >= self.frames.len() {
+            if !self.repeat {
+                return Ok(true);
+            }
+            self.position = 0;
+            self.is_first_batch = true;
+            return Ok(false);
+        }
+        let end = self.frames.len().min(self.position + 10);
+        mcu.set_led_frames(&self.frames[self.position..end], self.is_first_batch)?;
+        self.is_first_batch = false;
+        self.position = end;
+        Ok(false)
+    }
+}
+
+/// What the ring shows about the voice assistant, on top of what it shows otherwise.
+#[derive(Default)]
+struct VoiceLayer {
+    look: Look,
+    /// Harman's animation, if it is wanted and there is one.
+    stock: Option<BinPlayer>,
+    frame_num: u32,
+}
+
+/// People have to see that somebody listens, however dark they like the ring.
+const DIMMEST: u8 = 20;
+
+impl VoiceLayer {
+    fn new(look: Look, cache: &AnimationCache) -> Self {
+        let file = look.light.stock().filter(|_| !look.classic);
+        let frames = file.and_then(|name| cache.get(name));
+        Self {
+            look,
+            stock: frames.map(|frames| BinPlayer::new(frames, true)),
+            frame_num: 0,
+        }
+    }
+
+    fn draw(&mut self, mcu: &mut Mcu, level: u8, brightness: u8, is_first: bool) -> Result<()> {
+        let frame_num = self.frame_num;
+        self.frame_num = frame_num.wrapping_add(1);
+        if let Some(stock) = &mut self.stock {
+            stock.play(mcu, frame_num)?;
+            return Ok(());
+        }
+        let brightness = brightness.max(DIMMEST);
+        let frame = match self.look.light.classic(level) {
+            Some(animation) => render_frame(&animation, frame_num, brightness),
+            None => render_armed(brightness),
+        };
+        mcu.set_led_frames(&[frame], is_first)
+    }
+}
+
+/// One light that stays on for as long as Home Assistant waits for the wake word. It is well below
+/// what warms up the touch sensor, see [`PERSISTENT_BIN_THERMAL_SCALE`].
+fn render_armed(brightness: u8) -> [u8; LED_FRAME_SIZE] {
+    let mut frame = [0u8; LED_FRAME_SIZE];
+    let scale = 0.25 * f32::from(brightness) / 100.0;
+    for (led, color) in frame.iter_mut().zip([0, 160, 255]) {
+        *led = scale_byte(color, scale);
+    }
+    frame
+}
+
 /// LED controller that runs animations on the 13-LED ring.
 /// Also polls MCU events and routes volume changes to the audio subsystem.
 pub struct LedSubsystem {
@@ -168,6 +251,8 @@ pub struct LedSubsystem {
     ws_tx: Option<broadcast::Sender<String>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
     volume_tx: Option<watch::Sender<u8>>,
+    /// What the voice assistant wants to show. It lies on top of everything else.
+    voice: Ring,
     brightness: u8,
     volume: u8,
     vol_step: u8,
@@ -189,6 +274,7 @@ impl LedSubsystem {
             ws_tx: None,
             group_cmd_tx: None,
             volume_tx: None,
+            voice: Ring::default(),
             brightness: 100,
             volume: DEFAULT_VOLUME,
             vol_step: vol_step.clamp(1, 5),
@@ -207,6 +293,10 @@ impl LedSubsystem {
     /// Set where the current volume is published, for whoever shares it.
     pub fn set_volume_tx(&mut self, tx: watch::Sender<u8>) {
         self.volume_tx = Some(tx);
+    }
+
+    pub fn set_voice_ring(&mut self, ring: Ring) {
+        self.voice = ring;
     }
 
     fn broadcast_led(&self, anim: &LedAnimation) {
@@ -255,6 +345,7 @@ impl Subsystem for LedSubsystem {
         let mut press_shown = false;
         let now = std::time::Instant::now;
         let mut bin_playback: Option<BinPlayer> = None;
+        let mut voice = VoiceLayer::default();
         let mut lights = Lights::default();
         let mut ticker = interval(FRAME_INTERVAL);
 
@@ -355,6 +446,18 @@ impl Subsystem for LedSubsystem {
                         }
                     }
 
+                    let (look, level) = self.voice.look();
+                    if voice.look != look {
+                        voice = VoiceLayer::new(look, &cache);
+                        is_first_frame = true;
+                        if let Some(player) = &mut bin_playback {
+                            player.is_first_batch = true;
+                            player.position = 0;
+                        }
+                        let shown = look.light.classic(level);
+                        self.broadcast_led(shown.as_ref().unwrap_or(&animation));
+                    }
+
                     // Volume arc overlay — smooth 30 fps glide, sub-LED fade, and 330 ms fade-out
                     if vol_arc_countdown > 0 {
                         vol_arc_countdown -= 1;
@@ -363,8 +466,9 @@ impl Subsystem for LedSubsystem {
                         let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
                         let frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
                         if let Ok(mut mcu) = self.mcu.lock() {
-                            if let Err(e) = mcu.set_led_frames(&[frame], is_first_frame) {
-                                debug!("LED: I2C write failed: {}", e);
+                            match mcu.set_led_frames(&[frame], is_first_frame) {
+                                Ok(_) => self.voice.drawn(look.light),
+                                Err(e) => debug!("LED: I2C write failed: {}", e),
                             }
                             is_first_frame = false;
                         }
@@ -372,29 +476,20 @@ impl Subsystem for LedSubsystem {
                             display_volume = target;
                             self.broadcast_led(&animation);
                         }
+                    } else if look.light != Light::Dark {
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            match voice.draw(&mut mcu, level, self.brightness, is_first_frame) {
+                                Ok(()) => self.voice.drawn(look.light),
+                                Err(e) => debug!("LED: I2C write failed: {}", e),
+                            }
+                            is_first_frame = false;
+                        }
                     } else {
                         // .bin file playback takes priority over programmatic animations
                         let mut bin_done = false;
                         if let Some(ref mut player) = bin_playback {
-                            // Only write a batch every ~8 ticks (8 x 33ms = 264ms, matching stock ~280ms timing)
-                            if frame_num.is_multiple_of(8) {
-                                let remaining = player.frames.len() - player.position;
-                                if remaining == 0 {
-                                    if player.repeat {
-                                        player.position = 0;
-                                        player.is_first_batch = true;
-                                    } else {
-                                        bin_done = true;
-                                    }
-                                } else {
-                                    let batch_size = remaining.min(10);
-                                    let batch = &player.frames[player.position..player.position + batch_size];
-                                    if let Ok(mut mcu) = self.mcu.lock() {
-                                        let _ = mcu.set_led_frames(batch, player.is_first_batch);
-                                        player.is_first_batch = false;
-                                    }
-                                    player.position += batch_size;
-                                }
+                            if let Ok(mut mcu) = self.mcu.lock() {
+                                bin_done = player.play(&mut mcu, frame_num).unwrap_or(false);
                             }
                         }
                         if bin_done {
@@ -460,12 +555,7 @@ impl Subsystem for LedSubsystem {
                                     frames.len(),
                                     repeat
                                 );
-                                bin_playback = Some(BinPlayer {
-                                    frames: frames.clone(),
-                                    position: 0,
-                                    repeat,
-                                    is_first_batch: true,
-                                });
+                                bin_playback = Some(BinPlayer::new(frames, repeat));
                             } else {
                                 info!("LED: animation '{}' not found in cache", name);
                             }

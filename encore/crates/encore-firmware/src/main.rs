@@ -287,7 +287,7 @@ async fn main() -> anyhow::Result<()> {
             group_cmd_tx.clone(),
             following_rx.clone(),
             volume.clone(),
-            wyoming::was_used_within,
+            voice::was_used_within,
         );
 
         // ── Prepare web dashboard channels ──
@@ -328,12 +328,10 @@ async fn main() -> anyhow::Result<()> {
         let spotify_plug = desk.join(&spotify::CARD, audio.add_source().slot);
         let phone_plug = desk.join(&bluetooth::CARD, audio.add_source().slot);
         let sendspin_plug = desk.join(&sendspin::CARD, audio.add_source().slot);
-        let wyoming_slot = audio.add_source().slot;
-        // Mark Wyoming as the voice/TTS source so the mixer ducks music while it plays.
-        wyoming_slot.set_voice(true);
+        let voice_plug = desk.join(&voice::CARD, audio.add_source().slot);
         mgr.start(Box::new(Referee {
             desk: desk.clone(),
-            voice: wyoming_slot.clone(),
+            voice: voice_plug.sound.clone(),
         }));
         let network_slot = audio.add_source().slot; // group follower writes here
 
@@ -350,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
         // The room sensor ignores what it hears while the speaker itself makes noise.
         let playback_flag = audio.playback_active_flag();
         let mic_mute = audio.mic_mute(audio_cmd_tx.clone());
+        let is_mic_muted = audio.is_mic_muted();
         let thermal_flag = audio.thermal_flag();
 
         mgr.start(Box::new(audio));
@@ -555,30 +554,9 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Music Assistant ──
         mgr.start(Box::new(sendspin_plug.runner(|plug| {
-            // Only the latest counts, and it waits until the network has room for it. Otherwise
-            // the speaker could stay on the network after it was switched off.
-            let network = network_cmd_tx.clone();
-            let (latest, mut news) = tokio::sync::watch::channel(None);
-            tokio::spawn(async move {
-                while news.changed().await.is_ok() {
-                    let service = news.borrow_and_update().clone();
-                    let announce = network::NetworkCmd::Announce(sendspin::ANNOUNCED_AS, service);
-                    if network.send(announce).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            let announce = move |shown: Option<(&str, u16)>| {
-                let service = shown.map(|(name, port)| network::mdns::MdnsService {
-                    service_type: sendspin::ANNOUNCED_AS.into(),
-                    instance_name: name.into(),
-                    port,
-                    txt: sendspin::details(name),
-                });
-                latest.send_replace(service);
-            };
+            let announce = announcer(&network_cmd_tx, sendspin::ANNOUNCED_AS, sendspin::details);
             let key = sendspin::KEY.into();
-            sendspin::Sendspin::new(plug, settings.clone(), key, Arc::new(announce))
+            sendspin::Sendspin::new(plug, settings.clone(), key, announce)
         })));
 
         // ── Bluetooth A2DP sink ──
@@ -605,6 +583,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── LED ring ──
+        let voice_ring = voice::ring::Ring::default();
         let vol_step = settings.read().audio.volume_ring_step;
         let button_rx = if let (Some(mcu), Some(led_rx)) = (mcu, led_rx) {
             let (button_tx, button_rx) = mpsc::channel::<led::ButtonAction>(32);
@@ -613,29 +592,26 @@ async fn main() -> anyhow::Result<()> {
             led_sub.set_ws_tx(ws_tx.clone());
             led_sub.set_group_tx(group_cmd_tx.clone());
             led_sub.set_volume_tx(volume_tx);
+            led_sub.set_voice_ring(voice_ring.clone());
             mgr.start(Box::new(led_sub));
             Some(button_rx)
         } else {
             None
         };
 
-        // ── Wyoming voice satellite ──
-        let wyoming_led_tx = led_tx.clone();
-        let (wyoming_trigger_tx, wyoming_trigger_rx) = mpsc::channel::<()>(4);
-
-        {
-            let wyoming_sub = wyoming::WyomingSubsystem::new(
-                settings.follow(|c| c.wyoming.allowed_client()),
-                following_rx,
-                wyoming_slot,
-                microphone.clone(),
-                None,
-                None,
-                wyoming_led_tx,
-                Some(wyoming_trigger_rx),
-            );
-            mgr.start(Box::new(wyoming_sub));
-        }
+        // ── Voice assistant ──
+        let (top, touches) = voice::Top::new();
+        let parts = voice::Parts {
+            microphone: microphone.clone(),
+            muted: is_mic_muted,
+            ring: voice_ring,
+            touches,
+            announce: announcer(&network_cmd_tx, voice::ANNOUNCED_AS, |_| vec![]),
+            assistant: Arc::new(wyoming::Wyoming),
+        };
+        mgr.start(Box::new(
+            voice_plug.runner(|plug| voice::Voice::new(plug, &settings, parts)),
+        ));
 
         // ── Acoustic sensing (optional — gated on [sense] enabled) ──
         // Channel to the HA bridge: the SenseSubsystem emits SenseUpdate, HA publishes
@@ -734,25 +710,22 @@ async fn main() -> anyhow::Result<()> {
         if let Some(mut button_rx) = button_rx {
             let desk_btn = desk.clone();
             let mic_mute_btn = mic_mute.clone();
-            let led_tx_btn = led_tx.clone();
             let bt_cmd_tx_btn = bt_cmd_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             tokio::spawn(async move {
                 while let Some(action) = button_rx.recv().await {
                     match action {
                         led::ButtonAction::PlayPause => {
-                            info!("Button: play/pause");
-                            desk_btn.press();
+                            if top.tap() {
+                                info!("Button: enough of the voice assistant");
+                            } else {
+                                info!("Button: play/pause");
+                                desk_btn.press();
+                            }
                         }
                         led::ButtonAction::VoiceTrigger => {
                             info!("Button: voice trigger (push-to-talk)");
-                            if let Some(ref tx) = led_tx_btn {
-                                let _ = tx.try_send(led::LedCmd::PlayBin {
-                                    name: "L_101_c_listening".into(),
-                                    repeat: true,
-                                });
-                            }
-                            let _ = wyoming_trigger_tx.try_send(());
+                            top.press();
                         }
                         led::ButtonAction::MicToggle => {
                             let muted = mic_mute_btn.toggle();
@@ -1125,6 +1098,38 @@ fn rand_u48() -> u64 {
     let a = rand_u32() as u64;
     let b = rand_u16() as u64;
     (a << 16) | b
+}
+
+/// Shows a service on the network under `kind`, with `details` that go with its name.
+///
+/// Only the latest counts, and it waits until the network has room for it. Otherwise the speaker could
+/// stay on the network after the service was switched off.
+#[cfg(target_os = "linux")]
+fn announcer(
+    network: &tokio::sync::mpsc::Sender<network::NetworkCmd>,
+    kind: &'static str,
+    details: fn(&str) -> Vec<String>,
+) -> plugin::sign::Announce {
+    let (latest, mut news) = tokio::sync::watch::channel(None);
+    let network = network.clone();
+    tokio::spawn(async move {
+        while news.changed().await.is_ok() {
+            let service = news.borrow_and_update().clone();
+            let announce = network::NetworkCmd::Announce(kind, service);
+            if network.send(announce).await.is_err() {
+                break;
+            }
+        }
+    });
+    std::sync::Arc::new(move |shown: Option<(&str, u16)>| {
+        let service = shown.map(|(name, port)| network::mdns::MdnsService {
+            service_type: kind.into(),
+            instance_name: name.into(),
+            port,
+            txt: details(name),
+        });
+        latest.send_replace(service);
+    })
 }
 
 /// Load the dashboard's MQTT settings, with a fallback for older [mqtt] files.

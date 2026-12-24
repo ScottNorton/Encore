@@ -8,15 +8,20 @@ use super::assistant;
 use crate::components::{logo, section_header, toast};
 use crate::dom;
 use crate::services::{self, change};
+use encore_common::config::parse_client_ip;
 use encore_common::service::{Change, Control, Service, Setting, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use wasm_bindgen::JsCast;
 
+/// Where the cards are.
+const MUSIC: &str = "services";
+const ASSISTANTS: &str = "assistants";
+
 thread_local! {
     /// What the cards were drawn from.
-    static DRAWN: RefCell<Vec<Service>> = const { RefCell::new(Vec::new()) };
+    static DRAWN: RefCell<HashMap<String, Vec<Service>>> = RefCell::default();
     /// The service that someone wants to see on this page.
     static WANTED: RefCell<String> = const { RefCell::new(String::new()) };
     /// How often each number has been set.
@@ -31,10 +36,12 @@ pub fn open(id: &str) {
 
 pub fn render(container: &web_sys::Element) {
     DRAWN.take();
-    dom::append(container, &section_header("Music"));
-    let cards = dom::el("div", "", None);
-    cards.set_id("services");
-    dom::append(container, &cards);
+    for (title, id) in [("Music", MUSIC), ("Voice and home", ASSISTANTS)] {
+        dom::append(container, &section_header(title));
+        let cards = dom::el("div", "", None);
+        cards.set_id(id);
+        dom::append(container, &cards);
+    }
     assistant::render(container);
     update();
     if let Some(card) = dom::get_el(&card_id(&WANTED.take())) {
@@ -47,12 +54,14 @@ fn card_id(service: &str) -> String {
 }
 
 pub fn update() {
-    let Some(cards) = dom::get_el("services") else {
+    let (Some(music), Some(assistants)) = (dom::get_el(MUSIC), dom::get_el(ASSISTANTS)) else {
         return;
     };
     crate::state::with(|s| match s.services.list() {
         Some(list) => {
-            draw(&cards, list);
+            let (talk, play): (Vec<_>, Vec<_>) = list.iter().cloned().partition(|s| s.is_assistant);
+            draw(&music, play);
+            draw(&assistants, talk);
             for service in list {
                 let status = services::status(s.services.playing(&service.id));
                 dom::set_text_of(&format!("service-status-{}", service.id), &status);
@@ -60,21 +69,22 @@ pub fn update() {
         }
         None => {
             let absence = s.services.absence();
-            dom::clear(&cards);
+            dom::clear(&music);
             let card = dom::el("div", "card", None);
             let title = dom::el("div", "service-name", Some(&absence.title));
             dom::append(&card, &title);
             let text = dom::el("p", "text-muted", Some(&absence.text));
             dom::append(&card, &text);
-            dom::append(&cards, &card);
+            dom::append(&music, &card);
         }
     });
 }
 
 /// Draws what is different. The rest stays, and with it whatever someone is just doing there.
-fn draw(cards: &web_sys::Element, list: &[Service]) {
-    let old = DRAWN.replace(list.to_vec());
-    let same = old.len() == list.len() && old.iter().zip(list).all(|(a, b)| a.id == b.id);
+fn draw(cards: &web_sys::Element, list: Vec<Service>) {
+    let old = DRAWN.with_borrow_mut(|drawn| drawn.insert(cards.id(), list.clone()));
+    let old = old.unwrap_or_default();
+    let same = old.len() == list.len() && old.iter().zip(&list).all(|(a, b)| a.id == b.id);
     if !same {
         dom::clear(cards);
     }
@@ -187,6 +197,32 @@ fn row(setting: &Setting, service: &str) -> web_sys::Element {
             } => {
                 let limits = (*min..=*max, *step);
                 number(&id, setting, service, *value, limits, unit)
+            }
+            Control::Address { value } => {
+                let field = dom::el("input", "input", None);
+                field.set_id(&id);
+                for (name, value) in [
+                    ("type", "text"),
+                    ("inputmode", "decimal"),
+                    ("autocomplete", "off"),
+                    ("placeholder", "192.168.1.10"),
+                    ("value", value),
+                    ("aria-label", &setting.name),
+                ] {
+                    dom::set_attr(&field, name, value);
+                }
+                let (service, key) = (service.to_string(), setting.key.clone());
+                let (id, old) = (id.clone(), value.clone());
+                dom::on_change(&field, move |text| {
+                    let text = text.trim();
+                    if text.is_empty() || parse_client_ip(text).is_some() {
+                        send(&service, &key, Value::Choice(text.to_string()));
+                    } else {
+                        toast::error("Not saved. This has to be an address such as 192.168.1.10");
+                        dom::set_value(&id, &old);
+                    }
+                });
+                field
             }
             Control::Unknown => {
                 let text = "Update this app to change it";

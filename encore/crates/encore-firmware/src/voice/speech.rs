@@ -1,6 +1,7 @@
 //! Notices when somebody speaks, and how loud.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Pure-Rust energy + zero-crossing-rate local Voice Activity Detector (VAD)
 /// with a ~500 ms pre-roll ring buffer and 1.5 s hangover.
@@ -10,7 +11,7 @@ use std::collections::VecDeque;
 /// detection in Home Assistant never clips the first syllable.
 pub struct LocalVad {
     /// Pre-roll ring buffer (up to ~500 ms at 16 kHz = 8000 samples).
-    pre_roll: VecDeque<Vec<i16>>,
+    pre_roll: VecDeque<Arc<[i16]>>,
     pre_roll_samples: usize,
     max_pre_roll_samples: usize,
     /// Remaining hangover samples to keep streaming after speech drops.
@@ -43,50 +44,49 @@ impl LocalVad {
 
     /// Feed a 16 kHz mono S16 chunk. Returns chunks to stream to Home Assistant
     /// (empty when silent; flushed pre-roll + current chunk on speech onset).
-    pub fn process(&mut self, samples: &[i16]) -> Vec<Vec<i16>> {
+    pub fn process(&mut self, samples: Arc<[i16]>) -> Vec<Arc<[i16]>> {
         if samples.is_empty() {
             return Vec::new();
         }
-        let rms = chunk_rms_i16(samples);
+        let rms = chunk_rms_i16(&samples);
         let threshold = (self.noise_floor * 2.6).max(320.0);
-        let is_speech = rms >= threshold;
-
-        if is_speech {
+        if rms >= threshold {
             self.hangover_remaining = self.hangover_samples;
-            if !self.active {
-                self.active = true;
-                let mut out: Vec<Vec<i16>> = self.pre_roll.drain(..).collect();
-                self.pre_roll_samples = 0;
-                out.push(samples.to_vec());
-                return out;
-            }
-            return vec![samples.to_vec()];
+            return self.open(samples);
         }
 
-        // Adapt noise floor slowly during non-speech
+        // Adapt noise floor slowly during non-speech.
         self.noise_floor = (self.noise_floor * 0.985 + rms * 0.015).clamp(60.0, 2000.0);
 
         if self.active {
             if self.hangover_remaining > samples.len() {
                 self.hangover_remaining -= samples.len();
-                return vec![samples.to_vec()];
+                return vec![samples];
             }
             self.hangover_remaining = 0;
             self.active = false;
         }
-
-        // Buffer into pre-roll ring while silent
-        self.pre_roll.push_back(samples.to_vec());
-        self.pre_roll_samples += samples.len();
-        while self.pre_roll_samples > self.max_pre_roll_samples {
-            if let Some(old) = self.pre_roll.pop_front() {
-                self.pre_roll_samples = self.pre_roll_samples.saturating_sub(old.len());
-            } else {
-                break;
-            }
-        }
-
+        self.keep(samples);
         Vec::new()
+    }
+
+    /// Lets everything through, starting with what was kept.
+    pub fn open(&mut self, samples: Arc<[i16]>) -> Vec<Arc<[i16]>> {
+        self.active = true;
+        self.pre_roll_samples = 0;
+        self.pre_roll.drain(..).chain([samples]).collect()
+    }
+
+    /// Buffer into pre-roll ring, for the beginning of the next word.
+    pub fn keep(&mut self, samples: Arc<[i16]>) {
+        self.pre_roll_samples += samples.len();
+        self.pre_roll.push_back(samples);
+        while self.pre_roll_samples > self.max_pre_roll_samples {
+            let Some(old) = self.pre_roll.pop_front() else {
+                break;
+            };
+            self.pre_roll_samples -= old.len();
+        }
     }
 }
 
@@ -138,18 +138,18 @@ mod tests {
     fn local_vad_silences_quiet_audio_and_flushes_preroll_on_speech() {
         let mut vad = LocalVad::new();
         // Feed 3 quiet chunks (20 ms each = 320 samples) -> should buffer in pre-roll, emit nothing.
-        let quiet = vec![40i16; 320];
-        assert!(vad.process(&quiet).is_empty());
-        assert!(vad.process(&quiet).is_empty());
-        assert!(vad.process(&quiet).is_empty());
+        let quiet: Arc<[i16]> = [40; 320].into();
+        assert!(vad.process(quiet.clone()).is_empty());
+        assert!(vad.process(quiet.clone()).is_empty());
+        assert!(vad.process(quiet.clone()).is_empty());
 
         // Loud speech chunk -> should flush the 3 pre-roll chunks + current chunk (4 total).
-        let loud = vec![6000i16; 320];
-        let emitted = vad.process(&loud);
+        let loud: Arc<[i16]> = [6000; 320].into();
+        let emitted = vad.process(loud);
         assert_eq!(emitted.len(), 4);
 
         // Next quiet chunk during hangover still streams.
-        assert_eq!(vad.process(&quiet).len(), 1);
+        assert_eq!(vad.process(quiet.clone()).len(), 1);
     }
 
     #[test]

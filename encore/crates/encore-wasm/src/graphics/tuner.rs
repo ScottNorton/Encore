@@ -23,7 +23,8 @@ struct Station {
 }
 
 fn stations(services: &Services) -> Vec<Station> {
-    let list = services.list().unwrap_or_default().iter().map(|service| {
+    let list = services.list().unwrap_or_default().iter();
+    let list = list.filter(|service| !service.is_assistant).map(|service| {
         let (icon, hint) = match (service.on, services.playing(&service.id).is_playing) {
             (_, true) => (icons::PLAYS, ", playing"),
             (true, _) => (icons::NOTE, ""),

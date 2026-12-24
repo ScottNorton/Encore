@@ -1,895 +1,223 @@
-//! Wyoming voice satellite subsystem.
+//! The Wyoming protocol, which Home Assistant speaks with voice satellites.
 //!
-//! TCP server on port 10700. Home Assistant connects and routes
-//! audio through its voice pipeline (openwakeword -> whisper ->
-//! LLM -> piper). Mic audio comes from the native ALSA capture
-//! pipeline (16kHz mono S16) and is streamed as `audio-chunk` events.
-//! TTS responses play via MixerSlot.
+//! Home Assistant connects to the speaker. This only translates between it and the core in
+//! `voice/`, which has the microphones, the ring, the rules and the limits.
 //!
-//! The port is open only while voice is on and a Home Assistant address is set,
-//! and only that address may connect. Saving the settings opens or closes it at once.
+//! Some things are up to Home Assistant's side, `components/wyoming/assist_satellite.py`:
+//!
+//! - A run can't be replaced while it goes on: the new one wouldn't get any sound. So the last one
+//!   is ended first, and gets a moment for that.
+//! - It doesn't say when a run has ended without an answer. The core stops waiting after a while.
+//! - There is no way to cancel what was already said, except to hang up. It then comes back within
+//!   a few seconds.
 
 pub mod protocol;
 
-#[cfg(target_os = "linux")]
-use crate::audio::microphone::{Heard, Microphone, Purpose};
-#[cfg(target_os = "linux")]
-use crate::audio::mixer::MixerSlot;
-#[cfg(target_os = "linux")]
-use crate::audio::resample::resample_linear;
-#[cfg(target_os = "linux")]
-use crate::subsystem::{Subsystem, SubsystemContext, SubsystemHealth};
-#[cfg(target_os = "linux")]
-use anyhow::{Context, Result};
-#[cfg(target_os = "linux")]
-use encore_common::protocol::SubsystemState;
-#[cfg(target_os = "linux")]
-use protocol::{read_event, tts_rate, write_event, WyomingEvent};
-#[cfg(target_os = "linux")]
-use serde_json::json;
-#[cfg(target_os = "linux")]
-use std::net::{IpAddr, Ipv4Addr};
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
-#[cfg(target_os = "linux")]
+use crate::voice::{Assistant, Connection, Format, Line, News, Order};
+use anyhow::{bail, Context, Result};
+use protocol::{read_event, write_event, WyomingEvent};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::time::Duration;
 use tokio::io::BufReader;
-#[cfg(target_os = "linux")]
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-#[cfg(target_os = "linux")]
-use tokio::sync::watch;
-#[cfg(target_os = "linux")]
-use tracing::{debug, info, warn};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
 
-#[cfg(target_os = "linux")]
-const DEFAULT_PORT: u16 = 10700;
-#[cfg(target_os = "linux")]
-const DEFAULT_NAME: &str = "Invoke";
+/// How long Home Assistant gets to end a run.
+const ENDING: Duration = Duration::from_millis(200);
+/// Home Assistant asks every few seconds whether the speaker is still there. If that stops, it is
+/// gone itself.
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
-// Mic capture settings (from capture pipeline — 16kHz mono S16)
-#[cfg(target_os = "linux")]
-const MIC_RATE: u32 = 16000;
-#[cfg(target_os = "linux")]
-const MIC_WIDTH: u16 = 2; // S16_LE
-#[cfg(target_os = "linux")]
-const MIC_CHANNELS: u16 = 1;
+pub struct Wyoming;
 
-// Mixer output rate (must match audio subsystem)
-#[cfg(target_os = "linux")]
-const MIXER_RATE: u32 = 48000;
-
-/// How long a client has to finish the handshake. Home Assistant sends
-/// `run-satellite` as soon as it connects, and gives up on `describe` after 5s.
-#[cfg(target_os = "linux")]
-const HANDSHAKE_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_millis(300)
-} else {
-    Duration::from_secs(10)
-};
-
-/// Least time between log lines about refused connections.
-#[cfg(target_os = "linux")]
-const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(10);
-
-/// When someone last talked to the assistant on this speaker.
-static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-fn note_use() {
-    *LAST_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-}
-
-/// Whether someone talked to the assistant on this speaker within the last `time`.
-pub fn was_used_within(time: std::time::Duration) -> bool {
-    let last = LAST_USE.lock().unwrap_or_else(|e| e.into_inner());
-    last.is_some_and(|at| at.elapsed() < time)
-}
-
-/// Wyoming voice satellite subsystem.
-#[cfg(target_os = "linux")]
-pub struct WyomingSubsystem {
-    port: u16,
-    name: String,
-    /// The one address that may connect, or `None` to keep the port closed.
-    access_rx: watch::Receiver<Option<Ipv4Addr>>,
-    slot: Arc<MixerSlot>,
-    microphone: Microphone,
-    led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
-    trigger_rx: Option<tokio::sync::mpsc::Receiver<()>>,
-    /// `true` while another speaker of the group decides what plays here.
-    following: watch::Receiver<bool>,
-}
-
-#[cfg(target_os = "linux")]
-impl WyomingSubsystem {
-    pub fn new(
-        access_rx: watch::Receiver<Option<Ipv4Addr>>,
-        following: watch::Receiver<bool>,
-        slot: Arc<MixerSlot>,
-        microphone: Microphone,
-        port: Option<u16>,
-        name: Option<String>,
-        led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
-        trigger_rx: Option<tokio::sync::mpsc::Receiver<()>>,
-    ) -> Self {
-        Self {
-            port: port.unwrap_or(DEFAULT_PORT),
-            name: name.unwrap_or_else(|| DEFAULT_NAME.to_string()),
-            access_rx,
-            slot,
-            microphone,
-            led_tx,
-            trigger_rx,
-            following,
-        }
-    }
-
-    /// Open the voice port. Dropping the listener closes it.
-    fn listen(&self) -> Result<tokio::net::TcpListener> {
-        let socket = tokio::net::TcpSocket::new_v4().context("create Wyoming socket")?;
-        socket.set_reuseaddr(true).ok();
-        socket
-            .bind(std::net::SocketAddr::from(([0, 0, 0, 0], self.port)))
-            .context("bind Wyoming TCP")?;
-        socket.listen(128).context("listen Wyoming TCP")
-    }
-}
-
-/// Enable TCP keepalive on an accepted satellite connection so a silently dead
-/// peer (half-open: the HA host vanished with no FIN/RST — e.g. the satellite's
-/// link flips from USB-RNDIS to Wi-Fi) is detected by the kernel within ~35s.
-/// Without this the single-session accept loop blocks forever in `read_event` on
-/// the dead socket and never accepts HA's reconnect — the socket sits LISTEN with
-/// a stuck backlog while HA retries every 10s in vain.
-#[cfg(target_os = "linux")]
-fn set_tcp_keepalive(stream: &tokio::net::TcpStream) {
-    use std::os::unix::io::AsRawFd;
-    let fd = stream.as_raw_fd();
-    let on: libc::c_int = 1;
-    let idle: libc::c_int = 20; // begin probing after 20s idle
-    let intvl: libc::c_int = 5; // probe every 5s
-    let cnt: libc::c_int = 3; // drop after 3 missed probes (~35s total)
-    let set = |level: libc::c_int, name: libc::c_int, val: &libc::c_int| unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            val as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, &on);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt);
-}
-
-#[cfg(target_os = "linux")]
 #[async_trait::async_trait]
-impl Subsystem for WyomingSubsystem {
-    fn name(&self) -> &'static str {
-        "wyoming"
-    }
-
-    fn can_restart(&self) -> bool {
-        true
-    }
-
-    async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
-        let mut refused_logged: Option<Instant> = None;
-
-        // The open port and who may use it. `None` while voice is closed.
-        let mut open: Option<(tokio::net::TcpListener, Ipv4Addr)> = None;
-        self.access_rx.mark_changed();
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = ctx.shutdown.recv() => {
-                    info!("Wyoming: shutdown");
-                    break;
-                }
-                Ok(()) = self.access_rx.changed() => {
-                    // Close the old port before opening the new one.
-                    drop(open.take());
-                    let access = *self.access_rx.borrow_and_update();
-                    match access {
-                        Some(allowed) => {
-                            open = Some((self.listen()?, allowed));
-                            ctx.health.set_state(SubsystemState::Running);
-                            info!("Wyoming: port {} open to {}", self.port, allowed);
-                        }
-                        None => {
-                            ctx.health.set_state(SubsystemState::Stopped);
-                            info!(
-                                "Wyoming: port closed (voice is off, or has no valid Home Assistant IP address)"
-                            );
-                        }
-                    }
-                }
-                Ok(()) = self.following.changed() => {
-                    if *self.following.borrow_and_update() {
-                        info!("Wyoming: suspended by group (follower mode)");
-                        self.slot.set_active(false);
-                    } else {
-                        // The voice slot is activated per session.
-                        info!("Wyoming: resumed by group");
-                    }
-                }
-                (accept, allowed) = async {
-                    match &open {
-                        Some((listener, allowed)) => (listener.accept().await, *allowed),
-                        None => std::future::pending().await,
-                    }
-                }, if !*self.following.borrow() => {
-                    match accept {
-                        Ok((_, addr)) if addr.ip() != IpAddr::V4(allowed) => {
-                            if refused_logged.is_none_or(|t| t.elapsed() >= REFUSED_LOG_INTERVAL) {
-                                refused_logged = Some(Instant::now());
-                                warn!(
-                                    "Wyoming: refused {}, only {} may connect",
-                                    addr.ip(),
-                                    allowed
-                                );
-                            }
-                        }
-                        Ok((stream, addr)) => {
-                            info!("Wyoming: client connected from {}", addr);
-                            // Detect a half-open HA connection in ~35s instead of never.
-                            set_tcp_keepalive(&stream);
-                            let (read_half, write_half) = stream.into_split();
-                            let mut reader = BufReader::new(read_half);
-
-                            let mut is_over = false;
-                            let mut session = Session::new(
-                                &self.name, self.slot.clone(),
-                                self.led_tx.clone(),
-                            );
-                            tokio::select! {
-                                biased;
-                                _ = ctx.shutdown.recv() => is_over = true,
-                                // Voice was switched off or its address changed: hang
-                                // up now. The outer loop then applies the new setting.
-                                Ok(()) = self.access_rx.changed() => {
-                                    info!("Wyoming: voice settings changed, ending session");
-                                    self.access_rx.mark_changed();
-                                }
-                                result = session.run(
-                                    &mut reader, write_half,
-                                    &self.microphone, &mut self.trigger_rx, &ctx.health,
-                                ) => match result {
-                                    Ok(()) => info!("Wyoming: session ended normally"),
-                                    Err(e) => warn!("Wyoming: session error: {:#}", e),
-                                }
-                            }
-                            if session.streaming {
-                                session.cleanup();
-                            }
-                            ctx.health.inc_msg();
-                            if is_over {
-                                info!("Wyoming: shutdown");
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Wyoming: accept error: {}", e);
-                        }
-                    }
-                }
+impl Assistant for Wyoming {
+    async fn greet(&self, stream: TcpStream, name: &str) -> Result<Option<Box<dyn Connection>>> {
+        stream.set_nodelay(true)?;
+        let (reader, mut writer) = stream.into_split();
+        let mut satellite = Satellite {
+            name: name.to_string(),
+            reader: BufReader::new(reader),
+            writer: None,
+        };
+        while let Some(event) = read_event(&mut satellite.reader).await? {
+            if event.event_type == "run-satellite" {
+                satellite.writer = Some(writer);
+                return Ok(Some(Box::new(satellite)));
+            }
+            if let Some(answer) = answer(&event, name) {
+                write_event(&mut writer, &answer).await?;
             }
         }
-
-        Ok(())
+        // Home Assistant does this to find out what is here.
+        Ok(None)
     }
 }
 
-/// A single HA client session through the full voice cycle.
-///
-/// Lifecycle:
-///   1. Handshake: describe -> info, wait for run-satellite
-///   2. Streaming: mic audio -> HA, HA events <- handled
-///   3. Cleanup: stop playback
-#[cfg(target_os = "linux")]
-struct Session {
+/// What has nothing to do with a conversation.
+fn answer(event: &WyomingEvent, name: &str) -> Option<WyomingEvent> {
+    match event.event_type.as_str() {
+        "ping" => Some(WyomingEvent::new("pong", event.data.clone())),
+        "describe" => Some(info(name)),
+        _ => None,
+    }
+}
+
+/// Without any services of its own, Home Assistant uses its pipeline for everything. Its library
+/// insists on "attribution" and "installed".
+fn info(name: &str) -> WyomingEvent {
+    let satellite = json!({
+        "name": name,
+        "attribution": { "name": "Encore", "url": "https://github.com/ScottNorton/Encore" },
+        "installed": true,
+        "description": "Harman Kardon Invoke",
+        "version": encore_common::VERSION,
+        "area": null,
+        "has_vad": false,
+        "active_wake_words": null,
+        "max_active_wake_words": null,
+        "supports_trigger": true,
+    });
+    let info = json!({
+        "satellite": satellite,
+        "asr": [], "tts": [], "handle": [], "intent": [], "wake": [],
+    });
+    WyomingEvent::new("info", info)
+}
+
+struct Satellite {
     name: String,
-    slot: Arc<MixerSlot>,
-    led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
-    tts_rate: u32,
-    muted: bool,
-    streaming: bool,
+    reader: BufReader<OwnedReadHalf>,
+    writer: Option<OwnedWriteHalf>,
 }
 
-#[cfg(target_os = "linux")]
-impl Session {
-    fn new(
-        name: &str,
-        slot: Arc<MixerSlot>,
-        led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
-    ) -> Self {
-        Self {
-            name: name.to_string(),
-            slot,
-            led_tx,
-            tts_rate: 22050,
-            muted: false,
-            streaming: false,
+#[async_trait::async_trait]
+impl Connection for Satellite {
+    async fn run(self: Box<Self>, line: Line) -> Result<()> {
+        let Satellite {
+            name,
+            reader,
+            writer,
+        } = *self;
+        let writer = writer.context("it hasn't said hello")?;
+        let (answers, to_send) = mpsc::channel(8);
+        // Each goes on by itself, because half an event is worth nothing.
+        tokio::select! {
+            end = read(reader, &name, line.news, answers) => end,
+            end = write(writer, line.orders, to_send) => end,
         }
     }
+}
 
-    fn send_led(&self, cmd: crate::led::LedCmd) {
-        if let Some(ref tx) = self.led_tx {
-            let _ = tx.try_send(cmd);
-        }
-    }
-
-    async fn run(
-        &mut self,
-        reader: &mut BufReader<OwnedReadHalf>,
-        mut writer: OwnedWriteHalf,
-        microphone: &Microphone,
-        trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
-        health: &SubsystemHealth,
-    ) -> Result<()> {
-        // Phase 1: Handshake
-        let handshake = self.handshake(reader, &mut writer);
-        if !tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
-            .await
-            .context("handshake timed out")??
-        {
+async fn read(
+    mut reader: BufReader<OwnedReadHalf>,
+    name: &str,
+    news: mpsc::Sender<News>,
+    answers: mpsc::Sender<WyomingEvent>,
+) -> Result<()> {
+    let mut timers = HashSet::new();
+    let mut has_pinged = false;
+    loop {
+        // Older ones don't ask.
+        let patience = if has_pinged { SILENCE } else { Duration::MAX };
+        let event = timeout(patience, read_event(&mut reader)).await;
+        let Some(event) = event.context("it says nothing any more")?? else {
+            return Ok(());
+        };
+        has_pinged |= event.event_type == "ping";
+        if event.event_type == "pause-satellite" {
             return Ok(());
         }
-
-        // Phase 2: Streaming loop
-        let result = self
-            .streaming_loop(reader, &mut writer, microphone, trigger_rx, health)
-            .await;
-
-        // Phase 3: Cleanup — always runs, even if the streaming loop errored, so the
-        // mixer slot and the ring never leak into the next session.
-        self.cleanup();
-
-        result
-    }
-
-    // ── Handshake ──
-
-    async fn handshake(
-        &self,
-        reader: &mut BufReader<OwnedReadHalf>,
-        writer: &mut OwnedWriteHalf,
-    ) -> Result<bool> {
-        loop {
-            let event = match read_event(reader).await? {
-                Some(e) => e,
-                None => return Ok(false),
-            };
-
-            match event.event_type.as_str() {
-                "describe" => {
-                    self.send_info(writer).await?;
-                }
-                "run-satellite" => {
-                    info!("Wyoming: run-satellite received");
-                    return Ok(true);
-                }
-                "ping" => {
-                    write_event(writer, &WyomingEvent::new("pong", event.data)).await?;
-                }
-                other => {
-                    debug!("Wyoming: handshake ignoring {}", other);
-                }
-            }
+        if let Some(answer) = answer(&event, name) {
+            answers.send(answer).await?;
+        } else if let Some(translated) = translate(event, &mut timers)? {
+            news.send(translated).await?;
         }
-    }
-
-    /// Respond with satellite capabilities.
-    ///
-    /// Empty wake/asr/tts lists tell HA to use its own pipeline
-    /// services for all processing including wake word detection.
-    async fn send_info(&self, writer: &mut OwnedWriteHalf) -> Result<()> {
-        let info = WyomingEvent::new(
-            "info",
-            json!({
-                "satellite": {
-                    "name": self.name,
-                    // HA's wyoming `Satellite` dataclass requires these (verified via
-                    // Info.from_event introspection + a parse test): without
-                    // attribution/installed, Info.from_event raises and the integration
-                    // setup fails ("missing required arguments 'attribution' and 'installed'").
-                    "attribution": { "name": "Encore", "url": "https://github.com/ScottNorton/Encore" },
-                    "installed": true,
-                    "description": null,
-                    "version": null,
-                    "area": "",
-                    "has_vad": false,
-                    "active_wake_words": null,
-                    "max_active_wake_words": null,
-                    "supports_trigger": false,
-                },
-                "asr": [],
-                "tts": [],
-                "handle": [],
-                "intent": [],
-                "wake": [],
-            }),
-        );
-        write_event(writer, &info).await?;
-        info!("Wyoming: sent satellite info (name={})", self.name);
-        Ok(())
-    }
-
-    // ── Streaming ──
-
-    async fn streaming_loop(
-        &mut self,
-        reader: &mut BufReader<OwnedReadHalf>,
-        writer: &mut OwnedWriteHalf,
-        microphone: &Microphone,
-        trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
-        health: &SubsystemHealth,
-    ) -> Result<()> {
-        self.streaming = true;
-
-        info!("Wyoming: streaming started (capture pipeline)");
-
-        // The microphones go off again when this ends.
-        let mut listening = microphone.listen(Purpose::Voice);
-
-        while self.streaming {
-            tokio::select! {
-                heard = listening.next() => {
-                    match heard {
-                        Some(Heard { far, .. }) if !self.muted => {
-                            // Convert i16 samples to raw bytes for Wyoming audio-chunk
-                            let bytes: Vec<u8> = far.iter()
-                                .flat_map(|s| s.to_le_bytes())
-                                .collect();
-                            let event = WyomingEvent::with_payload(
-                                "audio-chunk",
-                                json!({
-                                    "rate": MIC_RATE,
-                                    "width": MIC_WIDTH,
-                                    "channels": MIC_CHANNELS,
-                                }),
-                                bytes,
-                            );
-                            if write_event(writer, &event).await.is_err() {
-                                warn!("Wyoming: write failed, disconnecting");
-                                break;
-                            }
-                        }
-                        Some(_) => {} // muted, discard
-                        None => {
-                            warn!("Wyoming: mic capture channel closed");
-                            break;
-                        }
-                    }
-                }
-                event = read_event(reader) => {
-                    match event {
-                        Ok(Some(ev)) => {
-                            if let Err(e) = self.handle_event(ev, writer, health).await {
-                                warn!("Wyoming: handle_event error: {}, disconnecting", e);
-                                break;
-                            }
-                        }
-                        Ok(None) => {
-                            info!("Wyoming: client disconnected");
-                            break;
-                        }
-                        Err(e) => {
-                            warn!("Wyoming: read error: {}", e);
-                            break;
-                        }
-                    }
-                }
-                trigger = async {
-                    if let Some(rx) = trigger_rx {
-                        rx.recv().await
-                    } else {
-                        std::future::pending().await
-                    }
-                } => {
-                    if trigger.is_some() {
-                        info!("Wyoming: PTT trigger received, sending run-pipeline");
-                        let pipeline = WyomingEvent::new("run-pipeline", json!({
-                            "start_stage": "wake",
-                            "end_stage": "tts",
-                        }));
-                        write_event(writer, &pipeline).await.ok();
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    // ── Event Handling ──
-
-    async fn handle_event(
-        &mut self,
-        event: WyomingEvent,
-        writer: &mut OwnedWriteHalf,
-        health: &SubsystemHealth,
-    ) -> Result<()> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        if matches!(
-            event.event_type.as_str(),
-            "detection" | "voice-started" | "voice-stopped" | "transcript" | "audio-start"
-        ) {
-            note_use();
-        }
-        match event.event_type.as_str() {
-            "detection" => {
-                info!("Wyoming: wake word detected");
-                health.beat(now);
-                health.inc_msg();
-                self.send_led(crate::led::LedCmd::PlayBin {
-                    name: "L_101_c_listening".into(),
-                    repeat: true,
-                });
-            }
-
-            "voice-started" => {
-                debug!("Wyoming: voice started");
-            }
-
-            "voice-stopped" => {
-                debug!("Wyoming: voice stopped");
-                self.send_led(crate::led::LedCmd::PlayBin {
-                    name: "L_104_c_thinking".into(),
-                    repeat: true,
-                });
-            }
-
-            "transcript" => {
-                // What was said stays out of the log: every dashboard can read it.
-                info!("Wyoming: command understood");
-            }
-
-            "audio-start" => {
-                let rate = tts_rate(&event.data)?;
-                info!("Wyoming: TTS start {}Hz", rate);
-                self.muted = true;
-                self.start_playback(rate);
-                self.send_led(crate::led::LedCmd::PlayBin {
-                    name: "L_105_c_cortanaspeaking".into(),
-                    repeat: true,
-                });
-            }
-
-            "audio-chunk" => {
-                if !event.payload.is_empty() {
-                    self.write_playback(&event.payload);
-                }
-            }
-
-            "audio-stop" => {
-                info!("Wyoming: TTS done");
-                self.stop_playback();
-                self.muted = false;
-                write_event(writer, &WyomingEvent::new("played", json!({}))).await?;
-                self.send_led(crate::led::LedCmd::Animate(
-                    encore_common::protocol::LedAnimation::Off,
-                ));
-            }
-
-            "run-pipeline" => {
-                let start = event
-                    .data
-                    .get("start_stage")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let end = event
-                    .data
-                    .get("end_stage")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                debug!("Wyoming: pipeline {} -> {}", start, end);
-            }
-
-            "ping" => {
-                write_event(writer, &WyomingEvent::new("pong", event.data)).await?;
-            }
-
-            "pause-satellite" => {
-                info!("Wyoming: paused");
-                self.streaming = false;
-            }
-
-            "run-satellite" => {
-                debug!("Wyoming: re-run (already streaming)");
-            }
-
-            "describe" => {
-                self.send_info(writer).await?;
-            }
-
-            "error" => {
-                // Only the code, because the text could repeat what was said.
-                let code = event.data.get("code").and_then(|v| v.as_str());
-                let mut code = code.unwrap_or("without a code").to_string();
-                encore_common::service::tidy(&mut code, 60);
-                warn!("Wyoming: HA error: {code}");
-                self.muted = false;
-                self.stop_playback(); // or the music would wait for the end of the answer
-
-                // Play the dedicated error animation once (stock state "voice:error"),
-                // then playback ends and the ring falls back to the idle animation.
-                self.send_led(crate::led::LedCmd::PlayBin {
-                    name: "L_108_c_error".into(),
-                    repeat: false,
-                });
-            }
-
-            other => {
-                debug!("Wyoming: event {}", other);
-            }
-        }
-
-        Ok(())
-    }
-
-    // ── TTS Playback via MixerSlot ──
-
-    /// Prepare MixerSlot for TTS output.
-    fn start_playback(&mut self, rate: u32) {
-        self.tts_rate = rate;
-        self.slot.clear();
-        self.slot.set_active(true);
-        debug!(
-            "Wyoming: playback started ({}Hz → {}Hz via MixerSlot)",
-            rate, MIXER_RATE
-        );
-    }
-
-    /// Write TTS PCM data to MixerSlot. Mono S16_LE input is resampled to
-    /// 48kHz and interleaved to stereo.
-    fn write_playback(&self, data: &[u8]) {
-        // Parse raw bytes as mono S16_LE samples
-        let mono: Vec<i16> = data
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-
-        // Resample to mixer rate
-        let resampled = resample_linear(&mono, self.tts_rate, MIXER_RATE);
-
-        // Mono → stereo interleave, upscale i16 → i32 for 32-bit pipeline
-        let mut stereo: Vec<i32> = Vec::with_capacity(resampled.len() * 2);
-        for &s in &resampled {
-            let s32 = (s as i32) << 16;
-            stereo.push(s32);
-            stereo.push(s32);
-        }
-
-        let written = self.slot.push(&stereo);
-        if written < stereo.len() {
-            debug!(
-                "Wyoming: ring full, dropped {} samples",
-                stereo.len() - written
-            );
-        }
-    }
-
-    /// Stop TTS playback.
-    fn stop_playback(&self) {
-        self.slot.set_active(false);
-    }
-
-    // ── Cleanup ──
-
-    fn cleanup(&mut self) {
-        self.streaming = false;
-        self.stop_playback();
-        self.send_led(crate::led::LedCmd::Animate(
-            encore_common::protocol::LedAnimation::Off,
-        ));
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use crate::audio::microphone::tests::sound;
-    use crate::subsystem::SubsystemHealth;
-    use tokio::net::TcpStream;
-    use tokio::sync::broadcast;
-    use tokio::time::timeout;
-
-    const WAIT: Duration = Duration::from_secs(5);
-    const LOCALHOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
-
-    struct Speaker {
-        port: u16,
-        access: watch::Sender<Option<Ipv4Addr>>,
-        microphone: Microphone,
-        voice: Arc<MixerSlot>,
-        health: Arc<SubsystemHealth>,
-        _shutdown: broadcast::Sender<()>,
-    }
-
-    fn start(access: Option<Ipv4Addr>) -> Speaker {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-
-        let (access_tx, access_rx) = watch::channel(access);
-        let microphone = Microphone::default();
-        let voice = MixerSlot::new();
-        let mut subsystem = WyomingSubsystem::new(
-            access_rx,
-            watch::channel(false).1,
-            voice.clone(),
-            microphone.clone(),
-            Some(port),
-            None,
-            None,
-            None,
-        );
-        let (shutdown, shutdown_rx) = broadcast::channel(1);
-        let health = Arc::new(SubsystemHealth::new());
-        let ctx = SubsystemContext {
-            name: "wyoming",
-            shutdown: shutdown_rx,
-            health: health.clone(),
-        };
-        tokio::spawn(async move { subsystem.run(ctx).await });
-        Speaker {
-            port,
-            access: access_tx,
-            microphone,
-            voice,
-            health,
-            _shutdown: shutdown,
+fn translate(event: WyomingEvent, timers: &mut HashSet<String>) -> Result<Option<News>> {
+    let text = |key: &str| event.data.get(key).and_then(Value::as_str);
+    let number = |key: &str, usual| event.data.get(key).and_then(Value::as_u64).unwrap_or(usual);
+    Ok(Some(match event.event_type.as_str() {
+        "detect" => News::Armed,
+        "detection" => News::Woken,
+        "transcribe" => News::Listening,
+        "voice-stopped" | "transcript" => News::Understood,
+        "audio-start" => News::Reply(Format::new(
+            number("rate", 22_050),
+            number("width", 2),
+            number("channels", 1),
+        )?),
+        "audio-chunk" => News::Sound(event.payload),
+        "audio-stop" => News::Received { asks: false },
+        "run-pipeline" if text("start_stage") == Some("asr") => News::Asks,
+        "error" => {
+            // Only the code, because the text could repeat what was said.
+            let code = text("code").unwrap_or("no code");
+            News::Failed {
+                no_wake_word: matches!(code, "wake-engine-missing" | "wake-provider-missing"),
+                why: code.to_string(),
+            }
         }
-    }
-
-    impl Speaker {
-        async fn wait_for(&self, state: SubsystemState) {
-            timeout(WAIT, async {
-                while self.health.state.load(std::sync::atomic::Ordering::Relaxed) != state as u8 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+        "timer-finished" | "timer-cancelled" => {
+            let id = text("id").unwrap_or_default().to_string();
+            if event.event_type == "timer-cancelled" {
+                if !timers.remove(&id) {
+                    return Ok(None); // it is one that still runs
                 }
-            })
-            .await
-            .expect("state was not reached");
+                News::Timer(false)
+            } else {
+                if timers.len() >= 32 {
+                    timers.clear();
+                }
+                timers.insert(id);
+                News::Timer(true)
+            }
         }
+        _ => return Ok(None),
+    }))
+}
 
-        async fn connect(&self) -> std::io::Result<Client> {
-            let stream = TcpStream::connect((LOCALHOST, self.port)).await?;
-            let (read, write) = stream.into_split();
-            Ok(Client {
-                read: BufReader::new(read),
-                write,
-            })
-        }
-    }
-
-    struct Client {
-        read: BufReader<OwnedReadHalf>,
-        write: OwnedWriteHalf,
-    }
-
-    impl Client {
-        async fn send(&mut self, event_type: &str, data: serde_json::Value) {
-            let event = WyomingEvent::new(event_type, data);
-            write_event(&mut self.write, &event).await.unwrap();
-        }
-
-        /// The next event, or `None` once the speaker has hung up.
-        async fn next(&mut self) -> Option<WyomingEvent> {
-            timeout(WAIT, read_event(&mut self.read))
-                .await
-                .expect("the speaker neither answered nor hung up")
-                .unwrap_or(None)
-        }
-
-        /// Start streaming. The answer to `ping` shows that it has begun.
-        async fn run_satellite(&mut self) {
-            self.send("run-satellite", json!({})).await;
-            self.send("ping", json!({})).await;
-            assert_eq!(self.next().await.unwrap().event_type, "pong");
-        }
-    }
-
-    #[tokio::test]
-    async fn port_follows_the_voice_setting() {
-        let speaker = start(None);
-        speaker.wait_for(SubsystemState::Stopped).await;
-        assert!(speaker.connect().await.is_err());
-
-        speaker.access.send_replace(Some(LOCALHOST));
-        speaker.wait_for(SubsystemState::Running).await;
-        let mut client = speaker.connect().await.unwrap();
-        client.send("describe", json!({})).await;
-        assert_eq!(client.next().await.unwrap().event_type, "info");
-        // Streaming has no time limit, so only the setting can end it below.
-        client.run_satellite().await;
-
-        // Switching voice off also ends the open connection.
-        speaker.access.send_replace(None);
-        assert!(client.next().await.is_none());
-        speaker.wait_for(SubsystemState::Stopped).await;
-        assert!(speaker.connect().await.is_err());
-    }
-
-    #[tokio::test]
-    async fn other_addresses_are_refused() {
-        let speaker = start(Some(Ipv4Addr::new(192, 168, 1, 10)));
-        speaker.wait_for(SubsystemState::Running).await;
-        let mut client = speaker.connect().await.unwrap();
-        // The allowed address would get an answer to this.
-        let describe = WyomingEvent::new("describe", json!({}));
-        write_event(&mut client.write, &describe).await.ok();
-        assert!(client.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn mic_reaches_the_allowed_address_and_survives_an_ended_session() {
-        let speaker = start(Some(LOCALHOST));
-        speaker.wait_for(SubsystemState::Running).await;
-
-        for round in 1..=2i16 {
-            // Recorded before anyone connected, so it must not be sent.
-            speaker.microphone.hear(sound(&[-1; 4]));
-            assert!(!speaker.microphone.is_needed(), "nobody is connected");
-            let mut client = speaker.connect().await.unwrap();
-            client.run_satellite().await;
-            assert!(speaker.microphone.is_needed());
-            speaker.microphone.hear(sound(&[round; 4]));
-            let chunk = client.next().await.unwrap();
-            assert_eq!(chunk.event_type, "audio-chunk");
-            assert_eq!(chunk.payload, round.to_le_bytes().repeat(4));
-
-            speaker.access.send_replace(None);
-            assert!(client.next().await.is_none());
-            speaker.wait_for(SubsystemState::Stopped).await;
-            assert!(!speaker.microphone.is_needed(), "voice is off");
-            speaker.access.send_replace(Some(LOCALHOST));
-            speaker.wait_for(SubsystemState::Running).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn unfinished_handshake_times_out() {
-        let speaker = start(Some(LOCALHOST));
-        speaker.wait_for(SubsystemState::Running).await;
-        let mut silent = speaker.connect().await.unwrap();
-        assert!(silent.next().await.is_none());
-        // The next client is served as usual.
-        speaker.connect().await.unwrap().run_satellite().await;
-    }
-
-    #[tokio::test]
-    async fn an_error_in_the_middle_of_an_answer_ends_it() {
-        let speaker = start(Some(LOCALHOST));
-        speaker.wait_for(SubsystemState::Running).await;
-        let mut client = speaker.connect().await.unwrap();
-        client.run_satellite().await;
-        for (event, data, speaks) in [
-            ("audio-start", json!({ "rate": 22_050 }), true),
-            ("error", json!({ "text": "no luck" }), false),
-        ] {
-            client.send(event, data).await;
-            client.send("ping", json!({})).await;
-            while client.next().await.unwrap().event_type != "pong" {}
-            assert_eq!(speaker.voice.is_active(), speaks, "after {event}");
-        }
-    }
-
-    #[tokio::test]
-    async fn unsupported_sample_rate_ends_the_session() {
-        let speaker = start(Some(LOCALHOST));
-        speaker.wait_for(SubsystemState::Running).await;
-        let mut client = speaker.connect().await.unwrap();
-        client.run_satellite().await;
-        client.send("audio-start", json!({ "rate": 1 })).await;
-        assert!(client.next().await.is_none());
+async fn write(
+    mut writer: OwnedWriteHalf,
+    mut orders: mpsc::Receiver<Order>,
+    mut answers: mpsc::Receiver<WyomingEvent>,
+) -> Result<()> {
+    let sound = json!({ "rate": 16_000, "width": 2, "channels": 1 });
+    let mut has_run = false;
+    loop {
+        let order = tokio::select! {
+            Some(answer) = answers.recv() => {
+                write_event(&mut writer, &answer).await?;
+                continue;
+            }
+            order = orders.recv() => order,
+        };
+        let Some(order) = order else { return Ok(()) };
+        let event = match order {
+            Order::Arm | Order::Listen => {
+                if has_run {
+                    write_event(&mut writer, &WyomingEvent::new("audio-stop", json!({}))).await?;
+                    sleep(ENDING).await;
+                }
+                has_run = true;
+                let start = if order == Order::Arm { "wake" } else { "asr" };
+                // The core asks again itself. Otherwise Home Assistant could begin a run that
+                // nobody here knows about.
+                let run =
+                    json!({ "start_stage": start, "end_stage": "tts", "restart_on_end": false });
+                write_event(&mut writer, &WyomingEvent::new("run-pipeline", run)).await?;
+                WyomingEvent::new("audio-start", sound.clone())
+            }
+            Order::Sound(bytes) => WyomingEvent::with_payload("audio-chunk", sound.clone(), bytes),
+            Order::StopListening => WyomingEvent::new("audio-stop", json!({})),
+            Order::Heard => WyomingEvent::new("played", json!({})),
+            Order::Cancel => bail!("somebody has interrupted it"),
+        };
+        write_event(&mut writer, &event).await?;
     }
 }

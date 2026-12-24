@@ -472,6 +472,11 @@ impl AudioSubsystem {
         }
     }
 
+    /// Whether the microphones are switched off, for the voice assistant.
+    pub fn is_mic_muted(&self) -> Arc<AtomicBool> {
+        self.mic_muted.clone()
+    }
+
     /// Get a clone of the playback-active flag (shared with the sense idle gate).
     pub fn playback_active_flag(&self) -> Arc<AtomicBool> {
         self.playback_active.clone()

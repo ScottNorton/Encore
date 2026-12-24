@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use encore_common::config::EncoreConfigFile;
+use encore_common::config::{EncoreConfigFile, VoiceConfig};
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
 use encore_common::service::Change;
 use serde_json::{json, Value};
@@ -137,9 +137,11 @@ pub async fn config_save_handler(
 ) -> (StatusCode, Json<Value>) {
     let host_names = config.network.allowed_hosts.clone();
     let saved = state.services.settings.replace(|existing| {
-        // Absent keeps the stored address, as for the secrets below. Blank clears it.
-        let allowed_ip = &mut config.wyoming.allowed_ip;
-        *allowed_ip = allowed_ip.take().or(existing.wyoming.allowed_ip.take());
+        // Leaving it out keeps it, as for the secrets below.
+        config.take_over();
+        if config.voice == VoiceConfig::default() {
+            config.voice = existing.voice.clone();
+        }
         keep_existing_secret(
             &mut config.network.wifi_password,
             &existing.network.wifi_password,

@@ -22,7 +22,7 @@ else
   RUN_LINUX = bash -lc "cd '$(CURDIR)' && $(1)"
 endif
 
-.PHONY: help test test-spotify test-spotify-arm test-arm test-sendspin lint lint-app tls firmware wasm encore spotify-logos app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
+.PHONY: help test test-spotify test-spotify-arm test-arm test-sendspin test-voice lint lint-app tls firmware wasm encore spotify-logos app-dist app-icons app app-dev app-android app-android-dev kernel kernel-vendor kexec download clean clean-kernel clean-kernel-vendor clean-kexec clean-all distclean verify check-wsl
 
 # Default target — show usage
 .DEFAULT_GOAL := help
@@ -51,6 +51,7 @@ help:
 	@echo "  make test-spotify-arm Run them on emulated 32-bit ARM (Linux)"
 	@echo "  make test-arm         Run the tests about numbers on emulated 32-bit ARM (Linux)"
 	@echo "  make test-sendspin    Play to two speakers with Music Assistant's library"
+	@echo "  make test-voice       Talk to a speaker with Home Assistant's library"
 	@echo "  make lint             rustfmt --check + clippy gate"
 	@echo "  make lint-app         Clippy gate for the desktop app"
 	@echo "  make app              Build desktop app"
@@ -105,6 +106,13 @@ test-sendspin:
 	build/sendspin/bin/pip install --quiet "aiosendspin[server]==14.0.0"
 	cd encore && PYTHON=$(CURDIR)/build/sendspin/bin/python \
 		cargo test -p encore-firmware sendspin::tests::interop -- --ignored --nocapture
+
+# The same for the voice assistant, with the library that Home Assistant talks to satellites with.
+test-voice:
+	python3 -m venv build/voice
+	build/voice/bin/pip install --quiet "wyoming==1.11.0"
+	cd encore && PYTHON=$(CURDIR)/build/voice/bin/python \
+		cargo test -p encore-firmware voice::tests::interop -- --ignored --nocapture
 
 # Format + lint gate: rustfmt --check first, then clippy. The -A lints are deferred
 # refactors, not bugs. encore-app is excluded (Tauri needs system GTK/webkit). encore-wasm

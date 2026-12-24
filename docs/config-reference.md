@@ -80,11 +80,12 @@ enabled = false
 # mqtt_user = "user"
 # mqtt_password = "password"
 
-[wyoming]
+[voice]
 enabled = false
-# allowed_ip = "192.168.1.10"   # your Home Assistant; required for voice
-# server_host = "ha.local"
-# server_port = 10300
+allowed_ip = ""              # your Home Assistant, such as "192.168.1.10"; nothing can connect without it
+port = 10700
+only_speech = true
+classic_ring = false
 
 [network]
 # wifi_ssid = "MyNetwork"
@@ -309,20 +310,21 @@ Home Assistant changes currently require a reboot.
 
 ---
 
-### `[wyoming]`
+### `[voice]`
 
-Wyoming voice satellite protocol for Home Assistant voice pipelines.
+The [voice assistant](voice-assistant.md). Up to 0.2, this section was called `[wyoming]`. Encore still
+reads that one, and writes this one the next time it saves something.
 
-| Field         | Type           | Default | Description |
-|---------------|----------------|---------|-------------|
-| `enabled`     | bool           | `false` | Enable the Wyoming voice satellite. |
-| `allowed_ip`  | string or null | *unset* | IPv4 address of your Home Assistant, the only one that may connect. Host names are not accepted. |
-| `server_host` | string or null | *unset* | Not used. |
-| `server_port` | u16 or null    | *unset* | Not used. The speaker always listens on port 10700. |
+| Field          | Type   | Default | Description |
+|----------------|--------|---------|-------------|
+| `enabled`      | bool   | `false` | The switch on the Services page. |
+| `allowed_ip`   | string | `""`    | IPv4 address of your Home Assistant, the only one that may connect. Host names are not accepted. |
+| `port`         | u16    | `10700` | Where Home Assistant connects. |
+| `only_speech`  | bool   | `true`  | While Home Assistant waits for the wake word, it only gets sound when somebody speaks. |
+| `classic_ring` | bool   | `false` | Encore's own ring animations instead of Harman's. |
 
-The voice port is open only while `enabled` is `true` and `allowed_ip` is valid.
-Changes saved from the dashboard or the API take effect immediately; edits to the
-file need a reboot.
+The port is only open while `enabled` is `true` and `allowed_ip` is a valid address. Changes in the
+dashboard take effect at once, edits to the file after a restart.
 
 ---
 

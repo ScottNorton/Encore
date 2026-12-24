@@ -460,10 +460,11 @@ anyone wants to recreate the original behavior.
 Which files a speaker has depends on the firmware. Harman's last one, which `make download` fetches and
 Encore's images are built from, only has the **8** in bold. An older one (11.1842.0) has all 28.
 
-Encore asks for six of them: `L_101_c_listening`, `L_104_c_thinking`, `L_105_c_cortanaspeaking`,
-`L_108_c_error`, `L_301_d_micoff` and `L_302_d_wifisetup`. If the one for the muted microphone is
+Encore asks for seven of them: `L_101_c_listening`, `L_104_c_thinking`, `L_105_c_cortanaspeaking`,
+`L_108_c_error`, `L_112_c_timer`, `L_301_d_micoff` and `L_302_d_wifisetup`. If the one for the muted microphone is
 missing, Encore draws the light itself, in the same red. It is always dimmed to 35 %, because people
-leave it on for hours. If the ones for listening, thinking and speaking are missing, nothing is shown.
+leave it on for hours. If one of the [voice assistant](voice-assistant.md#the-ring) is missing,
+Encore shows an animation of its own.
 
 The purpose of the `L_2` files is taken from their names.
 

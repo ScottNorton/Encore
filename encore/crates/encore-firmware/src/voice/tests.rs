@@ -373,6 +373,35 @@ async fn another_address_ends_the_connection_until_it_is_confirmed() {
     eventually("closed", || lock(&speaker.port).is_none()).await;
 }
 
+#[tokio::test]
+async fn a_press_confirms_what_it_was_asked_for_and_not_what_the_settings_say_by_then() {
+    let access = access::tests::store("voice");
+    let speaker = Speaker::with("press", |c| {
+        c.voice_mut().enabled = true;
+        c.voice_mut().allowed_ip = "192.168.1.10".into();
+    });
+    let (mut confirmed, tell) = (access.follow(), speaker.allowed.clone());
+    speaker.confirm(None);
+    tokio::spawn(async move {
+        while confirmed.changed().await.is_ok() {
+            tell.send_replace(confirmed.borrow_and_update().clone());
+        }
+    });
+    let home = access::Wish::Address(access::tests::HOME);
+    let id = access.ask(home).unwrap().unwrap();
+    speaker.change("allowed_ip", SettingValue::Choice("127.0.0.1".into()));
+    access::tests::press(&access);
+    access::tests::done(&access, &id).await;
+    eventually("confirmed", || {
+        speaker.allowed.borrow().address == Some(access::tests::HOME)
+    })
+    .await;
+    sleep(Duration::from_millis(50)).await;
+    assert!(lock(&speaker.port).is_none(), "that isn't what was shown");
+    speaker.change("allowed_ip", SettingValue::Choice("192.168.1.10".into()));
+    eventually("open", || lock(&speaker.port).is_some()).await;
+}
+
 #[test]
 fn the_card_asks_for_a_confirmation_only_if_it_helps() {
     let asks = |protocol: &str, address: &str| {

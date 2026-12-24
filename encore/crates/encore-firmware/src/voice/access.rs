@@ -333,6 +333,37 @@ pub mod tests {
         store.forget().unwrap(); // a second try is fine
     }
 
+    #[tokio::test]
+    async fn a_press_after_a_factory_reset_confirms_nothing() {
+        for wish in [Wish::NewKey, Wish::Address(HOME)] {
+            let store = store("reset-first");
+            let id = store.ask(wish).unwrap().unwrap();
+            store.forget().unwrap();
+            press(&store);
+            while store.progress(&id) == Progress::Working {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(matches!(store.progress(&id), Progress::Failed(_)));
+            assert_eq!(*store.follow().borrow(), Allowed::default());
+            assert_eq!(again(&store), Allowed::default());
+        }
+    }
+
+    #[test]
+    fn a_key_that_cant_be_saved_is_none() {
+        let store = store("full");
+        store.grant(Wish::NewKey, "id".into()).unwrap();
+        store.grant(Wish::Address(HOME), "id".into()).unwrap();
+        let old = store.collect("id").unwrap();
+        // No file can take the place of a folder.
+        std::fs::remove_file(&store.key_file).unwrap();
+        std::fs::create_dir_all(store.key_file.join("x")).unwrap();
+        assert!(store.grant(Wish::NewKey, "new".into()).is_err());
+        assert!(store.collect("new").is_none());
+        let now = store.follow().borrow().clone();
+        assert_eq!((now.key, now.address), (Some(old), None));
+    }
+
     #[test]
     fn whoever_comes_too_late_gets_nothing() {
         let store = store("late");

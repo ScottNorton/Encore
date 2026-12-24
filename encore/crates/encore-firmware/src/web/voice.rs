@@ -170,6 +170,8 @@ mod tests {
             assert_eq!(answer["error"], "Invalid request", "{bad}");
         }
         let id = post(at, "/address", r#"{"address":"192.168.1.10"}"#).await["id"].clone();
+        let other = post(at, "/address/cancel", r#"{"id":"other"}"#).await;
+        assert_eq!(other["status"], "ok", "it doesn't say whether there is one");
         let mine = json!({ "id": id }).to_string();
         let waiting = post(at, "/address/progress", &mine).await;
         assert_eq!(waiting["state"], "waiting");
@@ -178,5 +180,17 @@ mod tests {
         done(&access, id.as_str().unwrap()).await;
         assert_eq!(post(at, "/address/progress", &mine).await["state"], "done");
         assert_eq!(access.follow().borrow().address, Some(HOME));
+    }
+
+    #[tokio::test]
+    async fn the_page_can_take_it_back() {
+        let access = store("web-cancel");
+        let at = serve(&access).await;
+        let id = post(at, "/address", r#"{"address":"192.168.1.10"}"#).await["id"].clone();
+        let mine = json!({ "id": id }).to_string();
+        post(at, "/address/cancel", &mine).await;
+        let state = post(at, "/address/progress", &mine).await;
+        assert_eq!(state["state"], "cancelled");
+        assert_eq!(access.follow().borrow().address, None);
     }
 }

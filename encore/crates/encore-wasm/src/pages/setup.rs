@@ -4,7 +4,6 @@ use crate::dom;
 use encore_common::protocol::{ClientMsg, NetworkState, WifiCredentials};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::JsFuture;
 
 pub fn render(container: &web_sys::Element) {
     let step = crate::state::with(|s| s.setup_step);
@@ -105,10 +104,7 @@ fn scan_wifi_setup() {
     }
 
     wasm_bindgen_futures::spawn_local(async {
-        let origin = dom::api_origin();
-        let url = format!("{}/api/wifi/scan", origin);
-
-        match fetch_json(&url).await {
+        match crate::link::get("/api/wifi/scan").await {
             Ok(text) => {
                 if let Some(list_el) = dom::get_el("setup-wifi-networks") {
                     dom::clear(&list_el);
@@ -293,7 +289,9 @@ fn render_name(container: &web_sys::Element) {
     dom::set_style(&btn, "font-size", "16px");
     dom::set_style(&btn, "padding", "12px 24px");
     dom::on_click(&btn, || {
-        crate::state::with_mut(|s| s.setup_step = 3);
+        // The app keeps track of the certificate itself. Only a browser needs it installed.
+        let next = if dom::has_tauri() { 4 } else { 3 };
+        crate::state::with_mut(|s| s.setup_step = next);
         if let Some(content) = dom::get_el("content") {
             dom::clear(&content);
             render(&content);
@@ -504,24 +502,12 @@ fn finish_setup() {
 
     // POST /api/setup/complete
     wasm_bindgen_futures::spawn_local(async move {
-        let window = dom::window();
-        let origin = dom::api_origin();
-        let url = format!("{}/api/setup/complete", origin);
-
         let body = serde_json::json!({
             "device_name": device_name,
         });
 
-        let opts = web_sys::RequestInit::new();
-        opts.set_method("POST");
-        opts.set_body(&JsValue::from_str(&body.to_string()));
-
-        let headers = web_sys::Headers::new().unwrap();
-        headers.set("Content-Type", "application/json").ok();
-        opts.set_headers(&headers);
-
-        let request = web_sys::Request::new_with_str_and_init(&url, &opts).unwrap();
-        let _ = JsFuture::from(window.fetch_with_request(&request)).await;
+        let body = Some(body.to_string());
+        let _ = crate::link::request("POST", "/api/setup/complete", body).await;
 
         // Mark setup complete and navigate to dashboard
         crate::state::with_mut(|s| {
@@ -535,7 +521,7 @@ fn finish_setup() {
         }
 
         // Navigate to dashboard
-        window.location().set_hash("dashboard").ok();
+        dom::window().location().set_hash("dashboard").ok();
     });
 }
 
@@ -544,18 +530,6 @@ fn get_input_value(id: &str) -> String {
         .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
         .map(|input| input.value())
         .unwrap_or_default()
-}
-
-async fn fetch_json(url: &str) -> Result<String, String> {
-    let window = dom::window();
-    let resp_val = JsFuture::from(window.fetch_with_str(url))
-        .await
-        .map_err(|e| format!("{:?}", e))?;
-    let resp: web_sys::Response = resp_val.unchecked_into();
-    let text_val = JsFuture::from(resp.text().map_err(|e| format!("{:?}", e))?)
-        .await
-        .map_err(|e| format!("{:?}", e))?;
-    text_val.as_string().ok_or_else(|| "not a string".into())
 }
 
 /// Called by the WebSocket dispatcher when a WifiConnectResult arrives during setup.

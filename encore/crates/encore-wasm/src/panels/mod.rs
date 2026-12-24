@@ -4,7 +4,7 @@ mod about;
 mod config;
 pub mod health;
 mod theme;
-mod update;
+pub mod update;
 
 /// Render panel content into the panel body.
 pub fn render(id: &str, container: &web_sys::Element) {
@@ -26,8 +26,6 @@ pub fn render(id: &str, container: &web_sys::Element) {
 
 fn render_crashes(container: &web_sys::Element) {
     use crate::dom;
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
 
     let list = dom::create_div();
     list.set_id("crash-list");
@@ -49,29 +47,7 @@ fn render_crashes(container: &web_sys::Element) {
     dom::append(container, &list);
 
     wasm_bindgen_futures::spawn_local(async {
-        let window = dom::window();
-        let origin = dom::api_origin();
-        let url = format!("{}/api/crashes", origin);
-
-        let result: Result<String, String> = async {
-            let resp_val = JsFuture::from(window.fetch_with_str(&url))
-                .await
-                .map_err(|_| "could not reach the device".to_string())?;
-            let resp: web_sys::Response = resp_val.unchecked_into();
-            if !resp.ok() {
-                return Err(format!("HTTP {}", resp.status()));
-            }
-            let text_promise = resp
-                .text()
-                .map_err(|_| "could not read the response".to_string())?;
-            let text_val = JsFuture::from(text_promise)
-                .await
-                .map_err(|_| "could not read the response".to_string())?;
-            text_val
-                .as_string()
-                .ok_or_else(|| "response not a string".into())
-        }
-        .await;
+        let result = crate::link::get("/api/crashes").await;
 
         if let Some(el) = dom::get_el("crash-list") {
             dom::clear(&el);
@@ -150,7 +126,6 @@ fn render_crashes(container: &web_sys::Element) {
 
 fn render_reboot(container: &web_sys::Element) {
     use crate::dom;
-    use wasm_bindgen_futures::JsFuture;
 
     let msg = dom::el(
         "div",
@@ -172,15 +147,7 @@ fn render_reboot(container: &web_sys::Element) {
     let confirm_btn = dom::el("button", "btn btn-danger", Some("Reboot Now"));
     dom::on_click(&confirm_btn, || {
         wasm_bindgen_futures::spawn_local(async {
-            let window = dom::window();
-            let origin = dom::api_origin();
-            let url = format!("{}/api/reboot", origin);
-
-            let opts = web_sys::RequestInit::new();
-            opts.set_method("POST");
-            if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
-                let _ = JsFuture::from(window.fetch_with_request(&req)).await;
-            }
+            let _ = crate::link::request("POST", "/api/reboot", None).await;
 
             if let Some(el) = dom::get_el("panel-body") {
                 dom::clear(&el);
@@ -208,8 +175,6 @@ fn render_reboot(container: &web_sys::Element) {
 fn render_factory_reset(container: &web_sys::Element) {
     use crate::components::modal::Modal;
     use crate::dom;
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
 
     let divider = dom::create_div();
     dom::set_style(&divider, "border-top", "1px solid var(--border)");
@@ -244,19 +209,11 @@ fn render_factory_reset(container: &web_sys::Element) {
             "Erase & Reset",
             || {
                 wasm_bindgen_futures::spawn_local(async {
-                    let window = dom::window();
-                    let origin = dom::api_origin();
-                    let url = format!("{}/api/factory-reset", origin);
-
-                    let opts = web_sys::RequestInit::new();
-                    opts.set_method("POST");
-                    if let Ok(req) = web_sys::Request::new_with_str_and_init(&url, &opts) {
-                        let answer = JsFuture::from(window.fetch_with_request(&req)).await;
-                        // No answer can also mean that the speaker is already restarting.
-                        if answer.is_ok_and(|a| !a.unchecked_into::<web_sys::Response>().ok()) {
-                            crate::components::toast::error("Reset failed, try again");
-                            return;
-                        }
+                    let answer = crate::link::request("POST", "/api/factory-reset", None).await;
+                    // No answer can also mean that the speaker is already restarting.
+                    if answer.is_ok_and(|a| !a.ok()) {
+                        crate::components::toast::error("Reset failed, try again");
+                        return;
                     }
 
                     if let Some(el) = dom::get_el("panel-body") {

@@ -167,6 +167,10 @@ fn build_header() -> web_sys::Element {
     let dot = dom::create_el("span");
     dot.set_id("conn-dot");
     dom::set_class(&dot, "conn-dot");
+    // At startup the connection is usually there before this dot is.
+    if crate::state::with(|s| s.connected) {
+        dom::add_class(&dot, "connected");
+    }
     dom::append(&right, &dot);
 
     // Gear button — stopPropagation prevents the document-level
@@ -391,12 +395,8 @@ fn mini_fill(bar: &web_sys::Element, service: &Service, playing: &Playing, track
         old.as_ref() != Some(&track.cover)
     });
     if let Some(art) = dom::get_el("mini-art").filter(|_| changed) {
-        let picture = crate::pages::player::picture(&track.cover);
-        if let Some(picture) = &picture {
-            dom::set_attr(&art, "src", picture);
-        }
-        let display = if picture.is_some() { "block" } else { "none" };
-        dom::set_style(&art, "display", display);
+        let is_shown = crate::pages::player::set_picture(&art, &track.cover);
+        dom::set_style(&art, "display", if is_shown { "block" } else { "none" });
     }
 
     let (order, allowed) = playing.toggle();
@@ -470,26 +470,8 @@ fn setup_routing() {
 /// Check if setup is required and redirect to wizard if so.
 pub fn check_setup_status() {
     wasm_bindgen_futures::spawn_local(async {
-        let window = dom::window();
-        let origin = dom::api_origin();
-        let url = format!("{}/api/setup", origin);
-
-        let resp_val = match wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(&url)).await
-        {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        let resp: web_sys::Response = resp_val.unchecked_into();
-        let text_val = match resp.text() {
-            Ok(p) => match wasm_bindgen_futures::JsFuture::from(p).await {
-                Ok(v) => v,
-                Err(_) => return,
-            },
-            Err(_) => return,
-        };
-        let text = match text_val.as_string() {
-            Some(s) => s,
-            None => return,
+        let Ok(text) = crate::link::get("/api/setup").await else {
+            return;
         };
 
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -506,7 +488,7 @@ pub fn check_setup_status() {
                 if let Some(nav) = dom::get_el("primary-nav") {
                     dom::set_style(&nav, "display", "none");
                 }
-                window.location().set_hash("setup").ok();
+                dom::window().location().set_hash("setup").ok();
             } else {
                 crate::state::with_mut(|s| s.setup_complete = true);
             }

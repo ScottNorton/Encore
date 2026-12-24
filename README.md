@@ -236,6 +236,7 @@ encore/                   Rust workspace
     encore-audio-link/    What that library and Encore say to each other
     encore-wasm/          WASM dashboard, served from the device or wrapped by the app
     encore-app/           Desktop/mobile app, Tauri v2 wrapper
+    encore-link/          The app's encrypted connection to a speaker
   web/                    PWA shell: HTML, manifest, service worker, icons
 rootfs/                   Filesystem overlay merged onto the stock rootfs at build
 tools/                    C source for boot helpers (i2c_mute)

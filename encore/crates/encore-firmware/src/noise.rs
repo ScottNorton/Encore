@@ -62,8 +62,8 @@ fn noise_nonce(n: u64) -> [u8; 12] {
     nonce
 }
 
-/// Noise CipherState for ChaChaPoly (RFC 7539 / Noise §5.1).
-#[derive(Clone)]
+/// Noise CipherState for ChaChaPoly (RFC 7539 / Noise §5.1). It can't be copied, because a copy would
+/// use every nonce a second time.
 pub struct CipherState {
     key: Option<[u8; 32]>,
     nonce: u64,

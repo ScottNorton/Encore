@@ -17,6 +17,7 @@ mod haptic;
 mod link;
 mod pages;
 mod panels;
+mod press;
 mod router;
 mod saving;
 mod services;

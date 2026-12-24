@@ -321,7 +321,7 @@ async fn introduce(
             product_name: "Harman Kardon Invoke",
             manufacturer: "Encore",
             software_version: encore_common::VERSION,
-            mac_address: mac_address(),
+            mac_address: crate::home::mac_address(),
         },
         supported_roles: &ROLES,
         player_v1_support: PlayerV1Support {
@@ -358,11 +358,4 @@ async fn next_message(link: &mut Link) -> Result<IncomingMessage> {
         (_, Incoming::Json(message)) => Ok(message),
         (_, Incoming::Binary(_)) => bail!("it is too early for that"),
     }
-}
-
-/// Of the Wi-Fi, for servers that want to recognize a speaker by it.
-fn mac_address() -> Option<String> {
-    let address = std::fs::read_to_string("/sys/class/net/wlan0/address").ok()?;
-    let address = address.trim().to_ascii_lowercase();
-    (address.len() == 17).then_some(address)
 }

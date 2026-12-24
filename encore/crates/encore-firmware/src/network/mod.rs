@@ -1544,18 +1544,7 @@ fn dhcp_name(hostname: &str) -> String {
 /// Sanitize a device name into a valid mDNS hostname.
 /// Lowercase, replace spaces/underscores with hyphens, strip non-alphanumeric.
 pub fn sanitize_hostname(name: &str) -> String {
-    let sanitized: String = name
-        .to_lowercase()
-        .chars()
-        .map(|c| if c == ' ' || c == '_' { '-' } else { c })
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    let trimmed = sanitized.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "encore.local".into()
-    } else {
-        format!("{}.local", trimmed)
-    }
+    format!("{}.local", crate::home::host_name(name))
 }
 
 #[cfg(test)]

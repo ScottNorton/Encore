@@ -4,20 +4,17 @@
 //! encrypted connection to an address that is fixed here. It is unpacked while it arrives and
 //! never stored: neither the archive nor the program touches the flash.
 
-use http_body_util::{BodyExt, Empty};
+use crate::http;
+use http_body_util::BodyExt;
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_LENGTH, ETAG, HOST, LOCATION, USER_AGENT};
-use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper::header::{CONTENT_LENGTH, ETAG, LOCATION};
+use hyper::Response;
 use std::io::{self, Read};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
-use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::RootCertStore;
 
 const ADDRESS: &str = "https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz";
 /// Today's archive has 13 MB.
@@ -104,8 +101,7 @@ fn place(address: &str) -> Option<(&str, &str)> {
 async fn get(host: &str, path: &str) -> Result<Response<Incoming>, Failed> {
     let work = async {
         let tcp = TcpStream::connect((host, 443)).await;
-        let browsers = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        ask(tcp, browsers, host, path).await
+        ask(tcp, http::browsers(), host, path).await
     };
     let late = |_| Failed("no answer in time".into());
     timeout(CONNECT, work).await.map_err(late)?
@@ -119,27 +115,8 @@ async fn ask(
     path: &str,
 ) -> Result<Response<Incoming>, Failed> {
     let tcp = tcp.map_err(|e| failed("no connection", e))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| failed("no encryption", e))?
-        .with_root_certificates(trusted)
-        .with_no_client_auth();
-    let name = ServerName::try_from(host.to_string()).map_err(|e| failed("bad name", e))?;
-    let tls = TlsConnector::from(Arc::new(config)).connect(name, tcp);
-    let tls = tls.await.map_err(|e| failed("no secure connection", e))?;
-    let (mut send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-        .await
-        .map_err(|e| failed("no conversation", e))?;
-    // Ends by itself once the answer has been read or dropped.
-    tokio::spawn(connection);
-    let request = Request::get(path)
-        .header(HOST, host)
-        .header(USER_AGENT, concat!("Encore/", env!("CARGO_PKG_VERSION")))
-        .body(Empty::<Bytes>::new())
-        .map_err(|e| failed("bad request", e))?;
-    let answer = send.send_request(request).await;
-    answer.map_err(|e| failed("no answer", e))
+    let answer = http::ask(tcp, Some(trusted), host, host, path).await;
+    answer.map_err(|e| Failed(format!("{e:#}")))
 }
 
 /// The arriving data as a plain reader, for the thread that unpacks it.
@@ -215,6 +192,8 @@ impl Download {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio_rustls::rustls;
 
     #[test]
     fn only_spotifys_own_addresses_are_followed() {

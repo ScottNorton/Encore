@@ -271,9 +271,24 @@ fn services() -> Vec<Service> {
             is_assistant: true,
             settings: vec![
                 Setting {
+                    key: "protocol".into(),
+                    name: "Connection".into(),
+                    hint: "ESPHome is encrypted, and Home Assistant can ask something back and set the volume. Wyoming can do neither.".into(),
+                    control: Control::Choice {
+                        value: "esphome".into(),
+                        options: vec![choice("esphome", "ESPHome"), choice("wyoming", "Wyoming")],
+                    },
+                },
+                Setting {
+                    key: "key".into(),
+                    name: "Key".into(),
+                    hint: "Home Assistant asks for it. You see it only once, and a new one replaces it.".into(),
+                    control: Control::Key,
+                },
+                Setting {
                     key: "allowed_ip".into(),
                     name: "Address of Home Assistant".into(),
-                    hint: "Such as 192.168.1.10. Only this address can connect, and it hears what is said near this speaker.".into(),
+                    hint: "Such as 192.168.1.10. Only this address can connect, and it hears what is said near this speaker. With ESPHome, it may stay empty, because of the key.".into(),
                     control: Control::Address {
                         value: "192.168.1.10".into(),
                     },

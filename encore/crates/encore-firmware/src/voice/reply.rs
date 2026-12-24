@@ -9,6 +9,7 @@ use crate::audio::resample::AdaptiveResampler;
 use crate::audio::{MIXER_RATE, PERIOD_FRAMES};
 use anyhow::{ensure, Result};
 use std::collections::VecDeque;
+use std::time::Duration;
 
 /// How the samples come: 16 bits each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,12 @@ impl Format {
 
     fn bytes_per_frame(self) -> usize {
         2 * usize::from(self.channels)
+    }
+
+    /// How long this many bytes take.
+    pub fn duration(self, bytes: u64) -> Duration {
+        let per_second = u64::from(self.rate) * self.bytes_per_frame() as u64;
+        Duration::from_millis(bytes * 1000 / per_second)
     }
 
     fn bytes_in(self, ms: usize) -> usize {

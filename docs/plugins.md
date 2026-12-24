@@ -59,7 +59,7 @@ pub static CARD: Card = Card {
 | `manners` | How it shares the speaker. A `Player` pauses when it loses its turn, and only gets quieter while the assistant speaks. `NeverMixed` is a player whose music is never heard together with anything else, so it pauses for the assistant, too. A `Phone` also brings short sounds, such as notifications, and only longer ones take the turn. |
 | `never_spoken` | What someone says to the assistant doesn't reach it. |
 | `shared_in_group` | The other speakers of a [group](groups.md) play the same. `false` is for a service that brings speakers together itself. |
-| `fields` | Its settings: a switch, a choice from a list, a number, or the address of a device. |
+| `fields` | Its settings: a switch, a choice from a list, a number, or the address of a device. A key is there, too, but only the voice assistant has one so far. |
 | `has_logo` | Its logo goes with everything it plays. The files are `branding/<id>-logo-white.svg`, `-logo-black`, `-icon-white` and `-icon-black`. |
 | `has_page` | A switch isn't enough, so the dashboard has a page for it. That is the only case in which you change the dashboard. |
 | `power.at_once` | The switch works without restarting the speaker. |
@@ -106,8 +106,8 @@ listed below.
 - **Off means off.** Switched off, it runs nothing, opens no port, and doesn't show up on the network.
   `run` is only called while the switch is on.
 - **It stops when it is told to**, within five seconds, also in the middle of a download or while it
-  connects, and leaves nothing behind: no process, no open port, no name on the network
-  (`NetworkCmd::Announce(kind, None)`).
+  connects, and leaves nothing behind: no process, no open port, no name on the network. The name
+  goes by itself if you put it up with `plugin::sign::Sign`.
 - **"Pause" makes it silent**, and `is_playing` says so soon after.
 - **It gives way.** When another service plays, it gets `GiveWay`. That is the same as "pause", except
   for a service that plays on several speakers: there, the others go on.
@@ -124,6 +124,21 @@ listed below.
   times, it waits until someone uses its switch or presses **Restart** on the Health page. The other
   services don't notice.
 
+## What is there already
+
+Please use these instead of writing your own. They have the limits and the tests that this takes.
+
+| | |
+|---|---|
+| `entrance.rs`, `tickets.rs` | A port that others connect to: who may come in, how many, how long they may take to say who they are, and one line in the log for each of them. |
+| `plugin/sign.rs` | The name on the network, for as long as the port is open. |
+| `noise.rs` | What encrypted connections with a Noise handshake have in common. |
+| `http.rs` | A single request, also encrypted, to a place that you have already checked. |
+| `press.rs` | Waiting until somebody presses the button on the speaker, for what nobody may do from afar. |
+| `audio/resample.rs` | From another sample rate to 48 kHz. |
+
+## Examples
+
 Spotify (`spotify/life.rs`) is the example to follow for a service that has a program of its own, and
 Music Assistant (`sendspin/mod.rs`) for one that others connect to. Bluetooth is older than the
 socket: it has a card and a `Plug`, but runs by itself, so its switch only takes effect after a
@@ -133,6 +148,10 @@ Music services get no access to the microphones. A `Plug` has none, and a pull r
 to a music service won't be merged. Only the [voice assistant](voice-assistant.md) has them. It uses the
 same socket, but it isn't music: it has no place on the Stage, no turn, and gets no orders
 (`Manners::Voice`).
+
+Another way to talk to an assistant isn't a new plugin. It is a translator for the one that is there:
+implement `voice::Assistant`, as `esphome/` and `wyoming/` do. It never sees the microphones either,
+only the sound that the core lets out while the ring shows it.
 
 ## The sound
 

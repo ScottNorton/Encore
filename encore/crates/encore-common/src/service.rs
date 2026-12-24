@@ -93,6 +93,9 @@ pub enum Control {
     Address {
         value: String,
     },
+    /// A key that connections are encrypted with. The speaker makes it, and only tells whoever has
+    /// asked for it. It never says which one it has.
+    Key,
     /// From a speaker that is newer than the dashboard. It can't be changed there.
     #[serde(other)]
     Unknown,

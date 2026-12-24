@@ -82,8 +82,10 @@ enabled = false
 
 [voice]
 enabled = false
-allowed_ip = ""              # your Home Assistant, such as "192.168.1.10"; nothing can connect without it
-port = 10700
+protocol = "esphome"         # or "wyoming"
+allowed_ip = ""              # your Home Assistant, such as "192.168.1.10"; Wyoming needs it
+port = 10700                 # for Wyoming
+esphome_port = 6053
 only_speech = true
 classic_ring = false
 
@@ -319,12 +321,17 @@ doesn't know the new one, so if you go back, set up voice there again.
 | Field          | Type   | Default | Description |
 |----------------|--------|---------|-------------|
 | `enabled`      | bool   | `false` | The switch on the Services page. |
-| `allowed_ip`   | string | `""`    | IPv4 address of your Home Assistant, the only one that may connect. Host names are not accepted. |
-| `port`         | u16    | `10700` | Where Home Assistant connects. |
+| `protocol`     | string | `"esphome"` | How it talks to Home Assistant: `"esphome"` or `"wyoming"`. If the section is there without this line, it is `"wyoming"`, because that was the only one at first. |
+| `allowed_ip`   | string | `""`    | IPv4 address of your Home Assistant, the only one that may connect. Host names are not accepted. With ESPHome, it may be empty. |
+| `port`         | u16    | `10700` | Where Home Assistant connects with Wyoming, |
+| `esphome_port` | u16    | `6053`  | and with ESPHome. |
 | `only_speech`  | bool   | `true`  | While Home Assistant waits for the wake word, it only gets sound when somebody speaks. |
 | `classic_ring` | bool   | `false` | Encore's own ring animations instead of Harman's. |
 
-The port is only open while `enabled` is `true` and `allowed_ip` is a valid address. Changes in the
+Only one of the ports is open, and only while `enabled` is `true`. Wyoming needs a valid address in
+`allowed_ip`. ESPHome needs a key, which isn't in this file: you [make it in the
+dashboard](voice-assistant.md#setting-it-up). If there is something in `allowed_ip` that isn't a valid
+address, the port stays closed as well. Changes in the
 dashboard take effect at once, edits to the file after a restart.
 
 ---

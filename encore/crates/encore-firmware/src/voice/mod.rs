@@ -15,14 +15,16 @@
 //! - [`ring`]: what people see of it. Speech only leaves the speaker while the ring shows it.
 //! - [`reply`]: an answer on its way to the ear.
 //! - [`speech`]: whether somebody speaks at all.
+//! - [`key`]: what an encrypted connection needs.
 
 mod bell;
+pub mod key;
 mod reply;
 pub mod ring;
 mod speech;
 mod talk;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use crate::audio::microphone::{Heard, Listening, Microphone, Purpose};
 use crate::audio::MIXER_RATE;
@@ -36,10 +38,12 @@ use crate::tickets::{Ticket, Tickets};
 use anyhow::{Context, Result};
 use encore_common::config::{parse_client_ip, EncoreConfigFile, VoiceConfig};
 use encore_common::service::{tidy, Playing, Prompt};
+use key::Key;
 pub use reply::Format;
 use reply::Reply;
 use ring::{Look, Ring};
 use speech::LocalVad;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,12 +58,17 @@ use tracing::{info, warn};
 /// What Home Assistant says, whatever protocol it speaks.
 #[derive(Debug)]
 pub enum News {
+    /// It could do now what it couldn't before.
+    Ready,
     /// It waits for the wake word now.
     Armed,
     Woken,
     /// It has heard enough.
     Understood,
-    /// An answer or an announcement begins. Its sound follows.
+    /// An answer or an announcement is on its way, instead of whatever else there is. Its sound may take
+    /// a while. See [`Which`].
+    Coming,
+    /// It begins. Its sound follows.
     Reply(Format),
     Sound(Vec<u8>),
     /// That was all of it. If it asks something, somebody may answer right away.
@@ -74,8 +83,53 @@ pub enum News {
         no_wake_word: bool,
         why: String,
     },
+    /// A timer is over, or somebody has taken care of that. See [`Timers`].
     Timer(bool),
+    /// Somebody there wants it to be quiet.
+    Stop,
+    /// Somebody there has changed the volume.
+    Volume(u8),
 }
+
+impl News {
+    /// Something went wrong, or it was only the wake word of someone else. All protocols pass on the
+    /// same codes of Home Assistant's pipeline. The text that comes with them could repeat what was
+    /// said, so it stays out of this.
+    pub fn error(code: &str) -> News {
+        match code {
+            // Another speaker was faster.
+            "duplicate_wake_up_detected" => News::Ended,
+            _ => News::Failed {
+                no_wake_word: matches!(code, "wake-engine-missing" | "wake-provider-missing"),
+                why: code.to_string(),
+            },
+        }
+    }
+}
+
+/// The timers that are over, because Home Assistant also says when others are cancelled.
+#[derive(Default)]
+pub struct Timers(HashSet<String>);
+
+impl Timers {
+    pub fn is_over(&mut self, id: &str) -> News {
+        if self.0.len() >= 32 {
+            self.0.clear();
+        }
+        self.0.insert(id.chars().take(64).collect());
+        News::Timer(true)
+    }
+
+    /// `None` if that one was still running.
+    pub fn is_cancelled(&mut self, id: &str) -> Option<News> {
+        let id: String = id.chars().take(64).collect();
+        self.0.remove(&id).then_some(News::Timer(false))
+    }
+}
+
+/// How many times [`News::Coming`] was said on this connection. The next answer may already be on its
+/// way when an order about the last one arrives.
+pub type Which = u32;
 
 /// What Home Assistant should do or know.
 #[derive(Debug, Clone)]
@@ -87,10 +141,14 @@ pub enum Order {
     Sound(Speech),
     /// Nobody has anything more to say.
     StopListening,
-    /// Forget about it.
-    Cancel,
+    /// Forget about it, and about the answer.
+    Cancel(Which),
     /// The answer isn't playing any more.
-    Heard,
+    Heard(Which),
+    /// Nobody listens to the rest of it. Whoever can't stop it has to take it anyway.
+    Enough(Which),
+    /// Somebody has changed the volume.
+    Volume(u8),
 }
 
 /// From the microphones, mono with 16 bits at 16 kHz.
@@ -117,8 +175,13 @@ pub struct Line {
 /// A protocol that Home Assistant speaks with a satellite.
 #[async_trait::async_trait]
 pub trait Assistant: Send + Sync + 'static {
+    /// How long the other side may take to say what it wants.
+    fn patience(&self) -> Duration {
+        INTRODUCTION
+    }
+
     /// Gets to know someone who has just connected. `None` if they only wanted to look.
-    async fn greet(&self, stream: TcpStream, name: &str) -> Result<Option<Box<dyn Connection>>>;
+    async fn greet(&self, stream: TcpStream, host: &Host) -> Result<Option<Box<dyn Connection>>>;
 }
 
 #[async_trait::async_trait]
@@ -127,12 +190,21 @@ pub trait Connection: Send {
     async fn run(self: Box<Self>, line: Line) -> Result<()>;
 }
 
-/// What the speaker announces itself as.
-pub const ANNOUNCED_AS: &str = "_wyoming._tcp";
-/// How long the other side may take to say what it wants.
-const INTRODUCTION: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// Who the other side has connected to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Host {
+    pub name: String,
+    /// The connection has to be encrypted with this. Only a protocol that can't do that gets none.
+    pub key: Option<Key>,
+}
+
+/// Usually, whoever connects says at once what it wants.
+pub const INTRODUCTION: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How many may do that at once. A silent one mustn't keep Home Assistant out.
 const MOST_AT_DOOR: usize = 4;
+/// Without an address, anyone at home can come to the door, so one of them mustn't fill it.
+const MOST_OF_ANYONE: usize = 2;
+const MOST_ANYONES: usize = 8;
 /// Tests stay on this computer.
 const HERE: Ipv4Addr = if cfg!(test) {
     Ipv4Addr::LOCALHOST
@@ -143,10 +215,11 @@ const HERE: Ipv4Addr = if cfg!(test) {
 const TICK: Duration = Duration::from_millis(20);
 /// How much sound goes out at once, in bytes: 40 ms.
 const PIECE: usize = 16_000 * 2 * 40 / 1000;
-/// If an answer stops coming for this long, there is no more.
+/// If an answer stops coming for this long, there is no more. A connection that knows better sends sound
+/// with nothing in it.
 const BROKEN_OFF: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Home Assistant decides how much there is to tell.
-static LOG: Quota = Quota::of("Voice", 60);
+pub static LOG: Quota = Quota::of("Voice", 60);
 
 pub static CARD: Card = Card {
     id: "voice",
@@ -164,9 +237,25 @@ pub static CARD: Card = Card {
     },
     fields: &[
         Field {
+            key: "protocol",
+            name: "Connection",
+            hint: "ESPHome is encrypted, and Home Assistant can ask something back and set the volume. Wyoming can do neither.",
+            kind: Kind::Choice {
+                options: &[(VoiceConfig::ESPHOME, "ESPHome"), (VoiceConfig::WYOMING, "Wyoming")],
+                get: |c| if c.voice().is_wyoming() { VoiceConfig::WYOMING } else { VoiceConfig::ESPHOME },
+                set: |c, protocol| c.voice_mut().protocol = protocol.into(),
+            },
+        },
+        Field {
+            key: "key",
+            name: "Key",
+            hint: "Home Assistant asks for it. You see it only once, and a new one replaces it.",
+            kind: Kind::Key { is_needed: |c| !c.voice().is_wyoming() },
+        },
+        Field {
             key: "allowed_ip",
             name: "Address of Home Assistant",
-            hint: "Such as 192.168.1.10. Only this address can connect, and it hears what is said near this speaker.",
+            hint: "Such as 192.168.1.10. Only this address can connect, and it hears what is said near this speaker. With ESPHome, it may stay empty, because of the key.",
             kind: Kind::Address {
                 get: |c| &c.voice().allowed_ip,
                 set: |c, address| c.voice_mut().allowed_ip = address,
@@ -211,11 +300,52 @@ impl Settings {
         }
     }
 
-    /// Who may connect, and what they get to know before that.
-    fn door(&self) -> (&str, Option<Ipv4Addr>, u16) {
-        let allowed = parse_client_ip(&self.config.allowed_ip);
-        (&self.name, allowed, self.config.port)
+    /// Who may connect, and where. This is the only place that decides about it.
+    fn door(&self, key: Option<Key>) -> Door {
+        let (config, name) = (&self.config, self.name.clone());
+        let allowed = parse_client_ip(&config.allowed_ip);
+        if config.is_wyoming() {
+            // It can't prove who it is in any other way.
+            return match allowed {
+                None => Door::Closed(
+                    "Enter the address of your Home Assistant. Until then, nothing can connect.",
+                ),
+                Some(_) => Door::Open {
+                    wyoming: true,
+                    port: config.port,
+                    allowed,
+                    host: Host { name, key: None },
+                },
+            };
+        }
+        if key.is_none() {
+            return Door::Closed(
+                "Make a key, and enter it in Home Assistant. Until then, nothing can connect.",
+            );
+        }
+        if allowed.is_none() && !config.allowed_ip.trim().is_empty() {
+            return Door::Closed("The address of Home Assistant can't be read. Until it is right or empty, nothing can connect.");
+        }
+        Door::Open {
+            wyoming: false,
+            port: config.esphome_port,
+            allowed,
+            host: Host { name, key },
+        }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Door {
+    /// Nothing is open. This is what helps.
+    Closed(&'static str),
+    Open {
+        wyoming: bool,
+        port: u16,
+        /// Nobody else may connect.
+        allowed: Option<Ipv4Addr>,
+        host: Host,
+    },
 }
 
 /// When somebody has last talked to the assistant.
@@ -269,8 +399,15 @@ pub struct Parts {
     pub muted: Arc<AtomicBool>,
     pub ring: Ring,
     pub touches: Touches,
-    pub announce: Announce,
+    pub esphome: Way,
+    pub wyoming: Way,
+    pub key: watch::Receiver<Option<Key>>,
+}
+
+/// One way to talk to Home Assistant. Only one is open at a time.
+pub struct Way {
     pub assistant: Arc<dyn Assistant>,
+    pub announce: Announce,
 }
 
 pub struct Voice {
@@ -306,27 +443,47 @@ impl Plugin for Voice {
         let refusals = Refusals::new("Voice");
         loop {
             let settings = self.settings.borrow_and_update().clone();
-            let (name, allowed, port) = settings.door();
-            let Some(allowed) = allowed else {
-                // Nothing is open, whatever stands there instead.
-                let text =
-                    "Enter the address of your Home Assistant. Until then, nothing can connect.";
-                self.show(Prompt::new("One more step", text, &[]));
-                tokio::select! {
-                    () = stop.wait() => return Ok(()),
-                    _ = self.settings.changed() => continue,
-                    () = ignore(&mut self.parts.touches) => {}
+            let door = settings.door(self.parts.key.borrow_and_update().clone());
+            let (wyoming, port, allowed, name) = match &door {
+                Door::Open {
+                    wyoming,
+                    port,
+                    allowed,
+                    host,
+                } => (*wyoming, *port, *allowed, host.name.clone()),
+                Door::Closed(what_helps) => {
+                    self.show(Prompt::new("One more step", what_helps, &[]));
+                    tokio::select! {
+                        () = stop.wait() => return Ok(()),
+                        _ = self.settings.changed() => {}
+                        Ok(()) = self.parts.key.changed() => {}
+                        () = ignore(&mut self.parts.touches) => {}
+                    }
+                    continue;
                 }
-                continue;
+            };
+            let way = if wyoming {
+                &self.parts.wyoming
+            } else {
+                &self.parts.esphome
             };
             let listener = listen(port)?;
             let port = listener.local_addr()?.port();
-            info!("Voice: port {port} is open to {allowed}");
-            let _sign = Sign::put_up(&self.parts.announce, name, port);
-            let tickets = Tickets::new(MOST_AT_DOOR, MOST_AT_DOOR);
-            let entrance = Entrance::new(listener, is_welcome, tickets, refusals.clone());
-            let entrance = entrance.only(IpAddr::V4(allowed));
-            let core = Core::new(self, settings.clone());
+            let tickets = match allowed {
+                Some(_) => Tickets::new(MOST_AT_DOOR, MOST_AT_DOOR),
+                None => Tickets::new(MOST_OF_ANYONE, MOST_ANYONES),
+            };
+            let mut entrance = Entrance::new(listener, is_welcome, tickets, refusals.clone());
+            match allowed {
+                Some(allowed) => {
+                    entrance = entrance.only(IpAddr::V4(allowed));
+                    info!("Voice: port {port} is open to {allowed}");
+                }
+                None => info!("Voice: port {port} is open to whoever has the key"),
+            }
+            let _sign = Sign::put_up(&way.announce, &name, port);
+            let assistant = way.assistant.clone();
+            let core = Core::new(self, settings, door, assistant);
             let end = core.serve(entrance, refusals.clone(), stop).await?;
             info!("Voice: port {port} is closed");
             if let End::Stopped = end {
@@ -392,6 +549,8 @@ struct Told {
 struct Core<'a> {
     me: &'a mut Voice,
     settings: Settings,
+    door: Door,
+    assistant: Arc<dyn Assistant>,
     opened: Instant,
     talk: Talk,
     call: Option<Call>,
@@ -403,6 +562,7 @@ struct Core<'a> {
     /// and whether it still may. What goes out next gets a new one of these.
     open: Option<Arc<AtomicBool>>,
     reply: Option<Reply>,
+    which: Which,
     /// When the last sound of it came.
     last_sound: Instant,
     told: Option<Told>,
@@ -410,10 +570,17 @@ struct Core<'a> {
 }
 
 impl Core<'_> {
-    fn new(me: &mut Voice, settings: Settings) -> Core<'_> {
+    fn new(
+        me: &mut Voice,
+        settings: Settings,
+        door: Door,
+        assistant: Arc<dyn Assistant>,
+    ) -> Core<'_> {
         Core {
             me,
             settings,
+            door,
+            assistant,
             opened: Instant::now(),
             talk: Talk::default(),
             call: None,
@@ -422,6 +589,7 @@ impl Core<'_> {
             piece: Vec::with_capacity(PIECE * 2),
             open: None,
             reply: None,
+            which: 0,
             last_sound: Instant::now(),
             told: None,
             prompt: String::new(),
@@ -435,7 +603,11 @@ impl Core<'_> {
         stop: &mut Stop,
     ) -> Result<End> {
         type Greeted = Option<(Box<dyn Connection>, Ticket, IpAddr)>;
-        let mut door: JoinSet<Greeted> = JoinSet::new();
+        let mut hall: JoinSet<Greeted> = JoinSet::new();
+        let host = match &self.door {
+            Door::Open { host, .. } => host.clone(),
+            Door::Closed(_) => return Ok(End::Moved),
+        };
         let mut tick = interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -443,25 +615,28 @@ impl Core<'_> {
             tokio::select! {
                 () = stop.wait() => return Ok(End::Stopped),
                 Ok(()) = self.me.settings.changed() => {
-                    let new = self.me.settings.borrow_and_update().clone();
-                    if new.door() != self.settings.door() {
+                    self.settings = self.me.settings.borrow_and_update().clone();
+                    if self.has_moved() {
                         return Ok(End::Moved);
                     }
-                    self.settings = new;
                 }
+                Ok(()) = self.me.parts.key.changed() => if self.has_moved() {
+                    return Ok(End::Moved); // whoever has the old key has to go
+                },
+                Ok(()) = self.me.plug.volume.level.changed() => self.tell_volume(),
                 Ok(()) = self.me.plug.following.changed() => {}
                 // Another speaker decides what plays here, so nobody new comes in.
                 guest = entrance.next(), if !*self.me.plug.following.borrow() => {
-                    let (assistant, name) = (self.me.parts.assistant.clone(), self.settings.name.clone());
+                    let (assistant, host) = (self.assistant.clone(), host.clone());
                     let refusals = refusals.clone();
-                    door.spawn(async move {
+                    hall.spawn(async move {
                         let Guest { stream, address, ticket } = guest;
-                        let greeting = assistant.greet(stream, &name);
-                        let greeted = refusals.meet(address, INTRODUCTION, greeting).await??;
+                        let greeting = assistant.greet(stream, &host);
+                        let greeted = refusals.meet(address, assistant.patience(), greeting).await??;
                         Some((greeted, ticket, address))
                     });
                 }
-                Some(greeted) = door.join_next() => {
+                Some(greeted) = hall.join_next() => {
                     if let Ok(Some((connection, ticket, address))) = greeted {
                         refusals.forget(address);
                         self.answer(connection, ticket);
@@ -481,6 +656,17 @@ impl Core<'_> {
                 _ = tick.tick(), if self.talk.state() != State::Away => self.look(),
             }
         }
+    }
+
+    /// Whether the door that is open isn't the right one any more.
+    fn has_moved(&mut self) -> bool {
+        let key = self.me.parts.key.borrow_and_update().clone();
+        self.settings.door(key) != self.door
+    }
+
+    fn tell_volume(&mut self) {
+        let level = *self.me.plug.volume.level.borrow_and_update();
+        self.tell(Order::Volume(level));
     }
 
     /// Home Assistant is ready. If it was here before, it has come back, and maybe couldn't say
@@ -508,9 +694,11 @@ impl Core<'_> {
             task: tokio::spawn(work).abort_handle(),
             _ticket: ticket,
         });
+        self.which = 0;
         if LOG.take() {
             info!("Voice: Home Assistant is connected");
         }
+        self.tell_volume();
         self.happens(Event::Connected);
     }
 
@@ -550,7 +738,7 @@ impl Core<'_> {
             Some(News::Failed { no_wake_word, why }) => {
                 if LOG.take() {
                     let mut why = why;
-                    tidy(&mut why, 60);
+                    tidy(&mut why, 100);
                     warn!("Voice: Home Assistant has a problem: {why}");
                 }
                 if let Some(reply) = &mut self.reply {
@@ -562,6 +750,13 @@ impl Core<'_> {
             Some(News::Woken) => Event::Woken,
             Some(News::Understood) => Event::Understood,
             Some(News::Asks) => Event::Asks,
+            Some(News::Coming) => {
+                self.which += 1;
+                Event::Coming
+            }
+            Some(News::Ready) => Event::Ready,
+            Some(News::Stop) => Event::Tap,
+            Some(News::Volume(level)) => return self.me.plug.volume.set(level),
             Some(News::Ended) => Event::Ended,
             Some(News::Timer(over)) => Event::Timer(over),
         };
@@ -579,8 +774,9 @@ impl Core<'_> {
                 Do::Arm => self.tell(Order::Arm),
                 Do::Listen => self.tell(Order::Listen),
                 Do::StopListening => self.tell(Order::StopListening),
-                Do::Cancel => self.tell(Order::Cancel),
-                Do::TellHeard => self.tell(Order::Heard),
+                Do::Cancel => self.tell(Order::Cancel(self.which)),
+                Do::TellHeard => self.tell(Order::Heard(self.which)),
+                Do::Enough => self.tell(Order::Enough(self.which)),
                 Do::Silence => {
                     self.reply = None;
                     self.me.plug.sound.clear();

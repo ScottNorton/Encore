@@ -358,10 +358,18 @@ pub struct HomeAssistantConfig {
 #[serde(default)]
 pub struct VoiceConfig {
     pub enabled: bool,
-    /// IPv4 address of the Home Assistant that may use it. It is the one thing about Home Assistant
-    /// that the speaker can check. Without a valid one, nothing can connect.
+    /// How it talks to Home Assistant: "esphome" or "wyoming". If it is missing, it stays empty until
+    /// [`EncoreConfigFile::keep_voice`] knows what that means.
+    #[serde(default)]
+    pub protocol: String,
+    /// IPv4 address of the Home Assistant that may use it. With Wyoming, it is the one thing about
+    /// Home Assistant that the speaker can check, so without a valid one, nothing can connect. With
+    /// ESPHome, there is a key as well, and this may be empty.
     pub allowed_ip: String,
+    /// For Wyoming,
     pub port: u16,
+    /// and for ESPHome.
+    pub esphome_port: u16,
     /// While Home Assistant waits for the wake word, it only gets sound when somebody speaks.
     pub only_speech: bool,
     /// Encore's own ring animations instead of Harman's.
@@ -370,14 +378,28 @@ pub struct VoiceConfig {
 
 impl VoiceConfig {
     pub const PORT: u16 = 10700;
+    pub const ESPHOME_PORT: u16 = 6053;
+    pub const ESPHOME: &str = "esphome";
+    pub const WYOMING: &str = "wyoming";
+
+    fn wyoming() -> String {
+        Self::WYOMING.into()
+    }
+
+    /// Anything unknown counts as ESPHome, which nobody can use without the key.
+    pub fn is_wyoming(&self) -> bool {
+        self.protocol == Self::WYOMING
+    }
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            protocol: Self::ESPHOME.into(),
             allowed_ip: String::new(),
             port: Self::PORT,
+            esphome_port: Self::ESPHOME_PORT,
             only_speech: true,
             classic_ring: false,
         }
@@ -622,11 +644,20 @@ impl EncoreConfigFile {
     /// its old name. What isn't in there stays as it is in `stored`.
     pub fn keep_voice(&mut self, stored: Option<&VoiceConfig>) {
         let old = self.wyoming.take();
-        if self.voice_section.is_some() {
+        if let Some(voice) = &mut self.voice_section {
+            if voice.protocol.is_empty() {
+                // Whoever doesn't know that there is a choice must not make one. A file from before
+                // there was one can only mean Wyoming.
+                let now = stored.map(|stored| stored.protocol.clone());
+                voice.protocol = now.unwrap_or_else(VoiceConfig::wyoming);
+            }
             return;
         }
         self.voice_section = stored.cloned();
         if let Some(old) = old {
+            if stored.is_none() {
+                self.voice_mut().protocol = VoiceConfig::wyoming();
+            }
             let voice = self.voice_mut();
             voice.enabled = old.enabled;
             if let Some(address) = old.allowed_ip {
@@ -938,8 +969,10 @@ mqtt_port = 1883
             },
             voice_section: Some(VoiceConfig {
                 enabled: true,
+                protocol: "wyoming".into(),
                 allowed_ip: "192.168.1.10".into(),
                 port: 10701,
+                esphome_port: 6054,
                 only_speech: false,
                 classic_ring: true,
             }),
@@ -1345,7 +1378,7 @@ channels = "both"
             cfg.take_over();
             assert!(cfg.wyoming.is_none());
             // The next time it is saved, only the new section is left.
-            assert!(!toml::to_string(&cfg).unwrap().contains("wyoming"));
+            assert!(!toml::to_string(&cfg).unwrap().contains("[wyoming]"));
             cfg.voice().clone()
         };
         let text =
@@ -1354,10 +1387,14 @@ channels = "both"
         assert!(voice.enabled && voice.only_speech && !voice.classic_ring);
         // The old port was never used, so Home Assistant doesn't know it.
         assert_eq!((&*voice.allowed_ip, voice.port), ("192.168.1.10", 10700));
+        assert!(voice.is_wyoming());
+        // Neither does anybody else who has used it before there was a choice.
+        assert!(load("[voice]\nenabled = true\n").is_wyoming());
+        assert!(!VoiceConfig::default().is_wyoming());
 
         // Nobody gets it switched on.
         assert_eq!(load(""), VoiceConfig::default());
-        assert_eq!(load("[wyoming]\n"), VoiceConfig::default());
+        assert!(!load("[wyoming]\n").enabled);
         let text = "[wyoming]\nallowed_ip = \"192.168.1.10\"\nserver_host = \"ha.local\"\n";
         assert!(!load(text).enabled);
         // Whoever has both has already chosen.
@@ -1379,7 +1416,7 @@ channels = "both"
             cfg.voice().clone()
         };
         assert_eq!(sent(""), stored);
-        assert_eq!(sent("[voice]\nenabled = false\n"), VoiceConfig::default());
+        assert!(!sent("[voice]\nenabled = false\n").enabled);
         let off = VoiceConfig {
             enabled: false,
             ..stored.clone()
@@ -1398,6 +1435,20 @@ channels = "both"
         let mut cfg: EncoreConfigFile = serde_json::from_str("{}").unwrap();
         cfg.keep_voice(Some(&stored));
         assert_eq!(cfg.voice(), &stored);
+    }
+
+    #[test]
+    fn who_doesnt_know_the_choice_cant_switch_off_the_encryption() {
+        let old = r#"{"voice":{"enabled":true,"allowed_ip":"192.168.1.10"}}"#;
+        for protocol in [VoiceConfig::ESPHOME, VoiceConfig::WYOMING] {
+            let stored = VoiceConfig {
+                protocol: protocol.into(),
+                ..Default::default()
+            };
+            let mut cfg: EncoreConfigFile = serde_json::from_str(old).unwrap();
+            cfg.keep_voice(Some(&stored));
+            assert_eq!(cfg.voice().protocol, protocol);
+        }
     }
 
     #[test]

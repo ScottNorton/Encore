@@ -5,6 +5,7 @@ use super::*;
 use crate::audio::microphone::tests::sound;
 use crate::audio::mixer::MixerSlot;
 use crate::audio::PERIOD_FRAMES;
+use crate::esphome::Esphome;
 use crate::plugin::desk::tests::Room;
 use crate::subsystem::{Subsystem, SubsystemContext, SubsystemHealth};
 use crate::wyoming::protocol::{read_event, write_event, WyomingEvent};
@@ -17,22 +18,24 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast;
 use tokio::time::{sleep, timeout};
 
-const WAIT: Duration = Duration::from_secs(5);
+pub const WAIT: Duration = Duration::from_secs(5);
+const MAC: &str = "aa:bb:cc:dd:ee:ff";
 
-struct Speaker {
-    room: Room,
-    sound: Arc<MixerSlot>,
-    microphone: Microphone,
-    muted: Arc<AtomicBool>,
-    ring: Ring,
+pub struct Speaker {
+    pub room: Room,
+    pub sound: Arc<MixerSlot>,
+    pub microphone: Microphone,
+    pub muted: Arc<AtomicBool>,
+    pub ring: Ring,
     /// Whether the ring works.
-    draws: Arc<AtomicBool>,
-    top: Top,
-    port: Arc<Mutex<Option<u16>>>,
+    pub draws: Arc<AtomicBool>,
+    pub top: Top,
+    pub port: Arc<Mutex<Option<u16>>>,
+    pub key: watch::Sender<Option<Key>>,
     _stop: broadcast::Sender<()>,
 }
 
-async fn eventually(what: &str, is_so: impl Fn() -> bool) {
+pub async fn eventually(what: &str, is_so: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_so() {
         assert!(start.elapsed() < WAIT, "waited in vain: {what}");
@@ -41,17 +44,19 @@ async fn eventually(what: &str, is_so: impl Fn() -> bool) {
 }
 
 impl Speaker {
-    fn new(name: &str) -> Speaker {
+    pub fn new(name: &str) -> Speaker {
         Speaker::with(name, |c| {
             c.voice_mut().enabled = true;
             c.voice_mut().allowed_ip = "127.0.0.1".into();
         })
     }
 
-    fn with(name: &str, configure: impl FnOnce(&mut EncoreConfigFile)) -> Speaker {
+    pub fn with(name: &str, configure: impl FnOnce(&mut EncoreConfigFile)) -> Speaker {
         let room = Room::new(&format!("voice-{name}"));
         let configure = |c: &mut EncoreConfigFile| {
             c.voice_mut().port = 0; // any that is free
+            c.voice_mut().esphome_port = 0;
+            c.voice_mut().protocol = VoiceConfig::WYOMING.into();
             configure(c);
         };
         room.file.0.change(configure).unwrap();
@@ -60,13 +65,24 @@ impl Speaker {
         let (microphone, ring) = (Microphone::default(), Ring::default());
         let (muted, port) = (Arc::<AtomicBool>::default(), Arc::<Mutex<_>>::default());
         let announced = port.clone();
+        let way = |assistant| {
+            let announced = announced.clone();
+            Way {
+                assistant,
+                announce: Arc::new(move |shown| *lock(&announced) = shown.map(|(_, port)| port)),
+            }
+        };
+        let key = watch::Sender::new(Some(Key::random().unwrap()));
         let parts = Parts {
             microphone: microphone.clone(),
             muted: muted.clone(),
             ring: ring.clone(),
             touches,
-            announce: Arc::new(move |shown| *lock(&announced) = shown.map(|(_, port)| port)),
-            assistant: Arc::new(Wyoming),
+            esphome: way(Arc::new(Esphome {
+                mac: || Some(MAC.into()),
+            })),
+            wyoming: way(Arc::new(Wyoming)),
+            key: key.subscribe(),
         };
         let plug = room.desk.join(&CARD, sound.clone());
         let mut runner = plug.runner(|plug| Voice::new(plug, &room.file.0, parts));
@@ -97,22 +113,23 @@ impl Speaker {
             draws,
             top,
             port,
+            key,
             _stop: stop,
         }
     }
 
-    fn light(&self) -> Light {
+    pub fn light(&self) -> Light {
         self.ring.look().0.light
     }
 
-    async fn shines(&self, light: Light) {
+    pub async fn shines(&self, light: Light) {
         eventually(&format!("{light:?}"), || self.light() == light).await;
         if matches!(light, Light::Armed | Light::Listening) {
             eventually("lit", || self.ring.is_lit()).await;
         }
     }
 
-    async fn connect(&self) -> Client {
+    pub async fn connect(&self) -> Client {
         eventually("open", || lock(&self.port).is_some()).await;
         let port = lock(&self.port).unwrap();
         let stream = TcpStream::connect((HERE, port)).await.unwrap();
@@ -124,7 +141,7 @@ impl Speaker {
     }
 
     /// Home Assistant is connected and waits for the wake word.
-    async fn armed(&self) -> Client {
+    pub async fn armed(&self) -> Client {
         let mut client = self.connect().await;
         client.send("run-satellite", json!({})).await;
         client.is_asked_to_run("wake").await;
@@ -134,14 +151,14 @@ impl Speaker {
     }
 
     /// Somebody speaks for 100 ms.
-    fn speak(&self, loudness: i16) {
+    pub fn speak(&self, loudness: i16) {
         for _ in 0..5 {
             self.microphone.hear(sound(&[loudness; 320]));
         }
     }
 
     /// What dashboards get to know.
-    fn shown(&self) -> String {
+    pub fn shown(&self) -> String {
         let greeting = self.room.desk.greeting().into_iter();
         let mut messages = greeting.map(|m| serde_json::from_str(&m).unwrap());
         let prompt = messages.find_map(|m| match m {
@@ -151,7 +168,7 @@ impl Speaker {
         prompt.unwrap().title
     }
 
-    fn change(&self, key: &str, value: SettingValue) {
+    pub fn change(&self, key: &str, value: SettingValue) {
         let key = key.into();
         self.room
             .desk
@@ -160,7 +177,7 @@ impl Speaker {
     }
 }
 
-struct Client {
+pub struct Client {
     read: BufReader<OwnedReadHalf>,
     write: OwnedWriteHalf,
 }
@@ -243,7 +260,7 @@ impl Client {
 }
 
 /// Plays what waits, faster than a real speaker.
-fn play(sound: &Arc<MixerSlot>) -> Arc<AtomicBool> {
+pub fn play(sound: &Arc<MixerSlot>) -> Arc<AtomicBool> {
     let (sound, heard) = (sound.clone(), Arc::<AtomicBool>::default());
     let was_heard = heard.clone();
     tokio::spawn(async move {

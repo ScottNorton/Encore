@@ -1735,6 +1735,9 @@ canvas {
 .service p { font-size: 13px; line-height: 1.5; margin: 6px 0 0; }
 .service-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
 .service-head .service-name { font-size: 17px; }
+.service-setting:has(.service-key) { flex-wrap: wrap; }
+.service-key { flex-basis: 100%; }
+.service-key code { display: block; margin-top: 8px; font-size: 1.05em; overflow-wrap: anywhere; user-select: all; }
 .service .service-status { color: var(--text); overflow-wrap: anywhere; }
 .service-status::before {
     content: "";

@@ -20,8 +20,7 @@ pub use on_speaker::*;
 #[cfg(target_os = "linux")]
 mod on_speaker {
     use super::{host_key, shadow, store};
-    use crate::press::{Id, Progress, Refusal, PRESS};
-    use rand::RngCore;
+    use crate::press::{new_id, Id, Progress, Refusal, PRESS};
     use std::time::Instant;
     use tracing::{info, warn};
 
@@ -120,14 +119,6 @@ mod on_speaker {
             PRESS.finish(Instant::now(), result);
         });
         Ok(Ok(id))
-    }
-
-    fn new_id() -> anyhow::Result<Id> {
-        let mut random = [0u8; 16];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut random)
-            .map_err(|e| anyhow::anyhow!("no random id: {e}"))?;
-        Ok(random.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     pub fn progress(id: &str) -> Progress {

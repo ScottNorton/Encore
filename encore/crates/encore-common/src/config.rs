@@ -343,6 +343,7 @@ pub struct BluetoothConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HomeAssistantConfig {
+    #[serde(default)]
     pub enabled: bool,
     pub mqtt_host: Option<String>,
     pub mqtt_port: Option<u16>,
@@ -572,15 +573,55 @@ impl EncoreConfigFile {
     /// Load config from TOML file, or return defaults if file doesn't exist
     #[cfg(feature = "toml")]
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&content)?)
-        } else {
-            Ok(Self::default())
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        // Only the line number: toml's own message quotes the line, which may hold a
+        // password, and callers log this error.
+        toml::from_str(&content).map_err(|e| {
+            let start = e.span().map_or(0, |s| s.start);
+            let line = 1 + content.bytes().take(start).filter(|b| *b == b'\n').count();
+            anyhow::anyhow!("not a valid config, look at line {line}")
+        })
+    }
+
+    /// Where `save` keeps config files that couldn't be read: `config.toml.bad`, then
+    /// `config.toml.bad2` and so on, so a second mistake doesn't cost the first copy.
+    pub fn damaged_copies(path: &std::path::Path) -> [std::path::PathBuf; 5] {
+        ["", "2", "3", "4", "5"].map(|n| path.with_extension(format!("toml.bad{n}")))
+    }
+
+    /// Move the file at `path` to the first free name, or over the last if all are taken.
+    #[cfg(feature = "toml")]
+    fn keep_damaged(path: &std::path::Path) -> std::io::Result<()> {
+        let copies = Self::damaged_copies(path);
+        let free = copies.iter().find(|copy| !copy.exists());
+        std::fs::rename(path, free.unwrap_or(&copies[4]))
+    }
+
+    /// This speaker's group ID. A new one is made and saved if there is none yet. While
+    /// the config can't be read it is only made up for now, so that starting the
+    /// speaker leaves the file alone.
+    #[cfg(feature = "toml")]
+    pub fn ensure_peer_id(path: &std::path::Path, new_id: impl FnOnce() -> String) -> String {
+        let Ok(mut cfg) = Self::load(path) else {
+            return new_id();
+        };
+        if let Some(id) = cfg.group.peer_id {
+            return id;
         }
+        let id = new_id();
+        cfg.group.peer_id = Some(id.clone());
+        let _ = cfg.save(path);
+        id
     }
 
     /// Save config to TOML file.
+    ///
+    /// A file that is there but can't be read, for example after a typo, is moved to
+    /// one of `damaged_copies` first. If that fails, nothing is saved.
     ///
     /// Atomic: a plain truncate-in-place write (`std::fs::write`) leaves
     /// config.toml empty or half-written if power is cut or the watchdog restarts
@@ -592,6 +633,9 @@ impl EncoreConfigFile {
     #[cfg(feature = "toml")]
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
         use std::io::Write;
+        // Several subsystems save, and they share the temp file.
+        static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -601,6 +645,12 @@ impl EncoreConfigFile {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(content.as_bytes())?;
             f.sync_all()?;
+        }
+        if Self::load(path).is_err() {
+            if let Err(e) = Self::keep_damaged(path) {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::bail!("could not keep the damaged config, so nothing was saved: {e}");
+            }
         }
         std::fs::rename(&tmp, path)?;
         // Best-effort: fsync the directory so the rename itself is durable across
@@ -615,6 +665,38 @@ impl EncoreConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_may_leave_out_any_setting() {
+        // One missing line must not cost the owner the whole file.
+        for section in [
+            "device",
+            "audio",
+            "eq",
+            "drc",
+            "spotify",
+            "bluetooth",
+            "homeassistant",
+            "wyoming",
+            "network",
+            "vpn",
+            "group",
+            "debug",
+            "sense",
+        ] {
+            let parsed = toml::from_str::<EncoreConfigFile>(&format!("[{section}]\n"));
+            assert!(parsed.is_ok(), "[{section}]: {}", parsed.unwrap_err());
+        }
+
+        let text =
+            "[homeassistant]\nmqtt_host = \"broker.example\"\n\n[wyoming]\nserver_port = 10700\n";
+        let config: EncoreConfigFile = toml::from_str(text).unwrap();
+        assert!(!config.homeassistant.enabled && !config.wyoming.enabled);
+        assert_eq!(
+            config.homeassistant.mqtt_host.as_deref(),
+            Some("broker.example")
+        );
+    }
 
     #[test]
     fn drc_config_to_state_applies_single_band() {
@@ -909,6 +991,122 @@ mqtt_port = 1883
 
         // Cleanup
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty folder for one test, and the config path in it.
+    fn test_config(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("encore_test_{name}"));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    /// A duplicate key, as left by a hand edit.
+    const DAMAGED: &str = "[network]\nwifi_ssid = \"Home\"\nwifi_password = \"hunter2\"\nwifi_password = \"hunter2\"\n";
+
+    #[test]
+    fn a_damaged_file_survives_start_and_is_kept_on_save() {
+        let path = test_config("damaged");
+        let [kept, second, ..] = EncoreConfigFile::damaged_copies(&path);
+        std::fs::write(&path, DAMAGED).unwrap();
+
+        // Starting the speaker needs an ID but must not touch the file.
+        let id = EncoreConfigFile::ensure_peer_id(&path, || "new".into());
+        assert_eq!(id, "new");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DAMAGED);
+        assert!(!kept.exists());
+
+        // Saving settings starts a new file and keeps the damaged one.
+        EncoreConfigFile::default().save(&path).unwrap();
+        assert!(EncoreConfigFile::load(&path).is_ok());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), DAMAGED);
+
+        // Later saves replace a valid file and leave the kept one alone.
+        EncoreConfigFile::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), DAMAGED);
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        // A second mistake doesn't cost the first copy.
+        std::fs::write(&path, "oops").unwrap();
+        EncoreConfigFile::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), DAMAGED);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "oops");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn saves_at_the_same_time_keep_the_damaged_file() {
+        let path = test_config("same_time");
+        std::fs::write(&path, DAMAGED).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| EncoreConfigFile::default().save(&path).unwrap());
+            }
+        });
+        let [kept, second, ..] = EncoreConfigFile::damaged_copies(&path);
+        assert!(EncoreConfigFile::load(&path).is_ok());
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), DAMAGED);
+        assert!(!second.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_counts_as_damaged() {
+        let path = test_config("not_text");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(EncoreConfigFile::load(&path).is_err());
+        EncoreConfigFile::default().save(&path).unwrap();
+        let kept = std::fs::read(&EncoreConfigFile::damaged_copies(&path)[0]).unwrap();
+        assert_eq!(kept, [0xff, 0xfe, 0x00]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn nothing_is_saved_when_the_damaged_file_cannot_be_kept() {
+        let path = test_config("cannot_keep");
+        std::fs::write(&path, DAMAGED).unwrap();
+        // Folders with something in them can't be replaced by a file.
+        for copy in EncoreConfigFile::damaged_copies(&path) {
+            std::fs::create_dir_all(copy.join("x")).unwrap();
+        }
+        assert!(EncoreConfigFile::default().save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DAMAGED);
+        assert!(!path.with_extension("toml.tmp").exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn load_errors_name_the_line_but_not_what_is_in_it() {
+        let path = test_config("error_text");
+        for (content, line) in [
+            (DAMAGED, "line 4"),
+            ("[network]\nwifi_password = \"hunter2\n", "line 2"),
+            ("[homeassistant]\nenabled = \"hunter2\"\n", "line 2"),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let e = EncoreConfigFile::load(&path).unwrap_err();
+            let text = format!("{e} {e:#} {e:?}");
+            assert!(text.contains(line), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_peer_id_is_made_once_and_other_settings_stay() {
+        // Without a file, as on the first start.
+        let path = test_config("peer_id");
+        assert_eq!(EncoreConfigFile::ensure_peer_id(&path, || "a".into()), "a");
+        assert_eq!(EncoreConfigFile::ensure_peer_id(&path, || "b".into()), "a");
+
+        // With a file that has none yet.
+        std::fs::write(&path, "[network]\nwifi_ssid = \"Home\"\n").unwrap();
+        assert_eq!(EncoreConfigFile::ensure_peer_id(&path, || "c".into()), "c");
+        let cfg = EncoreConfigFile::load(&path).unwrap();
+        assert_eq!(cfg.group.peer_id.as_deref(), Some("c"));
+        assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("Home"));
+        assert!(!EncoreConfigFile::damaged_copies(&path)[0].exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]

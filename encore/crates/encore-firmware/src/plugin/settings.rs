@@ -1,7 +1,7 @@
 //! The settings file, and everyone who has to know when it changes.
 
 use super::lock;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 
 use encore_common::config::EncoreConfigFile;
 use std::path::PathBuf;
@@ -13,7 +13,8 @@ type Listener = Box<dyn Fn(&EncoreConfigFile) + Send + Sync>;
 pub struct SettingsFile {
     path: PathBuf,
     /// Reading, changing and saving is one step, or two changes at once could undo each other.
-    changing: Mutex<()>,
+    /// Says whether the file has been erased.
+    changing: Mutex<bool>,
     listeners: Mutex<Vec<Listener>>,
 }
 
@@ -56,7 +57,8 @@ impl SettingsFile {
         &self,
         make: impl FnOnce(Result<EncoreConfigFile>) -> Result<EncoreConfigFile>,
     ) -> Result<()> {
-        let _one_at_a_time = lock(&self.changing);
+        let erased = lock(&self.changing);
+        ensure!(!*erased, "the settings have been erased");
         let config = make(EncoreConfigFile::load(&self.path))?;
         config.save(&self.path)?;
         for tell in lock(&self.listeners).iter() {
@@ -65,9 +67,11 @@ impl SettingsFile {
         Ok(())
     }
 
-    /// Removes the file, with everything in it.
+    /// Removes the file, with everything in it. From then on nothing is saved until the speaker has
+    /// restarted, because it only asks its next owner for everything if there is no file.
     pub fn erase(&self) {
-        let _one_at_a_time = lock(&self.changing);
+        let mut erased = lock(&self.changing);
+        *erased = true;
         let _ = std::fs::remove_file(&self.path);
     }
 
@@ -150,8 +154,18 @@ pub mod tests {
             .replace(|c| c.device.name = "Kitchen".into())
             .unwrap();
         assert_eq!(file.0.read().device.name, "Kitchen");
+    }
+
+    #[test]
+    fn a_reset_stays_a_reset() {
+        let file = Scratch::new("reset");
+        file.0.change(|c| c.device.name = "Kitchen".into()).unwrap();
         file.0.erase();
         assert_eq!(file.0.read().device.name, "Encore");
+        // Whoever was about to save something is too late.
+        assert!(file.0.change(|c| c.spotify.enabled = false).is_err());
+        assert!(file.0.replace(|c| c.spotify.enabled = false).is_err());
+        assert!(!file.0.path.exists());
     }
 
     #[test]

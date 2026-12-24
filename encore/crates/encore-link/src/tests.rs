@@ -470,6 +470,11 @@ async fn wrong_dates_are_refused_and_named() {
     assert_eq!(refused, Err(LinkError::Dates));
     assert!(!fresh.file.exists());
 
+    // One that is never valid can't pass for a speaker with wrong dates.
+    speaker.becomes(other.sign(10, -10), &ca.pem);
+    let refused = app.opens(&speaker, Newcomers::WelcomeTheFirst).await;
+    assert_eq!(refused, Err(LinkError::NotASpeaker));
+
     // Somebody else's outdated certificate is not a matter of dates.
     speaker.becomes(other.sign(-10, -1), &other.pem);
     let refused = app.opens(&speaker, Newcomers::WelcomeTheFirst).await;

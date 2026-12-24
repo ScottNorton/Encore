@@ -201,9 +201,9 @@ async fn boot_standalone() {
                 dom::set_local("encore_speaker_host", host);
                 let refused = crate::state::with_mut(|s| s.refused.take());
                 enter().await;
-                if let Some((old, LinkError::Changed { .. })) = refused {
+                if let Some((old, _)) = refused {
                     crate::components::toast::error(&format!(
-                        "Something else answers at {old} now. Connected to a speaker you know at {host}."
+                        "The app does not trust what answers at {old}. It is using a speaker you know at {host}."
                     ));
                 }
                 return;

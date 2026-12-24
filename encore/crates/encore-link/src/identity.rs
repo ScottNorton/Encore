@@ -59,8 +59,13 @@ impl Identity {
             .map_err(|_| CertificateError::BadEncoding)?;
         let start = certificate.validity().not_before.timestamp();
         let start = Duration::from_secs(start.try_into().unwrap_or(0));
-        self.vouched_for(presented, UnixTime::since_unix_epoch(start))?;
-        result
+        match self.vouched_for(presented, UnixTime::since_unix_epoch(start)) {
+            Ok(()) => result,
+            // It ends before it starts. No speaker makes one like that, and the signature
+            // has still not been looked at.
+            Err(e) if is_about_dates(&e) => Err(CertificateError::UnknownIssuer.into()),
+            Err(e) => Err(e),
+        }
     }
 
     fn vouched_for(&self, presented: &CertificateDer, now: UnixTime) -> Result<(), Error> {

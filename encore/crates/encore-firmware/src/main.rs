@@ -25,6 +25,7 @@ mod mcu;
 #[cfg(target_os = "linux")]
 mod network;
 mod plugin;
+mod sendspin;
 #[cfg(target_os = "linux")]
 mod sense;
 mod spotify;
@@ -316,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         // Create MixerSlots for each audio consumer BEFORE starting audio subsystem
         let spotify_plug = desk.join(&spotify::CARD, audio.add_source().slot);
         let phone_plug = desk.join(&bluetooth::CARD, audio.add_source().slot);
+        let sendspin_plug = desk.join(&sendspin::CARD, audio.add_source().slot);
         let wyoming_slot = audio.add_source().slot;
         // Mark Wyoming as the voice/TTS source so the mixer ducks music while it plays.
         wyoming_slot.set_voice(true);
@@ -570,6 +572,23 @@ async fn main() -> anyhow::Result<()> {
                 network: network_cmd_tx.clone(),
             };
             spotify::Spotify::new(plug, links)
+        })));
+
+        // ── Music Assistant ──
+        mgr.start(Box::new(sendspin_plug.runner(|plug| {
+            let network = network_cmd_tx.clone();
+            let announce = move |shown: Option<(&str, u16)>| {
+                let service = shown.map(|(name, port)| network::mdns::MdnsService {
+                    service_type: sendspin::ANNOUNCED_AS.into(),
+                    instance_name: name.into(),
+                    port,
+                    txt: sendspin::details(name),
+                });
+                let announce = network::NetworkCmd::Announce(sendspin::ANNOUNCED_AS, service);
+                let _ = network.try_send(announce);
+            };
+            let key = sendspin::KEY.into();
+            sendspin::Sendspin::new(plug, settings.clone(), key, Arc::new(announce))
         })));
 
         // ── Bluetooth A2DP sink ──

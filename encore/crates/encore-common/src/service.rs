@@ -190,11 +190,19 @@ pub struct Track {
     pub is_explicit: bool,
 }
 
+/// Makes a name from outside fit to be shown: no longer than `most` bytes, and only text.
+pub fn tidy(name: &mut String, most: usize) {
+    name.truncate(name.floor_char_boundary(most));
+    if name.contains(char::is_control) {
+        *name = name.replace(char::is_control, " ");
+    }
+}
+
 impl Track {
     /// Limits what comes from outside, so that nobody can fill the memory with it.
-    pub fn shorten(&mut self) {
+    pub fn tidy(&mut self) {
         for name in [&mut self.title, &mut self.artist, &mut self.album] {
-            name.truncate(name.floor_char_boundary(300));
+            tidy(name, 300);
         }
         for address in [&mut self.cover, &mut self.link] {
             if address.len() > 2_000 {
@@ -314,7 +322,7 @@ pub struct Button {
 pub enum Press {
     TurnOn,
     TurnOff,
-    /// Opens the page of the service.
+    /// Opens the page of the service, or its settings if it has none.
     OpenPage,
     /// Gives [`Order::Retry`].
     Retry,
@@ -368,17 +376,17 @@ mod tests {
     }
 
     #[test]
-    fn long_names_are_cut_between_letters() {
+    fn names_from_outside_are_made_fit() {
         let mut track = Track {
             title: "\u{e4}".repeat(200),
-            artist: "Short".into(),
+            artist: "Two\nlines".into(),
             cover: "https://example.com/".repeat(200),
             link: "https://example.com/a".into(),
             ..Default::default()
         };
-        track.shorten();
+        track.tidy();
         assert_eq!(track.title, "\u{e4}".repeat(150));
-        assert_eq!((&*track.artist, &*track.cover), ("Short", ""));
+        assert_eq!((&*track.artist, &*track.cover), ("Two lines", ""));
         assert_eq!(track.link, "https://example.com/a");
     }
 

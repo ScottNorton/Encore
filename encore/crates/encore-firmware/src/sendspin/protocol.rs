@@ -6,8 +6,9 @@
 //!   after activation.
 //! - Binary message type 4: `[4][timestamp: i64 BE][send_ahead: u32 BE][audio payload]`.
 
-use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{bail, ensure, Result};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// Core Sendspin protocol version (exact match).
@@ -29,6 +30,29 @@ pub const ROLE_PLAYER_V1: &str = "player@v1";
 pub const ROLE_CONTROLLER_V1: &str = "controller@v1";
 pub const ROLE_METADATA_V1: &str = "metadata@v1";
 pub const ROLE_ARTWORK_V1: &str = "artwork@v1";
+pub const ROLES: [&str; 4] = [
+    ROLE_PLAYER_V1,
+    ROLE_CONTROLLER_V1,
+    ROLE_METADATA_V1,
+    ROLE_ARTWORK_V1,
+];
+
+/// What a clock can say, in microseconds. No clock gets further within centuries, and nobody can
+/// make a calculation overflow with this.
+pub const LATEST_MOMENT: i64 = 1 << 53;
+
+pub fn check_moment(at: i64) -> Result<i64> {
+    ensure!((0..=LATEST_MOMENT).contains(&at), "{at} is no moment");
+    Ok(at)
+}
+
+fn moment<'de, D: Deserializer<'de>>(from: D) -> Result<i64, D::Error> {
+    check_moment(i64::deserialize(from)?).map_err(D::Error::custom)
+}
+
+fn optional_moment<'de, D: Deserializer<'de>>(from: D) -> Result<Option<i64>, D::Error> {
+    moment(from).map(Some)
+}
 
 /// Outgoing JSON messages sent by the Sendspin client.
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +70,8 @@ pub enum OutgoingMessage {
     ClientState(ClientState),
     #[serde(rename = "client/command")]
     ClientCommand(ClientCommand),
+    #[serde(rename = "client/leave")]
+    ClientLeave(ClientLeave),
     #[serde(rename = "client/goodbye")]
     ClientGoodbye(ClientGoodbye),
     #[serde(rename = "pair/abort")]
@@ -78,21 +104,17 @@ pub enum IncomingMessage {
 /// Validates that the root is a JSON object with a `type` string and `payload` object
 /// (spec §8.1), returning an error on malformed envelopes.
 pub fn parse_incoming_json(bytes: &[u8]) -> Result<IncomingMessage> {
-    let root: Value = serde_json::from_slice(bytes)?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("Sendspin JSON message is not an object"))?;
-    let msg_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Sendspin JSON message missing string 'type'"))?;
-    let payload = obj
-        .get("payload")
-        .filter(|v| v.is_object())
-        .ok_or_else(|| anyhow::anyhow!("Sendspin JSON message missing object 'payload'"))?
-        .clone();
+    let Value::Object(mut obj) = serde_json::from_slice(bytes)? else {
+        bail!("Sendspin JSON message is not an object");
+    };
+    let Some(Value::String(msg_type)) = obj.remove("type") else {
+        bail!("Sendspin JSON message missing string 'type'");
+    };
+    let Some(payload @ Value::Object(_)) = obj.remove("payload") else {
+        bail!("Sendspin JSON message missing object 'payload'");
+    };
 
-    let parsed = match msg_type {
+    let parsed = match msg_type.as_str() {
         "server/init" => IncomingMessage::ServerInit(serde_json::from_value(payload)?),
         "server/error" => IncomingMessage::ServerError(serde_json::from_value(payload)?),
         "noise/handshake" => IncomingMessage::NoiseHandshake(serde_json::from_value(payload)?),
@@ -115,20 +137,20 @@ pub fn parse_incoming_json(bytes: &[u8]) -> Result<IncomingMessage> {
 // Handshake Messages
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ClientInit {
     pub client_id: String,
     pub version: u32,
-    pub suite: String,
+    pub suite: &'static str,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServerInit {
     pub server_id: String,
     pub version: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServerError {
     pub reason: String,
 }
@@ -138,63 +160,57 @@ pub struct NoiseHandshake {
     pub data: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServerHello {
     pub name: String,
-    #[serde(default)]
-    pub languages: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ClientHello {
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_info: Option<DeviceInfo>,
-    pub supported_roles: Vec<String>,
-    #[serde(rename = "player@v1_support", skip_serializing_if = "Option::is_none")]
-    pub player_v1_support: Option<PlayerV1Support>,
+    pub device_info: DeviceInfo,
+    pub supported_roles: &'static [&'static str],
+    #[serde(rename = "player@v1_support")]
+    pub player_v1_support: PlayerV1Support,
     pub supported_pair_methods: SupportedPairMethods,
     pub unpaired_access: UnpairedAccess,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DeviceInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub product_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub manufacturer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub software_version: Option<String>,
+    pub product_name: &'static str,
+    pub manufacturer: &'static str,
+    pub software_version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PlayerV1Support {
-    pub supported_formats: Vec<AudioFormatSpec>,
+    pub supported_formats: Vec<AudioFormat>,
     pub buffer_capacity: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AudioFormatSpec {
+/// How sound comes, as offered to servers and as they announce it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFormat {
     pub codec: String,
     pub channels: u8,
     pub sample_rate: u32,
     pub bit_depth: u8,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Every client has to offer this one, and strict servers turn away those that don't. Pairing isn't
+/// implemented yet though, so an attempt ends at once.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SupportedPairMethods {
     pub pairing_psk: PairMethodDescriptor,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PairMethodDescriptor {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub locations: Vec<String>,
-}
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PairMethodDescriptor {}
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct UnpairedAccess {
     pub enabled: bool,
 }
@@ -203,32 +219,23 @@ pub struct UnpairedAccess {
 // Activation & Admission (Spec §10.7)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Activity {
     Playback,
     Pairing,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairingParams {
-    pub method: String,
-    #[serde(default)]
-    pub format: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServerActivate {
     #[serde(default)]
     pub activities: Vec<Activity>,
     #[serde(default)]
     pub active_roles: Option<Vec<String>>,
-    #[serde(default)]
-    pub pairing: Option<PairingParams>,
 }
 
 /// PSK category matched during the Noise handshake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum PskCategory {
     #[serde(rename = "lt")]
     LongTerm,
@@ -243,6 +250,17 @@ pub enum PskCategory {
 pub struct AdmittedActivation {
     pub activities: Vec<Activity>,
     pub active_roles: Vec<String>,
+}
+
+impl AdmittedActivation {
+    pub fn has(&self, role: &str) -> bool {
+        self.active_roles.iter().any(|r| r == role)
+    }
+
+    /// Whether the server may play sound here.
+    pub fn may_play(&self) -> bool {
+        self.activities.contains(&Activity::Playback) && self.has(ROLE_PLAYER_V1)
+    }
 }
 
 /// Why a `server/activate` message was rejected per spec §10.7.
@@ -297,6 +315,12 @@ pub fn admit_activation(
             && (active_roles.is_empty() || playback_capable(&activation.activities, allow_unpaired))
     };
 
+    if !active_roles
+        .iter()
+        .all(|role| ROLES.contains(&role.as_str()))
+    {
+        return Err(ActivationReject::Goodbye(GoodbyeReason::Unauthorized));
+    }
     if !is_admissible(unpaired_access) {
         let unpaired_session = psk != PskCategory::LongTerm;
         if unpaired_session && !unpaired_access && is_admissible(true) {
@@ -333,15 +357,18 @@ pub fn activity_rank(activities: &[Activity]) -> u8 {
 // Clock Sync Messages
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ClientTime {
     pub client_transmitted: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServerTime {
+    #[serde(deserialize_with = "moment")]
     pub client_transmitted: i64,
+    #[serde(deserialize_with = "moment")]
     pub server_received: i64,
+    #[serde(deserialize_with = "moment")]
     pub server_transmitted: i64,
 }
 
@@ -349,7 +376,7 @@ pub struct ServerTime {
 // State & Command Messages
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ClientState {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -358,7 +385,7 @@ pub struct ClientState {
     pub artwork: Option<ArtworkClientState>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ArtworkClientState {
     pub channels: Vec<ArtworkChannelConfig>,
 }
@@ -380,14 +407,14 @@ pub struct ArtworkStreamConfig {
     pub channels: Vec<ArtworkChannelConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PlayerState {
     pub volume: u8,
     pub muted: bool,
     pub output_delay_ms: u32,
     pub required_lead_time_ms: u32,
     pub min_buffer_ms: u32,
-    pub supported_commands: Vec<String>,
+    pub supported_commands: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -409,43 +436,15 @@ pub struct PlayerCommand {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientCommand {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub controller: Option<ControllerCommand>,
+    pub controller: ControllerCommand,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ControllerCommand {
-    pub command: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub volume: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mute: Option<bool>,
+    pub command: &'static str,
+    /// Only for "seek".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub offset_ms: Option<i64>,
-}
-
-impl ControllerCommand {
-    pub fn simple(command: impl Into<String>) -> Self {
-        Self {
-            command: command.into(),
-            volume: None,
-            mute: None,
-            position_ms: None,
-            offset_ms: None,
-        }
-    }
-
-    pub fn seek(position_ms: u64) -> Self {
-        Self {
-            command: "seek".into(),
-            volume: None,
-            mute: None,
-            position_ms: Some(position_ms),
-            offset_ms: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -461,10 +460,6 @@ pub struct ControllerState {
     #[serde(default)]
     pub supported_commands: Vec<String>,
     #[serde(default)]
-    pub volume: u8,
-    #[serde(default)]
-    pub muted: bool,
-    #[serde(default)]
     pub repeat: String,
     #[serde(default)]
     pub shuffle: bool,
@@ -474,6 +469,7 @@ pub struct ControllerState {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MetadataState {
+    #[serde(deserialize_with = "moment")]
     pub timestamp: i64,
     #[serde(default)]
     pub title: Option<String>,
@@ -483,10 +479,6 @@ pub struct MetadataState {
     pub album_artist: Option<String>,
     #[serde(default)]
     pub album: Option<String>,
-    #[serde(default)]
-    pub year: Option<u32>,
-    #[serde(default)]
-    pub track: Option<u32>,
     #[serde(default)]
     pub progress: Option<TrackProgress>,
 }
@@ -504,32 +496,15 @@ pub struct TrackProgress {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StreamStart {
-    pub server_transmitted: i64,
     #[serde(default)]
-    pub player: Option<PlayerStreamConfig>,
+    pub player: Option<AudioFormat>,
     #[serde(default)]
     pub artwork: Option<ArtworkStreamConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct PlayerStreamConfig {
-    pub codec: String,
-    pub sample_rate: u32,
-    pub channels: u8,
-    #[serde(default = "default_bit_depth")]
-    pub bit_depth: u8,
-    #[serde(default)]
-    pub codec_header: Option<String>,
-}
-
-fn default_bit_depth() -> u8 {
-    16
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct StreamClear {
-    pub server_transmitted: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_moment")]
     pub from_timestamp: Option<i64>,
     #[serde(default)]
     pub roles: Option<Vec<String>>,
@@ -541,7 +516,7 @@ pub struct StreamEnd {
     pub roles: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackState {
     Playing,
@@ -552,7 +527,6 @@ pub enum PlaybackState {
 pub struct GroupUpdate {
     pub playback_state: PlaybackState,
     pub group_id: String,
-    pub group_name: String,
 }
 
 /// Validate a 43-character unpadded base64url identifier (spec §10.21).
@@ -563,18 +537,20 @@ pub fn is_valid_base64url_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GoodbyeReason {
     AnotherServer,
     Shutdown,
     Restart,
-    UserRequest,
     Unauthorized,
     PairingRequired,
     ConcurrentAttempt,
-    Unpaired,
 }
+
+/// Leaves the group, which goes on without this speaker (spec §10.13).
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientLeave {}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientGoodbye {
@@ -583,7 +559,9 @@ pub struct ClientGoodbye {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PairAbort {
-    pub reason: String,
+    /// How many attempts there have been since the last handshake.
+    pub pairing_index: u32,
+    pub reason: &'static str,
 }
 
 // ---------------------------------------------------------------------------
@@ -595,8 +573,6 @@ pub struct PairAbort {
 pub struct AudioChunk<'a> {
     /// Server clock timestamp in microseconds when the first sample should play.
     pub timestamp_us: i64,
-    /// Server send-ahead lead in microseconds (0 or u32::MAX = saturated / unmeasured).
-    pub send_ahead_us: u32,
     /// Encoded PCM bytes.
     pub payload: &'a [u8],
 }
@@ -610,32 +586,12 @@ pub fn parse_audio_chunk(buf: &[u8]) -> Result<AudioChunk<'_>> {
             AUDIO_CHUNK_HEADER_LEN
         );
     }
-    if buf[0] != BIN_TYPE_AUDIO {
-        bail!(
-            "expected audio chunk type {}, got {}",
-            BIN_TYPE_AUDIO,
-            buf[0]
-        );
-    }
-    let timestamp_us = i64::from_be_bytes(buf[1..9].try_into().unwrap());
-    let send_ahead_us = u32::from_be_bytes(buf[9..13].try_into().unwrap());
+    // The rest of the header says how early the server has sent it, which nobody needs here.
+    let timestamp_us = check_moment(i64::from_be_bytes(buf[1..9].try_into().unwrap()))?;
     Ok(AudioChunk {
         timestamp_us,
-        send_ahead_us,
         payload: &buf[AUDIO_CHUNK_HEADER_LEN..],
     })
-}
-
-/// Truncate a string cleanly to at most `max_bytes` UTF-8 bytes for spec limits.
-pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
 }
 
 #[cfg(test)]
@@ -646,22 +602,22 @@ mod tests {
     fn client_hello_serializes_spec_keys() {
         let msg = OutgoingMessage::ClientHello(ClientHello {
             name: "Invoke".into(),
-            device_info: Some(DeviceInfo {
-                product_name: Some("Harman Kardon Invoke".into()),
-                manufacturer: Some("Encore".into()),
-                software_version: Some("0.1.0".into()),
+            device_info: DeviceInfo {
+                product_name: "Harman Kardon Invoke",
+                manufacturer: "Encore",
+                software_version: "0.1.0",
                 mac_address: Some("aa:bb:cc:dd:ee:ff".into()),
-            }),
-            supported_roles: vec![ROLE_PLAYER_V1.into(), ROLE_CONTROLLER_V1.into()],
-            player_v1_support: Some(PlayerV1Support {
-                supported_formats: vec![AudioFormatSpec {
+            },
+            supported_roles: &ROLES,
+            player_v1_support: PlayerV1Support {
+                supported_formats: vec![AudioFormat {
                     codec: "pcm".into(),
                     channels: 2,
                     sample_rate: 48000,
                     bit_depth: 24,
                 }],
                 buffer_capacity: 524_288,
-            }),
+            },
             supported_pair_methods: SupportedPairMethods::default(),
             unpaired_access: UnpairedAccess { enabled: true },
         });
@@ -701,7 +657,6 @@ mod tests {
         let playback = ServerActivate {
             activities: vec![Activity::Playback],
             active_roles: Some(vec![ROLE_PLAYER_V1.into()]),
-            pairing: None,
         };
 
         // Sentinel with unpaired_access=true succeeds
@@ -720,20 +675,25 @@ mod tests {
         let follow = ServerActivate {
             activities: vec![Activity::Playback],
             active_roles: None,
-            pairing: None,
         };
         let admitted =
             admit_activation(Some(&persisted), follow, PskCategory::Sentinel, true).unwrap();
         assert_eq!(admitted.active_roles, persisted);
 
+        // A role that nobody has offered
+        let other = ServerActivate {
+            activities: vec![Activity::Playback],
+            active_roles: Some(vec![ROLE_PLAYER_V1.into(), "visualizer@v1".into()]),
+        };
+        assert_eq!(
+            admit_activation(None, other, PskCategory::Sentinel, true),
+            Err(ActivationReject::Goodbye(GoodbyeReason::Unauthorized))
+        );
+
         // Pairing on LongTerm is Unauthorized
         let pair_req = ServerActivate {
             activities: vec![Activity::Pairing],
             active_roles: Some(vec![]),
-            pairing: Some(PairingParams {
-                method: "pairing_psk".into(),
-                format: None,
-            }),
         };
         assert_eq!(
             admit_activation(None, pair_req.clone(), PskCategory::LongTerm, true),
@@ -757,10 +717,42 @@ mod tests {
 
         let chunk = parse_audio_chunk(&frame).unwrap();
         assert_eq!(chunk.timestamp_us, 1_234_567_890);
-        assert_eq!(chunk.send_ahead_us, 250_000);
         assert_eq!(chunk.payload, &[0x11, 0x22, 0x33, 0x44]);
 
         assert!(parse_audio_chunk(&frame[..12]).is_err());
+    }
+
+    #[test]
+    fn no_moment_can_make_a_calculation_overflow() {
+        for at in [-1, LATEST_MOMENT + 1, i64::MAX, i64::MIN] {
+            let mut frame = vec![BIN_TYPE_AUDIO];
+            frame.extend(at.to_be_bytes());
+            frame.extend([0; 8]);
+            assert!(parse_audio_chunk(&frame).is_err());
+            for message in [
+                format!(r#"{{"type":"stream/clear","payload":{{"from_timestamp":{at}}}}}"#),
+                format!(
+                    r#"{{"type":"server/time","payload":{{"client_transmitted":1,
+                    "server_received":{at},"server_transmitted":1}}}}"#
+                ),
+                format!(
+                    r#"{{"type":"server/state","payload":{{"metadata":{{"timestamp":{at}}}}}}}"#
+                ),
+            ] {
+                assert!(
+                    parse_incoming_json(message.as_bytes()).is_err(),
+                    "{message}"
+                );
+            }
+        }
+        let clear = r#"{"type":"stream/clear","payload":{"from_timestamp":5}}"#;
+        assert!(matches!(
+            parse_incoming_json(clear.as_bytes()).unwrap(),
+            IncomingMessage::StreamClear(StreamClear {
+                from_timestamp: Some(5),
+                ..
+            })
+        ));
     }
 
     #[test]

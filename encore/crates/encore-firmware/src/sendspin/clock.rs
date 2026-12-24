@@ -50,7 +50,12 @@ impl MonotonicClock {
     }
 
     pub fn now_micros(&self) -> i64 {
-        1_000_000i64 + self.origin.elapsed().as_micros() as i64
+        self.at(Instant::now())
+    }
+
+    /// The same for a moment that has already passed.
+    pub fn at(&self, moment: Instant) -> i64 {
+        1_000_000i64 + moment.saturating_duration_since(self.origin).as_micros() as i64
     }
 }
 
@@ -166,10 +171,6 @@ impl TimeFilter {
         true
     }
 
-    pub fn count(&self) -> u32 {
-        self.count
-    }
-
     /// True once at least one valid burst has seeded the filter (spec §9 initial `client/state` gate).
     pub fn has_sync(&self) -> bool {
         self.count >= 1 && self.p_oo.is_finite()
@@ -178,10 +179,6 @@ impl TimeFilter {
     /// True once the filter has settled enough to relax burst cadence.
     pub fn is_settled(&self) -> bool {
         self.count >= SETTLE_SAMPLES
-    }
-
-    pub fn offset_us(&self) -> f64 {
-        self.offset
     }
 
     pub fn effective_drift(&self) -> f64 {
@@ -203,7 +200,7 @@ impl TimeFilter {
         }
         let d = self.effective_drift();
         let val = (server_time_us as f64 - self.offset + d * self.last_update as f64) / (1.0 + d);
-        Some(val.round() as i64)
+        Some(within_reason(val))
     }
 
     /// Convert local client clock µs → server clock µs (spec §9.1.3).
@@ -212,8 +209,14 @@ impl TimeFilter {
             return None;
         }
         let dt = (client_time_us - self.last_update) as f64;
-        Some(client_time_us + (self.offset + self.effective_drift() * dt).round() as i64)
+        Some(client_time_us + within_reason(self.offset + self.effective_drift() * dt))
     }
+}
+
+/// A server can lie about its clock. Whatever comes out of that, it is safe to go on calculating.
+fn within_reason(us: f64) -> i64 {
+    const FAR: f64 = (1i64 << 60) as f64;
+    us.clamp(-FAR, FAR).round() as i64
 }
 
 /// Single valid exchange captured inside a burst.
@@ -240,91 +243,52 @@ pub enum BurstStep {
 /// Drives sequential 8-message `client/time` bursts per spec §9.
 #[derive(Debug, Default)]
 pub struct BurstTracker {
-    active: bool,
+    /// `t1` of the message that waits for its reply.
+    asked: Option<i64>,
     received: usize,
-    pending_t1: Option<i64>,
-    pending_since: Option<Instant>,
     best: Option<TimeSample>,
 }
 
 impl BurstTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn is_active(&self) -> bool {
-        self.active
+        self.asked.is_some()
     }
 
-    /// Start a new 8-message burst and return `t1` to send as the first `client/time`.
-    pub fn start(&mut self, clock: &MonotonicClock) -> i64 {
-        let t1 = clock.now_micros();
-        self.active = true;
-        self.received = 0;
-        self.pending_t1 = Some(t1);
-        self.pending_since = Some(Instant::now());
-        self.best = None;
-        t1
-    }
-
-    /// Advance the burst after `SendNext`, returning `t1` for the next `client/time`.
-    pub fn next_probe(&mut self, clock: &MonotonicClock) -> i64 {
-        let t1 = clock.now_micros();
-        self.pending_t1 = Some(t1);
-        self.pending_since = Some(Instant::now());
-        t1
+    /// A `client/time` is going out, either the first one of a burst or after `SendNext`.
+    pub fn asked(&mut self, t1: i64) {
+        self.asked = Some(t1);
     }
 
     /// Record an incoming `server/time` reply.
     pub fn on_reply(&mut self, t1: i64, t2: i64, t3: i64, t4: i64) -> BurstStep {
-        if !self.active || self.pending_t1 != Some(t1) {
+        if self.asked != Some(t1) {
             return BurstStep::Ignored;
         }
-        self.pending_t1 = None;
-        self.pending_since = None;
+        self.asked = None;
+        self.received += 1;
 
-        let err = compute_max_error(t1, t2, t3, t4);
-        if err > 0 {
-            let candidate = TimeSample {
+        let max_error = compute_max_error(t1, t2, t3, t4);
+        if max_error > 0 && self.best.is_none_or(|b| max_error < b.max_error) {
+            self.best = Some(TimeSample {
                 t1,
                 t2,
                 t3,
                 t4,
-                max_error: err,
-            };
-            if self.best.map(|b| err < b.max_error).unwrap_or(true) {
-                self.best = Some(candidate);
-            }
+                max_error,
+            });
         }
-
-        self.received += 1;
-        if self.received >= BURST_SIZE {
-            self.active = false;
-            BurstStep::Completed(self.best.take())
-        } else {
-            BurstStep::SendNext
+        if self.received < BURST_SIZE {
+            return BurstStep::SendNext;
         }
+        BurstStep::Completed(std::mem::take(self).best)
     }
 
-    /// Check if the currently in-flight probe timed out; if so, abort the burst.
-    pub fn check_timeout(&mut self) -> bool {
-        if self.active {
-            if let Some(since) = self.pending_since {
-                if since.elapsed() >= BURST_REPLY_TIMEOUT {
-                    self.abort();
-                    return true;
-                }
-            }
+    /// Ends the burst if a reply takes too long. Then nothing of it counts.
+    pub fn check_timeout(&mut self, now_us: i64) {
+        let limit = BURST_REPLY_TIMEOUT.as_micros() as i64;
+        if self.asked.is_some_and(|t1| now_us - t1 >= limit) {
+            *self = Self::default();
         }
-        false
-    }
-
-    pub fn abort(&mut self) {
-        self.active = false;
-        self.received = 0;
-        self.pending_t1 = None;
-        self.pending_since = None;
-        self.best = None;
     }
 }
 
@@ -347,7 +311,7 @@ mod tests {
 
         assert!(filter.has_sync());
         assert!(filter.is_settled());
-        assert!((filter.offset_us() - true_offset as f64).abs() < 20.0);
+        assert!((filter.offset - true_offset as f64).abs() < 20.0);
 
         let client_t = 20_000_000;
         let server_t = filter.compute_server_time(client_t).unwrap();
@@ -366,37 +330,57 @@ mod tests {
         // Non-increasing timestamp -> discarded
         assert!(!filter.update(100, 500, 1_000_000));
         assert!(!filter.update(100, 500, 999_999));
-        assert_eq!(filter.count(), 1);
+        assert_eq!(filter.count, 1);
     }
 
-    #[test]
-    fn burst_tracker_picks_lowest_positive_max_error() {
-        let clock = MonotonicClock::new();
-        let mut burst = BurstTracker::new();
-        let mut t1 = burst.start(&clock);
-
-        // Simulate 8 replies with varying RTTs; reply #4 has the smallest RTT (200us -> 100us err)
-        let rtts = [2000, 1500, 3000, 800, 200, 1200, 900, 1600];
-        let mut result = None;
-        for (idx, rtt) in rtts.iter().enumerate() {
+    /// A burst of eight, with these round trips. Returns what comes out of it.
+    fn burst(burst: &mut BurstTracker, rtts: [i64; BURST_SIZE]) -> Option<TimeSample> {
+        for (i, rtt) in rtts.into_iter().enumerate() {
+            let t1 = 1_000_000 * (i as i64 + 1);
+            burst.asked(t1);
             let t2 = t1 + 50_000 + rtt / 2;
-            let t3 = t2 + 50;
-            let t4 = t1 + rtt + 50;
-            match burst.on_reply(t1, t2, t3, t4) {
-                BurstStep::SendNext => {
-                    assert!(idx < BURST_SIZE - 1);
-                    t1 = burst.next_probe(&clock);
-                }
+            match burst.on_reply(t1, t2, t2 + 50, t1 + rtt + 50) {
+                BurstStep::SendNext => assert!(i < BURST_SIZE - 1),
                 BurstStep::Completed(best) => {
-                    assert_eq!(idx, BURST_SIZE - 1);
-                    result = best;
+                    assert_eq!(i, BURST_SIZE - 1);
+                    return best;
                 }
                 BurstStep::Ignored => panic!("unexpected Ignored"),
             }
         }
+        panic!("eight are enough");
+    }
 
-        let best = result.expect("valid burst should produce best sample");
-        assert_eq!(best.max_error, 100);
-        assert!(!burst.is_active());
+    #[test]
+    fn burst_tracker_picks_lowest_positive_max_error() {
+        let mut tracker = BurstTracker::default();
+        // The fifth has the shortest way that is one at all, 200 µs there and back.
+        let best = burst(&mut tracker, [2000, 1500, 3000, 800, 200, 0, 900, 1600]).unwrap();
+        assert_eq!((best.t1, best.max_error), (5_000_000, 100));
+        assert!(!tracker.is_active());
+        // The next one starts from nothing.
+        let best = burst(&mut tracker, [900; BURST_SIZE]).unwrap();
+        assert_eq!(best.max_error, 450);
+    }
+
+    #[test]
+    fn only_a_whole_burst_counts() {
+        let mut tracker = BurstTracker::default();
+        for t1 in [1_000, 2_000, 3_000] {
+            tracker.asked(t1);
+            let reply = tracker.on_reply(t1, 5_000, 5_000, t1 + 10);
+            assert!(matches!(reply, BurstStep::SendNext));
+        }
+        tracker.asked(4_000);
+        let limit = BURST_REPLY_TIMEOUT.as_micros() as i64;
+        tracker.check_timeout(4_000 + limit - 1);
+        assert!(tracker.is_active());
+        tracker.check_timeout(4_000 + limit);
+        assert!(!tracker.is_active());
+        // The reply comes after all, and counts for nothing. Nor do the three before.
+        let late = tracker.on_reply(4_000, 5_000, 5_000, 4_010);
+        assert!(matches!(late, BurstStep::Ignored));
+        let best = burst(&mut tracker, [900; BURST_SIZE]).unwrap();
+        assert_eq!(best.max_error, 450);
     }
 }

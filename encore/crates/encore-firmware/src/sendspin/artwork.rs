@@ -1,17 +1,15 @@
-//! Sendspin `artwork@v1` binary receiver and in-memory artwork cache.
+//! Sendspin `artwork@v1` binary receiver.
 //!
 //! Implements Sendspin spec `roles/artwork/v1.md`:
 //! - Binary message types `8..=11` correspond to artwork channels `0..=3`.
 //! - Transfers follow Announce (`flags=0x02`, 14 bytes) -> Part (`flags=0x00`) ->
 //!   complete at `total_size` (or Cancel `flags=0x01`, 2 bytes).
-//! - Validates magic bytes so only JPEG or PNG images are ever cached or served.
+//! - [`Cover`] makes sure that only JPEG or PNG images are ever kept or served.
 //! - Rejects malformed messages and malformed transfer sequences as protocol errors.
 
-use super::protocol::{ArtworkChannelConfig, ArtworkStreamConfig};
+use super::protocol::{check_moment, ArtworkChannelConfig, ArtworkStreamConfig};
+use crate::plugin::Cover;
 use anyhow::{bail, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
-use tracing::warn;
 
 /// Binary message type for artwork channel 0 (channels 0..=3 use 8..=11).
 pub const BIN_TYPE_ARTWORK_CH0: u8 = 8;
@@ -24,72 +22,8 @@ pub const ARTWORK_FLAG_RESERVED_MASK: u8 = 0xFC;
 /// Maximum binary artwork message size per spec (fits in one Noise message).
 pub const MAX_ARTWORK_MSG_LEN: usize = 65_519;
 
-/// Maximum total image size we buffer in memory (512 KiB).
-pub const MAX_ARTWORK_IMAGE_BYTES: u32 = 512 * 1024;
-
-#[derive(Clone)]
-struct CachedArtwork {
-    content_type: &'static str,
-    bytes: Vec<u8>,
-}
-
-static ARTWORK_CACHE: OnceLock<RwLock<Option<CachedArtwork>>> = OnceLock::new();
-static ARTWORK_GEN: AtomicU64 = AtomicU64::new(1);
-
-fn cache_lock() -> &'static RwLock<Option<CachedArtwork>> {
-    ARTWORK_CACHE.get_or_init(|| RwLock::new(None))
-}
-
-/// Return the currently cached artwork image and strict MIME type, if any.
-pub fn cached_artwork() -> Option<(&'static str, Vec<u8>)> {
-    let guard = cache_lock().read().ok()?;
-    let entry = guard.as_ref()?;
-    Some((entry.content_type, entry.bytes.clone()))
-}
-
-/// Store a validated artwork image in memory and return its cache-busted local URL.
-pub fn set_cached_artwork(content_type: &'static str, bytes: Vec<u8>) -> String {
-    if let Ok(mut guard) = cache_lock().write() {
-        *guard = Some(CachedArtwork {
-            content_type,
-            bytes,
-        });
-    }
-    let gen = ARTWORK_GEN.fetch_add(1, Ordering::Relaxed);
-    format!("/api/sendspin/artwork?v={gen}")
-}
-
-/// Clear the in-memory artwork cache.
-pub fn clear_cached_artwork() {
-    if let Ok(mut guard) = cache_lock().write() {
-        *guard = None;
-    }
-}
-
-/// Strictly detect JPEG or PNG from magic bytes. Returns `None` for any other content.
-pub fn sniff_artwork_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']) {
-        Some("image/png")
-    } else {
-        None
-    }
-}
-
-/// Action returned when stream lifecycle messages change artwork state.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ArtworkAction {
-    None,
-    Clear,
-}
-
-/// Promotion update ready to publish to the cache / dashboard status.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ArtworkUpdate {
-    Image(&'static str, Vec<u8>),
-    Clear,
-}
+/// Maximum total image size we buffer in memory.
+pub const MAX_ARTWORK_IMAGE_BYTES: u32 = Cover::LARGEST as u32;
 
 struct InFlightTransfer {
     channel: u8,
@@ -100,9 +34,20 @@ struct InFlightTransfer {
     discard: bool,
 }
 
-struct PendingArtwork {
+/// What to show from a certain moment on.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingArtwork {
+    /// 0 means at once.
     timestamp_us: i64,
-    image: Option<(&'static str, Vec<u8>)>,
+    /// `None` clears it.
+    pub image: Option<Cover>,
+}
+
+impl PendingArtwork {
+    const CLEAR: PendingArtwork = PendingArtwork {
+        timestamp_us: 0,
+        image: None,
+    };
 }
 
 /// Per-connection state machine for Sendspin `artwork@v1` transfers.
@@ -111,13 +56,6 @@ pub struct ArtworkReceiver {
     channel0_config: Option<ArtworkChannelConfig>,
     in_flight: Option<InFlightTransfer>,
     pending_ch0: Option<PendingArtwork>,
-    current_ch0: Option<(&'static str, Vec<u8>)>,
-}
-
-impl Default for ArtworkReceiver {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl ArtworkReceiver {
@@ -127,16 +65,11 @@ impl ArtworkReceiver {
             channel0_config: None,
             in_flight: None,
             pending_ch0: None,
-            current_ch0: None,
         }
     }
 
-    pub fn is_stream_active(&self) -> bool {
-        self.stream_active
-    }
-
-    /// Process `stream/start.artwork`.
-    pub fn on_stream_start(&mut self, cfg: &ArtworkStreamConfig) -> ArtworkAction {
+    /// Process `stream/start.artwork`. A channel without artwork shows none from then on.
+    pub fn on_stream_start(&mut self, cfg: &ArtworkStreamConfig) {
         self.stream_active = true;
         let next_ch0 = cfg.channels.first().cloned();
         let ch0_disabled = next_ch0
@@ -146,46 +79,29 @@ impl ArtworkReceiver {
         let ch0_changed = next_ch0 != self.channel0_config;
 
         if ch0_disabled {
-            if self.in_flight.as_ref().is_some_and(|t| t.channel == 0) {
-                self.in_flight = None;
-            }
+            self.pending_ch0 = Some(PendingArtwork::CLEAR);
+        } else if ch0_changed {
             self.pending_ch0 = None;
-            self.current_ch0 = None;
-            self.channel0_config = next_ch0;
-            return ArtworkAction::Clear;
         }
-
-        if ch0_changed {
-            if self.in_flight.as_ref().is_some_and(|t| t.channel == 0) {
-                self.in_flight = None;
-            }
-            self.pending_ch0 = None;
+        if (ch0_disabled || ch0_changed) && self.in_flight.as_ref().is_some_and(|t| t.channel == 0)
+        {
+            self.in_flight = None;
         }
         self.channel0_config = next_ch0;
-        ArtworkAction::None
     }
 
-    /// Process `stream/end` targeting the `artwork` role.
-    pub fn on_stream_end(&mut self) -> ArtworkAction {
-        self.stream_active = false;
-        self.in_flight = None;
-        self.pending_ch0 = None;
-        self.current_ch0 = None;
-        self.channel0_config = None;
-        ArtworkAction::Clear
-    }
-
-    /// Process removal of the `artwork@v1` role in `server/activate`.
-    pub fn on_role_deactivated(&mut self) -> ArtworkAction {
-        self.on_stream_end()
+    /// Process `stream/end` targeting the `artwork` role, or its removal in `server/activate`.
+    pub fn on_stream_end(&mut self) {
+        *self = Self::new();
+        self.pending_ch0 = Some(PendingArtwork::CLEAR);
     }
 
     /// Handle a decrypted binary artwork message (types `8..=11`).
     ///
-    /// Returns `Ok(true)` if a pending channel 0 update (image or clear) became ready
-    /// to check for promotion via [`Self::poll_promote`]. Returns `Err` on spec-defined
-    /// protocol errors that require closing the connection.
-    pub fn on_binary_message(&mut self, buf: &[u8], unavailable: bool) -> Result<bool> {
+    /// An update of channel 0 (image or clear) that is complete waits for
+    /// [`Self::poll_promote`]. Returns `Err` on spec-defined protocol errors that require
+    /// closing the connection.
+    pub fn on_binary_message(&mut self, buf: &[u8], unavailable: bool) -> Result<()> {
         if !self.stream_active {
             bail!("artwork binary message received outside active artwork stream");
         }
@@ -199,11 +115,7 @@ impl ArtworkReceiver {
                 MAX_ARTWORK_MSG_LEN
             );
         }
-        let msg_type = buf[0];
-        if !(BIN_TYPE_ARTWORK_CH0..=BIN_TYPE_ARTWORK_CH3).contains(&msg_type) {
-            bail!("invalid artwork binary message type {msg_type}");
-        }
-        let ch = msg_type - BIN_TYPE_ARTWORK_CH0;
+        let ch = buf[0] - BIN_TYPE_ARTWORK_CH0;
         let flags = buf[1];
         if flags & ARTWORK_FLAG_RESERVED_MASK != 0 {
             bail!("artwork message has nonzero reserved flag bits: 0x{flags:02x}");
@@ -224,7 +136,7 @@ impl ArtworkReceiver {
             if ch == 0 {
                 self.pending_ch0 = None;
             }
-            return Ok(false);
+            return Ok(());
         }
 
         if is_announce {
@@ -237,7 +149,7 @@ impl ArtworkReceiver {
             if self.in_flight.is_some() {
                 bail!("artwork announce received while another transfer is in flight");
             }
-            let timestamp_us = i64::from_be_bytes(buf[2..10].try_into().unwrap());
+            let timestamp_us = check_moment(i64::from_be_bytes(buf[2..10].try_into().unwrap()))?;
             let total_size = u32::from_be_bytes(buf[10..14].try_into().unwrap());
             if ch == 0 {
                 self.pending_ch0 = None;
@@ -248,16 +160,10 @@ impl ArtworkReceiver {
                         timestamp_us,
                         image: None,
                     });
-                    return Ok(true);
                 }
-                return Ok(false);
+                return Ok(());
             }
             let discard = unavailable || ch != 0 || total_size > MAX_ARTWORK_IMAGE_BYTES;
-            if ch == 0 && total_size > MAX_ARTWORK_IMAGE_BYTES {
-                warn!(
-                    "Sendspin artwork: discarding oversized image ({total_size} bytes > {MAX_ARTWORK_IMAGE_BYTES})"
-                );
-            }
             let buf = if discard {
                 Vec::new()
             } else {
@@ -271,7 +177,7 @@ impl ArtworkReceiver {
                 buf,
                 discard,
             });
-            return Ok(false);
+            return Ok(());
         }
 
         // Part message (flags == 0x00)
@@ -302,43 +208,22 @@ impl ArtworkReceiver {
 
         if transfer.received == transfer.total_size {
             let done = self.in_flight.take().unwrap();
-            if !done.discard && done.channel == 0 {
-                match sniff_artwork_mime(&done.buf) {
-                    Some(mime) => {
-                        self.pending_ch0 = Some(PendingArtwork {
-                            timestamp_us: done.timestamp_us,
-                            image: Some((mime, done.buf)),
-                        });
-                        return Ok(true);
-                    }
-                    None => {
-                        warn!("Sendspin artwork: discarding payload with unrecognized image magic bytes");
-                    }
-                }
+            // Whatever isn't a picture, or was discarded, leaves the one that is there.
+            if let Some(cover) = Cover::new(done.buf) {
+                self.pending_ch0 = Some(PendingArtwork {
+                    timestamp_us: done.timestamp_us,
+                    image: Some(cover),
+                });
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Promote pending channel 0 artwork once its server display timestamp has been reached.
-    pub fn poll_promote(&mut self, server_now_us: Option<i64>) -> Option<ArtworkUpdate> {
-        let ready = self.pending_ch0.as_ref().is_some_and(|p| {
-            p.timestamp_us <= 0 || server_now_us.is_some_and(|now| now >= p.timestamp_us)
-        });
-        if !ready {
-            return None;
-        }
-        let pending = self.pending_ch0.take().unwrap();
-        match pending.image {
-            Some((mime, bytes)) => {
-                self.current_ch0 = Some((mime, bytes.clone()));
-                Some(ArtworkUpdate::Image(mime, bytes))
-            }
-            None => {
-                self.current_ch0 = None;
-                Some(ArtworkUpdate::Clear)
-            }
-        }
+    pub fn poll_promote(&mut self, server_now_us: Option<i64>) -> Option<PendingArtwork> {
+        self.pending_ch0.take_if(|p| {
+            p.timestamp_us == 0 || server_now_us.is_some_and(|now| now >= p.timestamp_us)
+        })
     }
 }
 
@@ -374,6 +259,11 @@ mod tests {
         msg
     }
 
+    /// What there is to show now, if that is something new.
+    fn shown(rx: &mut ArtworkReceiver, now: Option<i64>) -> Option<Option<Cover>> {
+        rx.poll_promote(now).map(|due| due.image)
+    }
+
     fn cancel(ch: u8) -> Vec<u8> {
         vec![BIN_TYPE_ARTWORK_CH0 + ch, ARTWORK_FLAG_CANCEL]
     }
@@ -381,35 +271,25 @@ mod tests {
     #[test]
     fn assembles_multipart_jpeg_and_png() {
         let mut rx = ArtworkReceiver::new();
-        assert_eq!(
-            rx.on_stream_start(&stream_cfg("album")),
-            ArtworkAction::None
-        );
+        rx.on_stream_start(&stream_cfg("album"));
+        assert_eq!(rx.poll_promote(None), None);
 
         let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46];
-        assert!(!rx
-            .on_binary_message(&announce(0, 1000, jpeg.len() as u32), false)
-            .unwrap());
-        assert!(!rx.on_binary_message(&part(0, &jpeg[..4]), false).unwrap());
-        assert!(rx.on_binary_message(&part(0, &jpeg[4..]), false).unwrap());
+        rx.on_binary_message(&announce(0, 1000, jpeg.len() as u32), false)
+            .unwrap();
+        rx.on_binary_message(&part(0, &jpeg[..4]), false).unwrap();
+        rx.on_binary_message(&part(0, &jpeg[4..]), false).unwrap();
 
         assert_eq!(rx.poll_promote(Some(999)), None);
-        assert_eq!(
-            rx.poll_promote(Some(1000)),
-            Some(ArtworkUpdate::Image("image/jpeg", jpeg.to_vec()))
-        );
+        assert_eq!(shown(&mut rx, Some(1000)), Some(Cover::new(jpeg.to_vec())));
 
         let png = [
             0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0x00, 0x01,
         ];
-        assert!(!rx
-            .on_binary_message(&announce(0, 0, png.len() as u32), false)
-            .unwrap());
-        assert!(rx.on_binary_message(&part(0, &png), false).unwrap());
-        assert_eq!(
-            rx.poll_promote(None),
-            Some(ArtworkUpdate::Image("image/png", png.to_vec()))
-        );
+        rx.on_binary_message(&announce(0, 0, png.len() as u32), false)
+            .unwrap();
+        rx.on_binary_message(&part(0, &png), false).unwrap();
+        assert_eq!(shown(&mut rx, None), Some(Cover::new(png.to_vec())));
     }
 
     #[test]
@@ -420,7 +300,7 @@ mod tests {
         let html = b"<html><script>alert(1)</script></html>";
         rx.on_binary_message(&announce(0, 0, html.len() as u32), false)
             .unwrap();
-        assert!(!rx.on_binary_message(&part(0, html), false).unwrap());
+        rx.on_binary_message(&part(0, html), false).unwrap();
         assert_eq!(rx.poll_promote(Some(100)), None);
     }
 
@@ -433,22 +313,17 @@ mod tests {
         rx.on_binary_message(&announce(0, 100, jpeg.len() as u32), false)
             .unwrap();
         rx.on_binary_message(&part(0, &jpeg), false).unwrap();
-        assert_eq!(
-            rx.poll_promote(Some(100)),
-            Some(ArtworkUpdate::Image("image/jpeg", jpeg.to_vec()))
-        );
+        assert_eq!(shown(&mut rx, Some(100)), Some(Cover::new(jpeg.to_vec())));
 
         // Schedule a future clear, then cancel it; current image stays intact.
-        assert!(rx.on_binary_message(&announce(0, 500, 0), false).unwrap());
-        assert!(!rx.on_binary_message(&cancel(0), false).unwrap());
+        rx.on_binary_message(&announce(0, 500, 0), false).unwrap();
+        rx.on_binary_message(&cancel(0), false).unwrap();
         assert_eq!(rx.poll_promote(Some(600)), None);
-        assert!(rx.current_ch0.is_some());
 
         // Now deliver a scheduled clear and let it promote.
-        assert!(rx.on_binary_message(&announce(0, 700, 0), false).unwrap());
+        rx.on_binary_message(&announce(0, 700, 0), false).unwrap();
         assert_eq!(rx.poll_promote(Some(699)), None);
-        assert_eq!(rx.poll_promote(Some(700)), Some(ArtworkUpdate::Clear));
-        assert!(rx.current_ch0.is_none());
+        assert_eq!(shown(&mut rx, Some(700)), Some(None));
     }
 
     #[test]
@@ -464,14 +339,14 @@ mod tests {
         while remaining > 0 {
             let take = remaining.min(60_000);
             let chunk = vec![0xFFu8; take];
-            assert!(!rx.on_binary_message(&part(0, &chunk), false).unwrap());
+            rx.on_binary_message(&part(0, &chunk), false).unwrap();
             remaining -= take;
         }
         // Subsequent announce succeeds because transfer finished cleanly.
         let jpeg = [0xFF, 0xD8, 0xFF, 0x02];
         rx.on_binary_message(&announce(0, 0, jpeg.len() as u32), true)
             .unwrap();
-        assert!(!rx.on_binary_message(&part(0, &jpeg), true).unwrap());
+        rx.on_binary_message(&part(0, &jpeg), true).unwrap();
         assert_eq!(rx.poll_promote(Some(100)), None);
     }
 
@@ -501,6 +376,7 @@ mod tests {
         assert!(rx
             .on_binary_message(&vec![0u8; MAX_ARTWORK_MSG_LEN + 1], false)
             .is_err());
+        assert!(rx.on_binary_message(&announce(0, -1, 4), false).is_err());
 
         // Announce while in flight, wrong channel part, overflow part
         rx.on_binary_message(&announce(0, 0, 4), false).unwrap();
@@ -521,19 +397,16 @@ mod tests {
         rx.on_binary_message(&part(0, &jpeg), false).unwrap();
         assert!(rx.poll_promote(None).is_some());
 
-        assert_eq!(
-            rx.on_stream_start(&stream_cfg("none")),
-            ArtworkAction::Clear
-        );
-        assert!(rx.current_ch0.is_none());
+        rx.on_stream_start(&stream_cfg("none"));
+        assert_eq!(shown(&mut rx, None), Some(None));
 
         rx.on_stream_start(&stream_cfg("album"));
         rx.on_binary_message(&announce(0, 100, jpeg.len() as u32), false)
             .unwrap();
         rx.on_binary_message(&part(0, &jpeg), false).unwrap();
-        assert_eq!(rx.on_stream_end(), ArtworkAction::Clear);
-        assert!(!rx.is_stream_active());
-        assert!(rx.current_ch0.is_none());
-        assert!(rx.pending_ch0.is_none());
+        rx.on_stream_end();
+        assert_eq!(shown(&mut rx, None), Some(None));
+        assert_eq!(rx.poll_promote(Some(200)), None);
+        assert!(rx.on_binary_message(&part(0, &jpeg), false).is_err());
     }
 }

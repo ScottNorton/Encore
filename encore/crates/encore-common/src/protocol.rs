@@ -805,6 +805,7 @@ impl EncoreConfig {
             // Changed one by one on the Services page, not with the rest.
             spotify: existing.spotify.clone(),
             bluetooth: existing.bluetooth.clone(),
+            sendspin: existing.sendspin.clone(),
             homeassistant: HomeAssistantConfig {
                 enabled: self.homeassistant_enabled,
                 mqtt_host: self.mqtt_host.clone(),
@@ -1451,6 +1452,7 @@ mod tests {
                 ..Default::default()
             },
             sense: crate::config::SenseConfig::default(),
+            sendspin: Default::default(),
         };
 
         let proto = EncoreConfig::from_file(&file_cfg);

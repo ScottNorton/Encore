@@ -85,9 +85,9 @@ pub struct Room {
     pub desk: Arc<Desk>,
     dashboard: broadcast::Receiver<String>,
     group: mpsc::Receiver<GroupCmd>,
-    following: watch::Sender<bool>,
-    _volume: watch::Sender<u8>,
-    _file: Scratch,
+    pub following: watch::Sender<bool>,
+    pub volume: watch::Sender<u8>,
+    pub file: Scratch,
 }
 
 static SPOKEN: AtomicBool = AtomicBool::new(false);
@@ -103,9 +103,12 @@ impl Room {
         let (group_tx, group) = mpsc::channel(64);
         let (following, following_rx) = watch::channel(false);
         let (volume, level) = watch::channel(30);
+        let change = volume.clone();
         let volume_rx = Volume {
             level,
-            here: Arc::new(|_| {}),
+            here: Arc::new(move |level| {
+                change.send_replace(level);
+            }),
             elsewhere: Arc::new(|_| {}),
         };
         let settings = file.0.clone();
@@ -121,8 +124,8 @@ impl Room {
             dashboard,
             group,
             following,
-            _volume: volume,
-            _file: file,
+            volume,
+            file,
         }
     }
 

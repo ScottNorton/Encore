@@ -3,228 +3,187 @@
 //! Decodes little-endian signed 16-bit and 24-bit PCM chunks (mono or stereo)
 //! into 32-bit stereo interleaved samples and schedules them into Encore's
 //! lock-free 48 kHz [`MixerSlot`] using the Sendspin [`TimeFilter`]:
-//! - Bit-exact zero-resampling passthrough at 48 kHz when within ±250 µs of target.
-//! - Smooth, inaudible ASRC drift trim via [`AdaptiveResampler`] (capped at ±4000 ppm,
-//!   within spec §14.1's ±0.5% bound) for clock drift or 44.1 kHz sources.
-//! - One-shot snap on startup or large discontinuities (> 25 ms).
+//! - The slot knows when a sample is heard, so the first one is heard exactly in time.
+//! - At 48 kHz, sound is passed on as it is, until it is off by more than half a millisecond.
+//! - Smooth, inaudible ASRC trim via [`AdaptiveResampler`] (capped at ±4000 ppm, within spec
+//!   §14.1's ±0.5% bound) brings it back into place. 44.1 kHz sources always go through it.
+//! - One-shot snap to the right moment on startup, wherever the timestamps leave a gap, after
+//!   the slot has run dry, or if it is off by more than 25 ms.
 //! - Independent `muted` state that advances the schedule silently so unmuting
 //!   stays phase-locked to the group.
 
-use super::clock::TimeFilter;
-use super::protocol::{AudioChunk, AudioFormatSpec, PlayerStreamConfig};
-use crate::audio::mixer::MixerSlot;
+use super::clock::{MonotonicClock, TimeFilter};
+use super::protocol::{AudioChunk, AudioFormat};
+use crate::audio::mixer::{MixerSlot, PERIOD_TIME, TO_THE_EAR};
 use crate::audio::resample::AdaptiveResampler;
+use crate::audio::{MIXER_RATE, PERIOD_FRAMES};
+use anyhow::{ensure, Result};
+use encore_common::config::SendspinConfig;
 use std::collections::VecDeque;
-use tracing::{debug, warn};
+use std::time::Instant;
 
-/// Encore's native ALSA mixer output rate (Hz).
-pub const MIXER_RATE: u32 = 48_000;
+/// How much is kept inside `MixerSlot`. The next tick may come late, and so may the mixer, which
+/// then takes what it has missed all at once.
+const PREFILL_US: i64 = 100_000;
 
-/// Stereo interleaved i32 samples per millisecond at 48 kHz.
-const SAMPLES_PER_MS: usize = (MIXER_RATE as usize * 2) / 1000; // 96
+/// The most that goes into the slot at once. Every piece may be trimmed by a different amount.
+const PIECE_US: i64 = 20_000;
 
-/// Approximate hardware + ALSA ring latency after `MixerSlot` (4096 frames @ 48 kHz ≈ 85.3 ms).
-pub const HW_LATENCY_US: i64 = 85_000;
-
-/// Target pre-fill kept inside `MixerSlot` so the 5.33 ms ALSA mixer thread never underruns.
-const PREFILL_US: i64 = 35_000;
-
-/// Upper bound on `MixerSlot` pre-fill during pacing to keep `stream/clear` responsive.
-const MAX_SLOT_FILL_US: i64 = 60_000;
-
-/// Deadband around target playout time (µs): zero correction, bit-exact at 48 kHz.
-const SOFT_DEADBAND_US: i64 = 250;
+/// How far the sound may get off before it is trimmed (µs). The spec allows twice as much.
+const TOLERANCE_US: i64 = 500;
 
 /// Error threshold (µs) above which we snap in one shot instead of soft-correcting.
 const HARD_SNAP_US: i64 = 25_000;
 
-/// Maximum continuous ASRC speed correction (ppm). Spec §14.1 caps at ±5000 ppm (±0.5%).
-const MAX_CORRECTION_PPM: f64 = 4_000.0;
+/// About one frame. Whatever begins anew gets this close to its place.
+const IN_PLACE_US: i64 = 25;
+
+/// Chunks with less than that between them belong together (µs). A server may round its
+/// timestamps.
+const SEAMLESS_US: i64 = 1_000;
+
+/// Slowest and fastest ASRC speed correction (ppm). Spec §14.1 caps at ±5000 ppm (±0.5%).
+const CORRECTION_PPM: (f64, f64) = (1_000.0, 4_000.0);
 
 /// Advertised player `buffer_capacity` in bytes (512 KiB ≈ 1.8 s @ 48 kHz/24-bit stereo).
 pub const BUFFER_CAPACITY_BYTES: u32 = 524_288;
 
-/// Advertised startup lead time hint (ms): covers AudioSubsystem wake + ALSA fill.
-pub const REQUIRED_LEAD_TIME_MS: u32 = 150;
+/// Advertised startup lead time hint (ms). It has to cover everything that is still heard after
+/// a `stream/clear` from a certain moment on.
+pub const REQUIRED_LEAD_TIME_MS: u32 = 220;
+const _: () =
+    assert!(REQUIRED_LEAD_TIME_MS as i64 * 1_000 > SLOT_TO_EAR_US + PREFILL_US + PIECE_US);
 
-/// Advertised minimum steady-state buffer duration (ms) for Wi-Fi jitter absorption.
-pub const MIN_BUFFER_MS: u32 = 100;
+/// Advertised minimum steady-state buffer duration (ms): the way through the sound card, and
+/// about as long as the Wi-Fi sometimes keeps everything back.
+pub const MIN_BUFFER_MS: u32 = 250;
+/// From the slot to the ear, if the mixer has just been there.
+const SLOT_TO_EAR_US: i64 = (TO_THE_EAR.as_micros() + PERIOD_TIME.as_micros()) as i64;
 
-/// Hard safety cap on queued decoded samples in memory (~4 seconds of stereo i32).
-const MAX_QUEUED_FRAMES: usize = (MIXER_RATE as usize) * 4;
+/// Hard safety cap on queued frames in memory, 8 bytes each. A frame takes at least two bytes
+/// on its way here, so only a server that sends more than it may gets there.
+const MAX_QUEUED_FRAMES: usize = BUFFER_CAPACITY_BYTES as usize / 2;
+/// The same for chunks. A full buffer has about 70 of them, and some of the work is for each one.
+const MAX_QUEUED_CHUNKS: usize = 4_096;
 
 /// Supported V1 PCM formats in priority order (first = preferred).
 ///
 /// Native 48 kHz stereo PCM is listed first so Music Assistant sends audio at
 /// Encore's native mixer rate with zero resampling and zero codec CPU load.
-/// 44.1 kHz and mono 16-bit formats are included for full spec §12.1 compliance.
-pub fn supported_pcm_formats() -> Vec<AudioFormatSpec> {
-    vec![
-        AudioFormatSpec {
-            codec: "pcm".into(),
-            channels: 2,
-            sample_rate: 48_000,
-            bit_depth: 24,
-        },
-        AudioFormatSpec {
-            codec: "pcm".into(),
-            channels: 2,
-            sample_rate: 48_000,
-            bit_depth: 16,
-        },
-        AudioFormatSpec {
-            codec: "pcm".into(),
-            channels: 2,
-            sample_rate: 44_100,
-            bit_depth: 24,
-        },
-        AudioFormatSpec {
-            codec: "pcm".into(),
-            channels: 2,
-            sample_rate: 44_100,
-            bit_depth: 16,
-        },
-        AudioFormatSpec {
-            codec: "pcm".into(),
-            channels: 1,
-            sample_rate: 48_000,
-            bit_depth: 16,
-        },
-        AudioFormatSpec {
-            codec: "pcm".into(),
-            channels: 1,
-            sample_rate: 44_100,
-            bit_depth: 16,
-        },
-    ]
-}
-
-/// Return true only when `cfg` matches an entry in [`supported_pcm_formats()`].
-pub fn is_supported_pcm_format(cfg: &PlayerStreamConfig) -> bool {
-    supported_pcm_formats().iter().any(|spec| {
-        spec.codec == cfg.codec
-            && spec.sample_rate == cfg.sample_rate
-            && spec.channels == cfg.channels
-            && spec.bit_depth == cfg.bit_depth
-    })
-}
-
-/// Decode little-endian signed 16-bit or 24-bit PCM (mono or stereo) into
-/// stereo interleaved `i32` samples scaled to full 32-bit range.
-pub fn decode_pcm_to_stereo_i32(payload: &[u8], channels: u8, bit_depth: u8) -> Option<Vec<i32>> {
-    let bytes_per_sample: usize = match bit_depth {
-        16 => 2,
-        24 => 3,
-        _ => return None,
+/// 44.1 kHz and mono 16-bit formats are for servers that have nothing else.
+pub fn supported_formats() -> Vec<AudioFormat> {
+    let pcm = |(sample_rate, channels, bit_depth)| AudioFormat {
+        codec: "pcm".into(),
+        sample_rate,
+        channels,
+        bit_depth,
     };
-    if channels != 1 && channels != 2 {
-        return None;
-    }
-    let frame_bytes = bytes_per_sample * (channels as usize);
-    let frames = payload.len() / frame_bytes;
-    if frames == 0 {
-        return Some(Vec::new());
-    }
-
-    let mut out = Vec::with_capacity(frames * 2);
-    match (bit_depth, channels) {
-        (16, 2) => {
-            for chunk in payload.chunks_exact(4) {
-                let l = (i16::from_le_bytes([chunk[0], chunk[1]]) as i32) << 16;
-                let r = (i16::from_le_bytes([chunk[2], chunk[3]]) as i32) << 16;
-                out.push(l);
-                out.push(r);
-            }
-        }
-        (16, 1) => {
-            for chunk in payload.chunks_exact(2) {
-                let s = (i16::from_le_bytes([chunk[0], chunk[1]]) as i32) << 16;
-                out.push(s);
-                out.push(s);
-            }
-        }
-        (24, 2) => {
-            for chunk in payload.chunks_exact(6) {
-                // 3-byte LE signed 24-bit left-aligned into i32 (exact sign extension).
-                let l = i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]);
-                let r = i32::from_le_bytes([0, chunk[3], chunk[4], chunk[5]]);
-                out.push(l);
-                out.push(r);
-            }
-        }
-        (24, 1) => {
-            for chunk in payload.chunks_exact(3) {
-                let s = i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]);
-                out.push(s);
-                out.push(s);
-            }
-        }
-        _ => return None,
-    }
-    Some(out)
+    [
+        (48_000, 2, 24),
+        (48_000, 2, 16),
+        (44_100, 2, 24),
+        (44_100, 2, 16),
+        (48_000, 1, 16),
+        (44_100, 1, 16),
+    ]
+    .map(pcm)
+    .into()
 }
 
-#[derive(Debug, Clone)]
+/// Decode little-endian signed PCM in one of the [`supported_formats()`] into stereo
+/// interleaved `i32` samples scaled to full 32-bit range.
+pub fn decode_pcm_to_stereo_i32(payload: &[u8], format: &AudioFormat) -> Vec<i32> {
+    let of_16_bit = |b: &[u8]| (i16::from_le_bytes([b[0], b[1]]) as i32) << 16;
+    match (format.bit_depth, format.channels) {
+        // 3-byte LE signed 24-bit left-aligned into i32 (exact sign extension).
+        (24, _) => payload
+            .chunks_exact(6)
+            .flat_map(|f| {
+                [
+                    i32::from_le_bytes([0, f[0], f[1], f[2]]),
+                    i32::from_le_bytes([0, f[3], f[4], f[5]]),
+                ]
+            })
+            .collect(),
+        (_, 1) => payload
+            .chunks_exact(2)
+            .flat_map(|f| [of_16_bit(f); 2])
+            .collect(),
+        _ => payload
+            .chunks_exact(4)
+            .flat_map(|f| [of_16_bit(&f[..2]), of_16_bit(&f[2..])])
+            .collect(),
+    }
+}
+
 struct QueuedChunk {
     server_ts_us: i64,
     sample_rate: u32,
+    /// Stereo interleaved.
     samples: Vec<i32>,
+    /// How many frames of it are through.
     frame_offset: usize,
 }
 
 impl QueuedChunk {
-    fn total_frames(&self) -> usize {
-        self.samples.len() / 2
-    }
-
     fn remaining_frames(&self) -> usize {
-        self.total_frames().saturating_sub(self.frame_offset)
+        self.samples.len() / 2 - self.frame_offset
     }
 
     fn current_server_ts_us(&self) -> i64 {
-        let offset_us = (self.frame_offset as i64 * 1_000_000) / self.sample_rate as i64;
-        self.server_ts_us + offset_us
+        self.server_ts_us + duration_us(self.frame_offset, self.sample_rate)
     }
+}
 
-    fn remaining_duration_us(&self) -> i64 {
-        (self.remaining_frames() as i64 * 1_000_000) / self.sample_rate as i64
-    }
+fn duration_us(frames: usize, rate: u32) -> i64 {
+    frames as i64 * 1_000_000 / i64::from(rate)
+}
+
+/// The frames that fit into this time. Servers can send any timestamp, so it may be endless.
+fn frames_in(us: i64, rate: u32) -> usize {
+    let frames = us.saturating_mul(i64::from(rate)) / 1_000_000;
+    usize::try_from(frames).unwrap_or(usize::MAX)
 }
 
 /// Synchronized PCM playout engine feeding a [`MixerSlot`].
 pub struct PlayoutEngine {
     queue: VecDeque<QueuedChunk>,
     queued_frames: usize,
-    active_format: Option<PlayerStreamConfig>,
-    stream_active: bool,
-    ending: bool,
-    started: bool,
+    /// While there is a stream.
+    active_format: Option<AudioFormat>,
+    /// The server's time at the end of what is in the slot. `None` if the next chunk has to be
+    /// put in its place in any case.
+    reached_us: Option<i64>,
     muted: bool,
     output_delay_ms: u32,
-    resampler: AdaptiveResampler,
-    resampler_rate: u32,
+    /// For sound at this rate. `None` if the next frame doesn't follow on from one that went
+    /// through it, so that it isn't blended with an old one.
+    resampler: Option<(u32, AdaptiveResampler)>,
+    /// What goes into the slot next.
     scratch: Vec<i32>,
 }
 
 impl PlayoutEngine {
-    pub fn new(output_delay_ms: u32) -> Self {
+    pub fn new(output_delay_ms: u32, muted: bool) -> Self {
         Self {
             queue: VecDeque::new(),
             queued_frames: 0,
             active_format: None,
-            stream_active: false,
-            ending: false,
-            started: false,
-            muted: false,
-            output_delay_ms: output_delay_ms.min(5000),
-            resampler: AdaptiveResampler::new(MIXER_RATE, MIXER_RATE),
-            resampler_rate: MIXER_RATE,
+            reached_us: None,
+            muted,
+            output_delay_ms: output_delay_ms.min(SendspinConfig::MOST_DELAY_MS),
+            resampler: None,
             scratch: Vec::with_capacity(4096),
         }
     }
 
     pub fn is_active(&self) -> bool {
-        self.stream_active
+        self.active_format.is_some()
+    }
+
+    /// How the sound comes, while there is any.
+    pub fn format(&self) -> Option<&AudioFormat> {
+        self.active_format.as_ref()
     }
 
     pub fn is_muted(&self) -> bool {
@@ -239,68 +198,44 @@ impl PlayoutEngine {
         self.output_delay_ms
     }
 
+    /// Takes effect at once, so that people hear what they do.
     pub fn set_output_delay_ms(&mut self, delay_ms: u32) {
-        self.output_delay_ms = delay_ms.min(5000);
+        let delay_ms = delay_ms.min(SendspinConfig::MOST_DELAY_MS);
+        if self.output_delay_ms != delay_ms {
+            self.output_delay_ms = delay_ms;
+            self.reached_us = None;
+        }
     }
 
     /// Handle `stream/start` player configuration (spec §12.4).
     ///
-    /// Rejects any format not in [`supported_pcm_formats()`], clearing active stream state.
-    /// If a stream is already active, keeps queued chunks in their previous format
-    /// and applies the new format to subsequent chunks (seamless mid-stream switch).
-    pub fn on_stream_start(&mut self, cfg: PlayerStreamConfig) {
-        if !is_supported_pcm_format(&cfg) {
-            warn!(
-                "Sendspin: rejecting unsupported stream format codec={} rate={} ch={} bit={}",
-                cfg.codec, cfg.sample_rate, cfg.channels, cfg.bit_depth
-            );
-            self.active_format = None;
-            self.stream_active = false;
-            self.ending = false;
-            self.started = false;
-            self.queue.clear();
-            self.queued_frames = 0;
-            return;
-        }
-        let was_active = self.stream_active && !self.ending;
-        self.active_format = Some(cfg);
-        self.stream_active = true;
-        self.ending = false;
-        if !was_active {
-            self.started = false;
-        }
+    /// A format not in [`supported_formats()`] is a protocol error. If a stream is already
+    /// active, keeps queued chunks in their previous format and applies the new format to
+    /// subsequent chunks (seamless mid-stream switch).
+    pub fn on_stream_start(&mut self, format: AudioFormat) -> Result<()> {
+        ensure!(
+            supported_formats().contains(&format),
+            "its sound comes in a format that it wasn't offered: {format:?}"
+        );
+        self.active_format = Some(format);
+        Ok(())
     }
 
     /// Decode and enqueue a binary audio chunk (message type 4).
     pub fn on_audio_chunk(&mut self, chunk: AudioChunk<'_>) {
-        if !self.stream_active || self.ending {
-            return;
-        }
-        let Some(ref cfg) = self.active_format else {
-            return;
+        let Some(format) = &self.active_format else {
+            return; // there is no stream
         };
-        if !is_supported_pcm_format(cfg) {
-            warn!(
-                "Sendspin: unsupported stream format codec={} rate={} ch={} bit={}",
-                cfg.codec, cfg.sample_rate, cfg.channels, cfg.bit_depth
-            );
-            return;
-        }
-        let Some(samples) = decode_pcm_to_stereo_i32(chunk.payload, cfg.channels, cfg.bit_depth)
-        else {
-            warn!(
-                "Sendspin: unsupported PCM layout {}ch/{}bit",
-                cfg.channels, cfg.bit_depth
-            );
-            return;
-        };
+        let samples = decode_pcm_to_stereo_i32(chunk.payload, format);
         let frames = samples.len() / 2;
         if frames == 0 {
             return;
         }
 
         // Enforce memory cap by evicting oldest frames if a misbehaving server over-sends.
-        while self.queued_frames + frames > MAX_QUEUED_FRAMES {
+        while self.queued_frames + frames > MAX_QUEUED_FRAMES
+            || self.queue.len() >= MAX_QUEUED_CHUNKS
+        {
             if let Some(old) = self.queue.pop_front() {
                 self.queued_frames = self.queued_frames.saturating_sub(old.remaining_frames());
             } else {
@@ -311,7 +246,7 @@ impl PlayoutEngine {
         self.queued_frames += frames;
         self.queue.push_back(QueuedChunk {
             server_ts_us: chunk.timestamp_us,
-            sample_rate: cfg.sample_rate,
+            sample_rate: format.sample_rate,
             samples,
             frame_offset: 0,
         });
@@ -319,266 +254,171 @@ impl PlayoutEngine {
 
     /// Handle `stream/clear` (spec §12.5).
     ///
-    /// Without `from_timestamp`, discards all buffered audio and resets startup state.
-    /// With `from_timestamp`, keeps buffered audio strictly before `from_timestamp`
-    /// and discards everything at or after it.
+    /// Without `from_timestamp`, discards all buffered audio. With it, discards only the chunks
+    /// from there on. What is in the slot already is still heard, and as much is left out of
+    /// what comes instead.
     pub fn on_stream_clear(&mut self, from_timestamp_us: Option<i64>, slot: &MixerSlot) {
         match from_timestamp_us {
+            Some(cutoff) => self.queue.retain(|chunk| chunk.server_ts_us < cutoff),
             None => {
                 self.queue.clear();
-                self.queued_frames = 0;
-                self.started = false;
-                self.resampler = AdaptiveResampler::new(self.resampler_rate, MIXER_RATE);
                 slot.clear();
             }
-            Some(cutoff_ts) => {
-                let mut kept = VecDeque::new();
-                let mut kept_frames = 0usize;
-                for mut chunk in self.queue.drain(..) {
-                    let start_ts = chunk.current_server_ts_us();
-                    if start_ts >= cutoff_ts {
-                        continue;
-                    }
-                    let end_ts = start_ts + chunk.remaining_duration_us();
-                    if end_ts > cutoff_ts {
-                        let keep_us = cutoff_ts - start_ts;
-                        let keep_frames =
-                            ((keep_us * chunk.sample_rate as i64) / 1_000_000) as usize;
-                        let new_total =
-                            (chunk.frame_offset + keep_frames).min(chunk.total_frames());
-                        chunk.samples.truncate(new_total * 2);
-                    }
-                    let rem = chunk.remaining_frames();
-                    if rem > 0 {
-                        kept_frames += rem;
-                        kept.push_back(chunk);
-                    }
-                }
-                self.queue = kept;
-                self.queued_frames = kept_frames;
-            }
         }
+        self.queued_frames = self.queue.iter().map(QueuedChunk::remaining_frames).sum();
     }
 
-    /// Handle `stream/end`: allow remaining queued audio to finish playing, then deactivate.
-    pub fn on_stream_end(&mut self) {
-        if self.stream_active {
-            self.ending = true;
-        }
-    }
-
-    /// Stop output immediately and clear all buffers (role removal, disconnect, suspend).
-    pub fn stop_immediately(&mut self, slot: &MixerSlot) {
-        self.queue.clear();
-        self.queued_frames = 0;
-        self.stream_active = false;
-        self.ending = false;
-        self.started = false;
+    /// Stop output immediately and clear all buffers (`stream/end`, role removal, disconnect).
+    ///
+    /// Servers end a stream when someone pauses, and only after everything has been heard if
+    /// nobody does, so nothing in the buffers is worth playing.
+    pub fn stop(&mut self, slot: &MixerSlot) {
+        self.on_stream_clear(None, slot);
         self.active_format = None;
-        slot.clear();
         slot.set_active(false);
     }
 
     /// Periodic playout tick (~5 ms): pushes synchronized audio frames into `slot`.
-    pub fn tick(&mut self, now_us: i64, filter: &TimeFilter, slot: &MixerSlot) {
-        if !self.stream_active {
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        clock: &MonotonicClock,
+        filter: &TimeFilter,
+        slot: &MixerSlot,
+    ) {
+        // The mixer only takes whole periods.
+        const PERIOD: usize = PERIOD_FRAMES as usize * 2;
+        let left = slot.available();
+        if left < PERIOD {
+            self.reached_us = None; // It has come in vain, or is about to.
+        }
+        if self.queue.is_empty() {
+            if (1..PERIOD).contains(&left) {
+                slot.push(&[0; PERIOD][left..]);
+            }
             return;
         }
-
-        let mut slot_frames = slot.available() / 2;
-        let mut slot_us = (slot_frames as i64 * 1_000_000) / MIXER_RATE as i64;
-        if slot_us >= MAX_SLOT_FILL_US {
+        slot.set_active(true); // which also wakes the mixer up
+        let Some(latency) = slot.latency(now) else {
+            self.reached_us = None; // It isn't awake yet, or the sound card has run dry.
             return;
-        }
+        };
+        // When the next frame will be heard, including the delay that someone has set.
+        let mut heard_us = clock.at(now + latency) + i64::from(self.output_delay_ms) * 1_000;
+        let mut filled_us = duration_us(left / 2, MIXER_RATE);
 
-        let delay_us = (self.output_delay_ms as i64) * 1_000;
-
-        while slot_us < PREFILL_US {
+        while filled_us < PREFILL_US {
             let Some(front) = self.queue.front_mut() else {
                 break;
             };
-            if front.remaining_frames() == 0 {
-                self.queue.pop_front();
-                continue;
-            }
-
-            let Some(local_target_raw) = filter.compute_client_time(front.current_server_ts_us())
-            else {
-                // Clock not synchronized yet — wait.
-                break;
+            let (rate, ts_us) = (front.sample_rate, front.current_server_ts_us());
+            let Some(due_us) = filter.compute_client_time(ts_us) else {
+                break; // The clocks don't agree yet.
             };
-            let target_local_us = local_target_raw - delay_us;
-            let playout_cursor_us = now_us + HW_LATENCY_US + slot_us;
-
-            if !self.started {
-                // Drop chunks that are completely in the past.
-                let chunk_end_us = target_local_us + front.remaining_duration_us();
-                if chunk_end_us <= now_us + HW_LATENCY_US {
-                    let dropped = front.remaining_frames();
-                    self.queued_frames = self.queued_frames.saturating_sub(dropped);
-                    self.queue.pop_front();
-                    continue;
+            let late_us = heard_us - due_us;
+            let reached_us = self.reached_us.take();
+            let limit_us = match reached_us {
+                Some(end_us) if (ts_us - end_us).abs() <= SEAMLESS_US => HARD_SNAP_US,
+                _ => {
+                    self.resampler = None;
+                    IN_PLACE_US
                 }
-
-                // Wait until startup falls within our pre-fill horizon so we don't stuff
-                // seconds of leading silence into the MixerSlot.
-                if target_local_us > now_us + HW_LATENCY_US + PREFILL_US {
+            };
+            let mut taken = 0;
+            self.scratch.clear();
+            if late_us > limit_us {
+                // Leave out what should have been heard already.
+                taken = frames_in(late_us, rate).min(front.remaining_frames());
+            } else if late_us < -limit_us {
+                let gap_us = (-late_us).min(PREFILL_US - filled_us);
+                let silence = frames_in(gap_us, MIXER_RATE);
+                if silence == 0 {
                     break;
                 }
-
-                if target_local_us > playout_cursor_us {
-                    let lead_us = target_local_us - playout_cursor_us;
-                    let silence_frames = ((lead_us * MIXER_RATE as i64) / 1_000_000) as usize;
-                    if silence_frames > 0 {
-                        let pushed_frames = push_silence(slot, silence_frames);
-                        slot_frames += pushed_frames;
-                        slot_us = (slot_frames as i64 * 1_000_000) / MIXER_RATE as i64;
-                    }
-                } else if target_local_us < playout_cursor_us {
-                    let late_us = playout_cursor_us - target_local_us;
-                    let skip_frames = ((late_us * front.sample_rate as i64) / 1_000_000) as usize;
-                    let actual_skip = skip_frames.min(front.remaining_frames());
-                    front.frame_offset += actual_skip;
-                    self.queued_frames = self.queued_frames.saturating_sub(actual_skip);
-                    if front.remaining_frames() == 0 {
-                        self.queue.pop_front();
-                        continue;
-                    }
-                }
-
-                slot.set_active(true);
-                self.started = true;
-                debug!(
-                    "Sendspin: playout started (target={}us, cursor={}us)",
-                    target_local_us, playout_cursor_us
-                );
-                continue;
-            }
-
-            // Steady-state synchronization error: positive = playing late, negative = playing early.
-            let err_us = playout_cursor_us - target_local_us;
-
-            if err_us > HARD_SNAP_US {
-                // Behind schedule by > 25 ms: drop leading frames in one shot to catch up.
-                let skip_frames = ((err_us * front.sample_rate as i64) / 1_000_000) as usize;
-                let actual_skip = skip_frames.max(1).min(front.remaining_frames());
-                front.frame_offset += actual_skip;
-                self.queued_frames = self.queued_frames.saturating_sub(actual_skip);
-                if front.remaining_frames() == 0 {
-                    self.queue.pop_front();
-                }
-                continue;
-            }
-
-            if err_us < -HARD_SNAP_US {
-                // Ahead of schedule by > 25 ms (gap in timestamps): bridge with silence.
-                let gap_us = (-err_us).min(PREFILL_US - slot_us);
-                let silence_frames = ((gap_us * MIXER_RATE as i64) / 1_000_000) as usize;
-                if silence_frames == 0 {
-                    break;
-                }
-                let pushed_frames = push_silence(slot, silence_frames);
-                slot_frames += pushed_frames;
-                slot_us = (slot_frames as i64 * 1_000_000) / MIXER_RATE as i64;
-                if pushed_frames == 0 {
-                    break;
-                }
-                continue;
-            }
-
-            // Compute smooth proportional ASRC correction (spec §14.1 <= ±0.5%).
-            let corr_ppm = if err_us.abs() <= SOFT_DEADBAND_US {
-                0.0
+                self.scratch.resize(silence * 2, 0);
             } else {
-                (err_us as f64 / 5.0).clamp(-MAX_CORRECTION_PPM, MAX_CORRECTION_PPM)
-            };
-
-            // Cap per-iteration write to ~20 ms so we never overshoot MAX_SLOT_FILL_US.
-            let max_frames_this_step = (SAMPLES_PER_MS / 2) * 20;
-            let take_frames = front.remaining_frames().min(max_frames_this_step);
-            let sample_start = front.frame_offset * 2;
-            let sample_end = (front.frame_offset + take_frames) * 2;
-            let chunk_rate = front.sample_rate;
-
-            let written_samples = if chunk_rate == MIXER_RATE && corr_ppm == 0.0 {
-                // Bit-exact zero-resample fast path.
-                if self.muted {
-                    push_silence(slot, take_frames) * 2
+                taken = frames_in(PIECE_US, rate).min(front.remaining_frames());
+                let piece = &front.samples[front.frame_offset * 2..][..taken * 2];
+                let until_now = self
+                    .resampler
+                    .as_ref()
+                    .map_or(0.0, |r| r.1.correction_ppm());
+                let ppm = correction(until_now, late_us);
+                if rate == MIXER_RATE && ppm == 0.0 {
+                    self.resampler = None;
+                    self.scratch.extend_from_slice(piece);
                 } else {
-                    slot.push(&front.samples[sample_start..sample_end])
+                    let (_, resampler) = match &mut self.resampler {
+                        Some(same) if same.0 == rate => same,
+                        other => other.insert((rate, AdaptiveResampler::new(rate, MIXER_RATE))),
+                    };
+                    resampler.set_correction_ppm(ppm);
+                    resampler.process(piece, &mut self.scratch);
                 }
-            } else {
-                if self.resampler_rate != chunk_rate {
-                    self.resampler = AdaptiveResampler::new(chunk_rate, MIXER_RATE);
-                    self.resampler_rate = chunk_rate;
-                }
-                self.resampler.set_correction_ppm(corr_ppm);
-                self.scratch.clear();
-                self.resampler
-                    .process(&front.samples[sample_start..sample_end], &mut self.scratch);
                 if self.muted {
                     self.scratch.fill(0);
                 }
-                slot.push(&self.scratch)
-            };
+                self.reached_us = Some(ts_us + duration_us(taken, rate));
+            }
 
-            front.frame_offset += take_frames;
-            self.queued_frames = self.queued_frames.saturating_sub(take_frames);
+            slot.push(&self.scratch);
+            let pushed_us = duration_us(self.scratch.len() / 2, MIXER_RATE);
+            heard_us += pushed_us;
+            filled_us += pushed_us;
+            front.frame_offset += taken;
+            self.queued_frames -= taken;
             if front.remaining_frames() == 0 {
                 self.queue.pop_front();
             }
-
-            slot_frames += written_samples / 2;
-            slot_us = (slot_frames as i64 * 1_000_000) / MIXER_RATE as i64;
-            if written_samples == 0 {
-                break;
-            }
-        }
-
-        // Complete stream/end drain once both our queue and MixerSlot are empty.
-        if self.ending && self.queue.is_empty() && slot.available() == 0 {
-            self.stream_active = false;
-            self.ending = false;
-            self.started = false;
-            slot.set_active(false);
         }
     }
 }
 
-/// Push `frames` stereo silence frames into `slot`, returning frames actually written.
-fn push_silence(slot: &MixerSlot, frames: usize) -> usize {
-    const CHUNK_SAMPLES: usize = 512;
-    let zeros = [0i32; CHUNK_SAMPLES];
-    let mut remaining = frames * 2;
-    let mut total_written = 0usize;
-    while remaining > 0 {
-        let n = remaining.min(CHUNK_SAMPLES);
-        let w = slot.push(&zeros[..n]);
-        total_written += w;
-        if w < n {
-            break;
-        }
-        remaining -= n;
+/// How much too fast (ppm) to play, to bring the sound back into place, given how much it was up
+/// to now and how late the sound is.
+///
+/// Small errors are left alone, so that most of the sound stays as it is. Once one is corrected,
+/// it is corrected all the way.
+fn correction(ppm: f64, late_us: i64) -> f64 {
+    let late = late_us as f64;
+    if late_us.abs() > TOLERANCE_US {
+        let (slowest, fastest) = CORRECTION_PPM;
+        // Half of the error per second.
+        (late.abs() / 2.0).clamp(slowest, fastest).copysign(late)
+    } else if ppm * late > 0.0 {
+        ppm
+    } else {
+        0.0
     }
-    total_written / 2
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::mixer::{mix, Rhythm};
+    use crate::audio::PERIODS;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn pcm(sample_rate: u32, channels: u8, bit_depth: u8) -> AudioFormat {
+        AudioFormat {
+            codec: "pcm".into(),
+            sample_rate,
+            channels,
+            bit_depth,
+        }
+    }
 
     #[test]
     fn decode_pcm_16bit_stereo_and_mono() {
-        let stereo_bytes: Vec<u8> = [1000i16, -2000i16]
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        let out = decode_pcm_to_stereo_i32(&stereo_bytes, 2, 16).unwrap();
-        assert_eq!(out, vec![1000i32 << 16, (-2000i32) << 16]);
-
-        let mono_bytes: Vec<u8> = [32767i16].iter().flat_map(|s| s.to_le_bytes()).collect();
-        let out = decode_pcm_to_stereo_i32(&mono_bytes, 1, 16).unwrap();
-        assert_eq!(out, vec![32767i32 << 16, 32767i32 << 16]);
+        let bytes: Vec<u8> = [1000i16, -2000].map(i16::to_le_bytes).concat();
+        let (l, r) = (1000i32 << 16, (-2000i32) << 16);
+        let out = decode_pcm_to_stereo_i32(&bytes, &pcm(48_000, 2, 16));
+        assert_eq!(out, [l, r]);
+        let out = decode_pcm_to_stereo_i32(&bytes, &pcm(48_000, 1, 16));
+        assert_eq!(out, [l, l, r, r]);
+        // Half a frame at the end is left out.
+        assert!(decode_pcm_to_stereo_i32(&bytes[..3], &pcm(48_000, 2, 16)).is_empty());
     }
 
     #[test]
@@ -591,205 +431,657 @@ mod tests {
             0x00, 0x00, 0x80, // -8388608
             0x00, 0x00, 0x00, // 0
         ];
-        let out = decode_pcm_to_stereo_i32(&raw, 2, 24).unwrap();
-        assert_eq!(out, vec![0x7FFF_FF00, -256, i32::MIN, 0]);
+        let out = decode_pcm_to_stereo_i32(&raw, &pcm(48_000, 2, 24));
+        assert_eq!(out, [0x7FFF_FF00, -256, i32::MIN, 0]);
     }
 
-    fn synced_filter(offset: i64) -> TimeFilter {
-        let mut f = TimeFilter::new();
-        assert!(f.update(offset, 500, 1_000_000));
-        assert!(f.update(offset, 500, 2_000_000));
-        f
+    /// The server's clock is ahead by this much.
+    fn agreed(offset_us: i64) -> TimeFilter {
+        let mut filter = TimeFilter::new();
+        assert!(filter.update(offset_us, 500, 100_000));
+        assert!(filter.update(offset_us, 500, 200_000));
+        filter
     }
 
-    #[test]
-    fn playout_engine_schedules_bit_exact_and_respects_mute() {
-        let slot = MixerSlot::new();
-        let mut engine = PlayoutEngine::new(0);
-        let filter = synced_filter(0); // server_time == client_time
-
-        engine.on_stream_start(PlayerStreamConfig {
-            codec: "pcm".into(),
-            sample_rate: 48_000,
-            channels: 2,
-            bit_depth: 16,
-            codec_header: None,
-        });
-
-        // 480 frames = 10 ms at 48 kHz
-        let pcm: Vec<u8> = (0..480)
-            .flat_map(|_| [1234i16.to_le_bytes(), (-1234i16).to_le_bytes()].concat())
-            .collect();
-        let now_us = 3_000_000;
-        let play_ts = now_us + HW_LATENCY_US; // ready immediately
-        engine.on_audio_chunk(AudioChunk {
-            timestamp_us: play_ts,
-            send_ahead_us: 100_000,
-            payload: &pcm,
-        });
-
-        engine.tick(now_us, &filter, &slot);
-        assert!(slot.is_active());
-        assert_eq!(slot.available(), 480 * 2);
-
-        let mut out = vec![0i32; 480 * 2];
-        slot.read_copy(&mut out);
-        assert_eq!(out[0], 1234i32 << 16);
-        assert_eq!(out[1], (-1234i32) << 16);
-
-        // Now mute and feed another 10 ms chunk — output should be silence while staying active.
-        engine.set_muted(true);
-        engine.on_audio_chunk(AudioChunk {
-            timestamp_us: play_ts + 10_000,
-            send_ahead_us: 100_000,
-            payload: &pcm,
-        });
-        engine.tick(now_us + 10_000, &filter, &slot);
-        let mut muted_out = vec![1i32; 480 * 2];
-        let n = slot.read_copy(&mut muted_out);
-        assert_eq!(n, 480 * 2);
-        assert!(muted_out.iter().all(|&s| s == 0));
+    /// The sound card. Its times are in µs since the start.
+    struct Card {
+        /// How much too fast it is.
+        ppm: f64,
+        /// When it began to play what it has got since then, unless it isn't full yet.
+        began: Option<f64>,
+        periods: u32,
+        /// Everything on the left since it was empty, once for each time that it was.
+        heard: Vec<(f64, Vec<i32>)>,
     }
 
-    #[test]
-    fn stream_clear_with_from_timestamp_preserves_earlier_audio() {
-        let slot = MixerSlot::new();
-        let mut engine = PlayoutEngine::new(0);
-        engine.on_stream_start(PlayerStreamConfig {
-            codec: "pcm".into(),
-            sample_rate: 48_000,
-            channels: 2,
-            bit_depth: 16,
-            codec_header: None,
-        });
+    impl Card {
+        fn time_of(&self, frames: u32) -> f64 {
+            f64::from(frames) * 1e6 / 48_000.0 / (1.0 + self.ppm * 1e-6)
+        }
 
-        // Two 10 ms chunks at t=1_000_000 and t=1_010_000
-        let pcm = vec![0u8; 480 * 4];
-        engine.on_audio_chunk(AudioChunk {
-            timestamp_us: 1_000_000,
-            send_ahead_us: 100_000,
-            payload: &pcm,
-        });
-        engine.on_audio_chunk(AudioChunk {
-            timestamp_us: 1_010_000,
-            send_ahead_us: 100_000,
-            payload: &pcm,
-        });
-        assert_eq!(engine.queued_frames, 960);
-
-        // Clear from halfway through first chunk (t=1_005_000): should keep 240 frames
-        engine.on_stream_clear(Some(1_005_000), &slot);
-        assert_eq!(engine.queued_frames, 240);
-        assert_eq!(engine.queue.len(), 1);
+        /// Takes one period as soon as it has room for it. Returns when that is, and whether it
+        /// had run dry.
+        fn write(&mut self, now: f64, period: &[i32]) -> (f64, bool) {
+            let end = |c: &Card| c.began.map(|at| at + c.time_of(c.periods * PERIOD_FRAMES));
+            let ran_dry = end(self).is_some_and(|end| end < now);
+            if ran_dry || self.heard.is_empty() {
+                (self.began, self.periods) = (None, 0);
+                self.heard.push((f64::MAX, Vec::new()));
+            }
+            let room_at = end(self).map(|end| end - self.time_of((PERIODS - 1) * PERIOD_FRAMES));
+            let at = room_at.map_or(now, |room_at| room_at.max(now));
+            self.periods += 1;
+            let (began, heard) = self.heard.last_mut().unwrap();
+            heard.extend(period.iter().step_by(2));
+            if self.periods == PERIODS {
+                (*began, self.began) = (at, Some(at));
+            }
+            (at, ran_dry)
+        }
     }
 
-    #[test]
-    fn rejects_unsupported_formats_and_resets_state() {
-        let mut engine = PlayoutEngine::new(0);
-        engine.on_stream_start(PlayerStreamConfig {
-            codec: "pcm".into(),
-            sample_rate: 48_000,
-            channels: 2,
-            bit_depth: 16,
-            codec_header: None,
-        });
-        assert!(engine.is_active());
+    /// A speaker in its own time, where nothing takes longer than it says here. The server's
+    /// clock is the same as the speaker's.
+    struct Speaker {
+        engine: PlayoutEngine,
+        slot: Arc<MixerSlot>,
+        clock: MonotonicClock,
+        filter: TimeFilter,
+        rhythm: Rhythm,
+        card: Card,
+        start: Instant,
+        /// When something happens next, in µs since the start: a tick, and the mixer.
+        tick_at: f64,
+        mix_at: f64,
+        /// How much later than it should each of them comes, for each time in µs.
+        late: fn(u32) -> (u32, u32),
+        ticks: u32,
+        mixes: u32,
+    }
 
-        let bad_formats = [
-            PlayerStreamConfig {
-                codec: "pcm".into(),
-                sample_rate: 0,
-                channels: 2,
-                bit_depth: 16,
-                codec_header: None,
-            },
-            PlayerStreamConfig {
-                codec: "pcm".into(),
-                sample_rate: 1,
-                channels: 2,
-                bit_depth: 16,
-                codec_header: None,
-            },
-            PlayerStreamConfig {
-                codec: "pcm".into(),
-                sample_rate: 8_000,
-                channels: 2,
-                bit_depth: 16,
-                codec_header: None,
-            },
-            PlayerStreamConfig {
-                codec: "pcm".into(),
-                sample_rate: 96_000,
-                channels: 2,
-                bit_depth: 16,
-                codec_header: None,
-            },
-            PlayerStreamConfig {
-                codec: "opus".into(),
-                sample_rate: 48_000,
-                channels: 2,
-                bit_depth: 16,
-                codec_header: None,
-            },
-            PlayerStreamConfig {
-                codec: "pcm".into(),
-                sample_rate: 48_000,
-                channels: 3,
-                bit_depth: 16,
-                codec_header: None,
-            },
-            PlayerStreamConfig {
-                codec: "pcm".into(),
-                sample_rate: 48_000,
-                channels: 2,
-                bit_depth: 8,
-                codec_header: None,
-            },
-            PlayerStreamConfig {
-                codec: "pcm".into(),
-                sample_rate: 48_000,
-                channels: 2,
-                bit_depth: 32,
-                codec_header: None,
-            },
-        ];
+    impl Speaker {
+        fn new() -> Speaker {
+            let clock = MonotonicClock::new();
+            // Later than any real moment, however busy this computer is.
+            let start = Instant::now() + Duration::from_secs(60);
+            let mut speaker = Speaker {
+                engine: PlayoutEngine::new(0, false),
+                slot: MixerSlot::new(),
+                clock,
+                filter: agreed(0),
+                rhythm: Rhythm::default(),
+                card: Card {
+                    ppm: 0.0,
+                    began: None,
+                    periods: 0,
+                    heard: Vec::new(),
+                },
+                start,
+                tick_at: 0.0,
+                mix_at: 0.0,
+                late: |_| (0, 0),
+                ticks: 0,
+                mixes: 0,
+            };
+            speaker.start(pcm(48_000, 2, 16));
+            speaker
+        }
 
-        for bad in bad_formats {
-            assert!(!is_supported_pcm_format(&bad), "should reject {bad:?}");
-            engine.on_stream_start(bad);
-            assert!(!engine.is_active());
-            assert_eq!(engine.queued_frames, 0);
-            engine.on_audio_chunk(AudioChunk {
-                timestamp_us: 1_000_000,
-                send_ahead_us: 100_000,
-                payload: &[0u8; 64],
+        fn start(&mut self, format: AudioFormat) {
+            self.engine.on_stream_start(format).unwrap();
+        }
+
+        /// The server's time, this much after the start.
+        fn ts(&self, ms: i64) -> i64 {
+            self.clock.at(self.start) + ms * 1_000
+        }
+
+        fn send_as(&mut self, rate: u32, at_ms: i64, ms: u32, level: i16) {
+            self.start(pcm(rate, 2, 16));
+            let frames = rate as usize * ms as usize / 1_000;
+            self.engine.on_audio_chunk(AudioChunk {
+                timestamp_us: self.ts(at_ms),
+                payload: &level.to_le_bytes().repeat(frames * 2),
             });
-            assert_eq!(engine.queued_frames, 0);
+        }
+
+        /// Sound of one level, to be heard at this moment.
+        fn send(&mut self, at_ms: i64, ms: u32, level: i16) {
+            self.send_as(48_000, at_ms, ms, level);
+        }
+
+        fn when(&self, us: f64) -> Instant {
+            self.start + Duration::from_nanos((us * 1_000.0) as u64)
+        }
+
+        fn tick(&mut self) {
+            let (clock, filter, slot) = (&self.clock, &self.filter, &self.slot);
+            self.engine
+                .tick(self.when(self.tick_at), clock, filter, slot);
+            self.ticks += 1;
+            let late = f64::from((self.late)(self.ticks).0);
+            self.tick_at = self.tick_at.max(f64::from(self.ticks) * 5_000.0 + late);
+        }
+
+        fn mix(&mut self) {
+            let mut out = [0; PERIOD_FRAMES as usize * 2];
+            let due = self.rhythm.come(self.when(self.mix_at));
+            mix(std::slice::from_ref(&self.slot), 0, &mut out);
+            self.slot.mark(due);
+            let (at, ran_dry) = self.card.write(self.mix_at + 300.0, &out);
+            if ran_dry {
+                self.rhythm.ran_dry();
+            }
+            self.mixes += 1;
+            self.mix_at = at + f64::from((self.late)(self.mixes).1);
+        }
+
+        /// Lets time pass until this moment.
+        fn run_until(&mut self, ms: u32) {
+            let end = f64::from(ms) * 1_000.0;
+            while self.tick_at.min(self.mix_at) < end {
+                if self.tick_at <= self.mix_at {
+                    self.tick();
+                } else {
+                    self.mix();
+                }
+            }
+        }
+
+        /// What is heard from one moment to another, as levels and how many frames long they are.
+        fn levels(&mut self, from_ms: u32, to_ms: u32) -> Vec<(i32, usize)> {
+            self.run_until(to_ms + 1);
+            let mut sound = vec![0; to_ms as usize * 48];
+            for (began, heard) in &self.card.heard {
+                let first = (began * 0.048).round() as usize; // far too much if it hasn't begun
+                for (place, sample) in sound.iter_mut().skip(first).zip(heard) {
+                    *place = sample >> 16;
+                }
+            }
+            let mut levels = Vec::<(i32, usize)>::new();
+            for level in &sound[from_ms as usize * 48..] {
+                match levels.last_mut() {
+                    Some((last, n)) if last == level => *n += 1,
+                    _ => levels.push((*level, 1)),
+                }
+            }
+            levels
+        }
+    }
+
+    /// The same levels, give or take the frame that a moment is rounded to.
+    fn assert_levels(got: &[(i32, usize)], expected_ms: &[(i32, usize)]) {
+        let is_same = |(got, expected): (&(i32, usize), &(i32, usize))| {
+            got.0 == expected.0 && got.1.abs_diff(expected.1 * 48) <= 2
+        };
+        let all_same = got.len() == expected_ms.len() && got.iter().zip(expected_ms).all(is_same);
+        assert!(all_same, "{got:?} instead of {expected_ms:?} ms");
+    }
+
+    #[test]
+    fn it_is_heard_in_time_and_respects_mute() {
+        let mut speaker = Speaker::new();
+        speaker.send(300, 100, 1234);
+        assert_levels(&speaker.levels(250, 450), &[(0, 50), (1234, 100), (0, 50)]);
+        assert!(speaker.slot.is_active());
+
+        // Muted, it goes on in time, only silently.
+        speaker.engine.set_muted(true);
+        speaker.send(1_000, 100, 1);
+        speaker.run_until(1_080);
+        speaker.engine.set_muted(false);
+        speaker.send(1_300, 100, 2);
+        let levels = speaker.levels(900, 1_450);
+        assert_levels(&levels, &[(0, 400), (2, 100), (0, 50)]);
+    }
+
+    #[test]
+    fn whatever_comes_too_late_is_left_out() {
+        let mut speaker = Speaker::new();
+        speaker.run_until(1_000);
+        // From now on, something can be heard 91 ms later at the earliest.
+        for i in 0..5 {
+            speaker.send(960 + i * 50, 50, i as i16 + 1);
+        }
+        let levels = speaker.levels(950, 1_250);
+        let [(0, _), (3, rest), (4, _), (5, _), (0, _)] = levels[..] else {
+            panic!("{levels:?}");
+        };
+        // Most of the third one is gone, and what remains is in time.
+        assert!(rest > 5 * 48 && rest < 30 * 48, "{levels:?}");
+        assert_levels(&levels[2..], &[(4, 50), (5, 50), (0, 40)]);
+    }
+
+    #[test]
+    fn a_gap_stays_a_gap() {
+        for rate in [48_000, 44_100] {
+            let mut speaker = Speaker::new();
+            for (at, level) in [(300, 1_000), (330, 2_000), (500, 3_000)] {
+                speaker.send_as(rate, at, 20, level);
+            }
+            let expected = [
+                (0, 100),
+                (1_000, 20),
+                (0, 10),
+                (2_000, 20),
+                (0, 150),
+                (3_000, 20),
+                (0, 80),
+            ];
+            assert_levels(&speaker.levels(200, 600), &expected);
         }
     }
 
     #[test]
-    fn behind_schedule_tick_always_advances_and_terminates() {
-        let slot = MixerSlot::new();
-        let mut engine = PlayoutEngine::new(0);
-        let filter = synced_filter(0);
+    fn rounded_timestamps_make_no_gaps() {
+        let mut speaker = Speaker::new();
+        for i in 0..200 {
+            // 1024 frames are 21⅓ ms.
+            let at_ms = 300 + i * 64 / 3;
+            speaker.engine.on_audio_chunk(AudioChunk {
+                timestamp_us: speaker.ts(at_ms),
+                payload: &1i16.to_le_bytes().repeat(2_048),
+            });
+            speaker.run_until(at_ms as u32 - 200);
+        }
+        let levels = speaker.levels(200, 4_600);
+        let [(0, before), (1, sound), (0, _)] = levels[..] else {
+            panic!("{levels:?}");
+        };
+        assert!(before.abs_diff(100 * 48) <= 2 && sound.abs_diff(200 * 1_024) <= 48);
+    }
 
-        engine.stream_active = true;
-        engine.started = true;
-        // Inject a synthetic chunk with sample_rate = 1 (which would have given
-        // skip_frames = 0 without the .max(1) defense-in-depth guard).
-        engine.queue.push_back(QueuedChunk {
-            server_ts_us: 0,
-            sample_rate: 1,
-            samples: vec![0i32; 8],
-            frame_offset: 0,
+    #[test]
+    fn after_a_stall_it_is_in_time_again() {
+        let mut speaker = Speaker::new();
+        speaker.send(300, 100, 1);
+        speaker.run_until(320);
+        // This should have been here a little earlier.
+        speaker.send(400, 100, 2);
+        speaker.send(500, 100, 3);
+        let levels = speaker.levels(290, 610);
+        let [(0, _), (1, first), (0, gap), (2, second), (3, third), (0, _)] = levels[..] else {
+            panic!("{levels:?}");
+        };
+        assert!(gap > 0 && gap < 20 * 48, "{levels:?}");
+        assert!((gap + second).abs_diff(100 * 48) <= 2, "{levels:?}");
+        assert!(first.abs_diff(100 * 48) <= 2 && third.abs_diff(100 * 48) <= 2);
+    }
+
+    #[test]
+    fn a_clear_from_a_moment_on_keeps_what_comes_before() {
+        let mut speaker = Speaker::new();
+        for i in 0..10 {
+            speaker.send(500 + i * 20, 20, i as i16 + 1);
+        }
+        let from = speaker.ts(600);
+        speaker.engine.on_stream_clear(Some(from), &speaker.slot);
+        assert_eq!(speaker.engine.queued_frames, 5 * 20 * 48);
+        // The server goes on from there with something else.
+        speaker.send(600, 50, 77);
+        let expected = [1, 2, 3, 4, 5].map(|level| (level, 20));
+        let expected = [&[(0, 10)], &expected[..], &[(77, 50), (0, 10)]].concat();
+        assert_levels(&speaker.levels(490, 660), &expected);
+    }
+
+    #[test]
+    fn nothing_is_heard_twice_after_a_clear() {
+        let mut speaker = Speaker::new();
+        for i in 0..3 {
+            speaker.send(300 + i * 50, 50, i as i16 + 1);
+        }
+        // Part of the second one is on its way already, and can't be taken back any more.
+        let from = speaker.ts(350);
+        while speaker.engine.queue[0].current_server_ts_us() <= from {
+            speaker.tick();
+            speaker.mix();
+        }
+        speaker.engine.on_stream_clear(Some(from), &speaker.slot);
+        assert!(speaker.engine.queue.is_empty());
+        speaker.send(350, 100, 77);
+        let levels = speaker.levels(290, 500);
+        let [(0, _), (1, _), (2, already), (77, rest), (0, _)] = levels[..] else {
+            panic!("{levels:?}");
+        };
+        assert!((already + rest).abs_diff(100 * 48) <= 2, "{levels:?}");
+    }
+
+    #[test]
+    fn no_old_sound_comes_up_again() {
+        // The sound card is far too fast, so everything has to be trimmed every other second. And
+        // the format changes now and then.
+        let mut speaker = Speaker::new();
+        speaker.card.ppm = 500.0;
+        for i in 0..300 {
+            let rate = if i % 7 < 5 { 48_000 } else { 44_100 };
+            speaker.send_as(rate, 300 + i * 100, 100, 100 * (i as i16 + 1));
+            speaker.run_until(100 * i as u32);
+        }
+        let levels = speaker.levels(0, 31_000);
+        let levels = &levels[1..levels.len() - 1];
+        // Between two of them there may be a step on the way up, but only one.
+        assert!(levels.is_sorted(), "{levels:?}");
+        let (whole, steps): (Vec<_>, Vec<_>) = levels.iter().partition(|(_, n)| *n > 1);
+        assert_eq!(whole.len(), 300, "{levels:?}");
+        assert!(whole.iter().all(|(_, n)| n.abs_diff(4_800) < 20));
+        assert!(steps.len() > 50, "nothing was trimmed");
+    }
+
+    /// A frame that was heard, the moment at which that was, and the one at which it should have
+    /// been, both in µs since the start.
+    struct Frame {
+        which: f64,
+        at: f64,
+        due: f64,
+    }
+
+    /// Sound in which every frame says which one it is.
+    struct Numbered {
+        speaker: Speaker,
+        rate: u32,
+        pieces: usize,
+    }
+
+    impl Numbered {
+        const BEGIN_MS: i64 = 500;
+
+        fn new(rate: u32, card_ppm: f64, late: fn(u32) -> (u32, u32)) -> Numbered {
+            let mut speaker = Speaker::new();
+            (speaker.card.ppm, speaker.late) = (card_ppm, late);
+            speaker.start(pcm(rate, 2, 24));
+            Numbered {
+                speaker,
+                rate,
+                pieces: 0,
+            }
+        }
+
+        /// Plays for this long. Music Assistant sends pieces of 25 ms, more than a second ahead.
+        fn play(&mut self, seconds: u32) {
+            let first = self.speaker.ts(Self::BEGIN_MS);
+            let frames = self.rate as usize / 40;
+            for _ in 0..seconds * 40 {
+                let from = self.pieces * frames;
+                let numbers = from + 1..from + frames + 1;
+                let payload = numbers.flat_map(|n| [&n.to_le_bytes()[..3]; 2].concat());
+                self.speaker.engine.on_audio_chunk(AudioChunk {
+                    timestamp_us: first + duration_us(from, self.rate),
+                    payload: &payload.collect::<Vec<_>>(),
+                });
+                self.pieces += 1;
+                let ahead = (self.pieces * 25).saturating_sub(1_200);
+                self.speaker.run_until(ahead as u32);
+            }
+        }
+
+        /// What was heard from one second to another. The clock was off by this much.
+        fn heard(&self, from: u32, to: u32, off_us: i64) -> Vec<Frame> {
+            let every = self.speaker.card.time_of(1);
+            let mut frames = Vec::new();
+            for (began, heard) in &self.speaker.card.heard {
+                for (i, sample) in heard.iter().enumerate() {
+                    let at = began + i as f64 * every;
+                    if at >= f64::from(from) * 1e6 && at < f64::from(to) * 1e6 {
+                        let which = f64::from(*sample) / 256.0 - 1.0;
+                        let due = which * 1e6 / f64::from(self.rate) - off_us as f64;
+                        let due = due + Self::BEGIN_MS as f64 * 1_000.0;
+                        frames.push(Frame { which, at, due });
+                    }
+                }
+            }
+            assert!(frames.len() as u32 >= (to - from) * 47_900);
+            frames
+        }
+    }
+
+    /// Checks these for whether they are in time. Returns how many of them are what was sent.
+    fn untouched(frames: &[Frame]) -> f64 {
+        for Frame { which, at, due } in frames {
+            let off = at - due;
+            assert!(off.abs() < 1_000.0, "{which} is off by {off} µs at {at}");
+        }
+        let is_next = |pair: &&[Frame]| pair[1].which - pair[0].which == 1.0;
+        frames.windows(2).filter(is_next).count() as f64 / frames.len() as f64
+    }
+
+    /// Nobody may hear that something is corrected.
+    fn assert_smooth(frames: &[Frame]) {
+        for (from, to) in frames.iter().zip(&frames[48 * 150..]) {
+            let speed = (to.which - from.which) / 48.0 / ((to.at - from.at) / 1_000.0);
+            assert!((speed - 1.0).abs() < 0.005, "speed {speed} at {}", from.at);
+        }
+    }
+
+    /// The system is busy with other things now and then.
+    fn busy(i: u32) -> (u32, u32) {
+        match i % 997 {
+            500 => (40_000, 50_000),
+            n => (n * 7_907 % 1_500, n * 7_919 % 700),
+        }
+    }
+
+    #[test]
+    fn it_stays_in_time_and_leaves_the_sound_alone() {
+        let mut easy = Numbered::new(48_000, 0.0, |_| (0, 0));
+        easy.play(20);
+        assert!(untouched(&easy.heard(1, 18, 0)) > 0.9999);
+        // Two clocks differ by this much.
+        for ppm in [60.0, -60.0] {
+            let mut sound = Numbered::new(48_000, ppm, busy);
+            sound.play(60);
+            let heard = sound.heard(1, 58, 0);
+            assert!(untouched(&heard) > 0.9);
+            assert_smooth(&heard);
+        }
+        let mut sound = Numbered::new(44_100, 60.0, busy);
+        sound.play(60);
+        untouched(&sound.heard(1, 58, 0));
+    }
+
+    #[test]
+    fn a_wrong_clock_is_put_right() {
+        for off_us in [20_000, -20_000, 300_000, -300_000] {
+            let mut sound = Numbered::new(48_000, 0.0, |_| (0, 0));
+            sound.play(5);
+            sound.speaker.filter = agreed(off_us);
+            sound.play(20);
+            untouched(&sound.heard(1, 3, 0));
+            if off_us.abs() < HARD_SNAP_US {
+                // Without anyone hearing it.
+                assert_smooth(&sound.heard(1, 23, off_us));
+                untouched(&sound.heard(15, 23, off_us));
+            } else {
+                untouched(&sound.heard(5, 23, off_us));
+            }
+        }
+    }
+
+    #[test]
+    fn it_is_in_time_again_after_the_card_has_run_dry() {
+        // The mixer is held up in the third second, for longer each time. The most difficult ones
+        // are those that are hardly long enough.
+        let stalls: [fn(u32) -> (u32, u32); 6] = [
+            |i| (0, u32::from(i == 500) * 80_000),
+            |i| (0, u32::from(i == 500) * 85_100),
+            |i| (0, u32::from(i == 500) * 87_000),
+            |i| (0, u32::from(i == 500) * 90_500),
+            |i| (0, u32::from(i == 500) * 100_000),
+            |i| (0, u32::from(i == 500) * 400_000),
+        ];
+        for (i, stall) in stalls.into_iter().enumerate() {
+            let mut sound = Numbered::new(48_000, -100.0, stall);
+            sound.play(20);
+            assert_eq!(sound.speaker.card.heard.len(), if i == 0 { 1 } else { 2 });
+            untouched(&sound.heard(1, 2, 0));
+            untouched(&sound.heard(10, 18, 0));
+        }
+    }
+
+    #[test]
+    fn a_long_time_is_many_frames() {
+        assert_eq!(frames_in(1_000_000, 48_000), 48_000);
+        let as_many_as_fit_into_32_bits = (1i64 << 32) * 1_000_000 / 48_000 + 100;
+        for us in [as_many_as_fit_into_32_bits, i64::MAX] {
+            assert!(frames_in(us, 48_000) > MAX_QUEUED_FRAMES);
+        }
+    }
+
+    #[test]
+    fn odd_timestamps_do_no_harm() {
+        const LATEST: i64 = 1 << 53;
+        const DAY: i64 = 86_400_000_000;
+        for offset in [0, 1_000_000_000_000_000] {
+            let mut speaker = Speaker::new();
+            speaker.filter = agreed(offset);
+            let now = speaker.ts(0) + offset;
+            for ts in [
+                0,
+                1,
+                now - DAY,
+                // As many frames as fit into 32 bits, and a bit.
+                now - (1 << 32) * 1_000_000 / 48_000 - 10_000,
+                now + DAY,
+                LATEST,
+                now + 100_000,
+                now + 99_999,
+            ] {
+                for frames in [1, 7, 1_200, 7_200] {
+                    speaker.engine.on_audio_chunk(AudioChunk {
+                        timestamp_us: ts,
+                        payload: &vec![0; frames * 4],
+                    });
+                }
+                speaker.run_until(speaker.ticks * 5 + 50);
+            }
+            // It waits for the day to pass, until the server thinks better of it.
+            assert!(!speaker.engine.queue.is_empty());
+            speaker.engine.on_stream_clear(None, &speaker.slot);
+            let at = speaker.ticks * 5 + 300;
+            speaker.send(i64::from(at) + offset / 1_000, 100, 9);
+            let levels = speaker.levels(at - 10, at + 110);
+            assert_levels(&levels, &[(0, 10), (9, 100), (0, 10)]);
+        }
+    }
+
+    #[test]
+    fn another_delay_takes_effect_at_once() {
+        let mut speaker = Speaker::new();
+        for i in 0..30 {
+            speaker.send(500 + i * 100, 100, i as i16 + 1);
+        }
+        // Everything is heard 20 ms earlier for a while.
+        speaker.run_until(1_500);
+        speaker.engine.set_output_delay_ms(20);
+        speaker.run_until(2_500);
+        speaker.engine.set_output_delay_ms(0);
+        for (from, to, off) in [(450, 1_450, 50), (1_750, 2_450, 30), (2_750, 3_450, 50)] {
+            let levels = speaker.levels(from, to);
+            let (last, whole) = levels.split_last().unwrap();
+            assert_levels(&whole[..1], &[(whole[0].0, off)]);
+            assert!(whole[1..].iter().all(|l| l.1.abs_diff(100 * 48) <= 2));
+            assert_levels(&[*last], &[(last.0, 100 - off)]);
+        }
+    }
+
+    #[test]
+    fn a_whole_buffer_fits_in_any_format() {
+        for format in supported_formats() {
+            let mut engine = PlayoutEngine::new(0, false);
+            let (bytes, frame) = (4_096, usize::from(format.channels * format.bit_depth / 8));
+            engine.on_stream_start(format.clone()).unwrap();
+            let mut sent = 0;
+            while sent + bytes <= BUFFER_CAPACITY_BYTES as usize {
+                engine.on_audio_chunk(AudioChunk {
+                    timestamp_us: sent as i64,
+                    payload: &vec![0; bytes],
+                });
+                sent += bytes;
+            }
+            assert_eq!(engine.queue[0].server_ts_us, 0, "{format:?}");
+            assert_eq!(engine.queued_frames, sent / bytes * (bytes / frame));
+            // However small the pieces are, there is a limit.
+            for i in 0..2 * MAX_QUEUED_CHUNKS {
+                engine.on_audio_chunk(AudioChunk {
+                    timestamp_us: i as i64,
+                    payload: &vec![0; frame],
+                });
+            }
+            assert_eq!(engine.queue.len(), MAX_QUEUED_CHUNKS);
+            assert_eq!(engine.queued_frames, MAX_QUEUED_CHUNKS);
+            // Whoever sends more than that loses the oldest.
+            engine.on_audio_chunk(AudioChunk {
+                timestamp_us: 1,
+                payload: &vec![0; MAX_QUEUED_FRAMES * frame],
+            });
+            assert_eq!(engine.queue.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_format_that_was_not_offered_is_an_error() {
+        let mut engine = PlayoutEngine::new(0, false);
+        let good = pcm(48_000, 2, 16);
+        engine.on_stream_start(good.clone()).unwrap();
+        let opus = AudioFormat {
+            codec: "opus".into(),
+            ..good.clone()
+        };
+        let rates = [0, 1, 8_000, 96_000].map(|rate| pcm(rate, 2, 16));
+        let others = [
+            opus,
+            pcm(48_000, 3, 16),
+            pcm(48_000, 2, 8),
+            pcm(48_000, 2, 32),
+        ];
+        for bad in rates.into_iter().chain(others) {
+            assert!(engine.on_stream_start(bad.clone()).is_err(), "{bad:?}");
+        }
+        assert_eq!(engine.format(), Some(&good));
+    }
+
+    #[test]
+    fn silence_comes_at_once() {
+        let mut speaker = Speaker::new();
+        for i in 0..5 {
+            speaker.send(300 + i * 100, 100, 1);
+        }
+        speaker.run_until(400);
+        assert!(speaker.slot.is_active() && speaker.slot.available() > 0);
+
+        let Speaker { engine, slot, .. } = &mut speaker;
+        engine.stop(slot);
+        assert!(!slot.is_active() && slot.available() == 0);
+        assert!(!engine.is_active() && engine.format().is_none());
+        // This one was still on its way.
+        speaker.engine.on_audio_chunk(AudioChunk {
+            timestamp_us: speaker.ts(700),
+            payload: &[1; 9_600],
         });
-        engine.queued_frames = 4;
+        let levels = speaker.levels(200, 1_000);
+        let [(0, _), (1, sound), (0, _)] = levels[..] else {
+            panic!("{levels:?}");
+        };
+        // Only what the sound card had already.
+        assert!(sound.abs_diff(190 * 48) < 10 * 48, "{levels:?}");
+        assert!(speaker.engine.queue.is_empty() && !speaker.slot.is_active());
+    }
 
-        // err_us = ~50 ms (> HARD_SNAP_US) => (50_000 * 1) / 1_000_000 == 0.
-        // Guard skips 1 frame (leaving 3), which shifts the next frame to +1 s so tick exits cleanly.
-        engine.tick(50_000, &filter, &slot);
-        assert_eq!(engine.queued_frames, 3);
-        assert_eq!(engine.queue.len(), 1);
+    #[test]
+    fn a_mixer_that_sleeps_is_waited_for() {
+        let mut speaker = Speaker::new();
+        speaker.run_until(300);
+        // Nobody comes for sound for ten seconds. Meanwhile, a tick only wakes the mixer up.
+        speaker.mix_at += 10_000_000.0;
+        speaker.run_until(400);
+        speaker.send(10_000, 1_000, 1);
+        speaker.run_until(10_250);
+        assert!(speaker.slot.is_active() && speaker.slot.available() == 0);
+        let levels = speaker.levels(10_250, 11_100);
+        let [(0, late), (1, sound), (0, _)] = levels[..] else {
+            panic!("{levels:?}");
+        };
+        // It plays as soon as it can, and then in time.
+        assert!(late < 200 * 48, "{levels:?}");
+        assert!((late + sound).abs_diff(750 * 48) <= 2, "{levels:?}");
     }
 }

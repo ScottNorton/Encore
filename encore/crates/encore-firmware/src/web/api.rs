@@ -700,6 +700,7 @@ pub async fn factory_reset_handler(
     // would otherwise save it again.
     let _ = forget_spotify(&state).await;
     let _ = std::fs::remove_dir_all(crate::spotify::FOLDER);
+    let _ = std::fs::remove_file(crate::sendspin::KEY);
     state.services.settings.erase();
 
     let _ = std::fs::remove_file("/data/wifi/wpa_supplicant.conf");

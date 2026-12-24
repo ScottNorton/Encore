@@ -2,8 +2,7 @@
 //!
 //! Pure-Rust implementation of `Noise_KKpsk2_25519_ChaChaPoly_SHA256` (Noise Protocol
 //! Framework Rev 34) built directly on the `chacha20poly1305`, `curve25519-dalek`,
-//! `hmac`, `sha2`, and `getrandom` crates already present in Encore's `Cargo.lock`
-//! (zero new external dependencies), verified against the official Cacophony test vector.
+//! `hmac`, `sha2`, and `getrandom` crates, verified against the official Cacophony test vector.
 //!
 //! Implements Sendspin spec §7–§8:
 //! - Persistent 32-byte Curve25519 identity key (`client_id` = 43-char base64url pubkey)
@@ -12,29 +11,26 @@
 //! - Noise transport encryptor/decryptor with spec §8.2 fragmentation & reassembly
 //! - In-band re-handshake support (§7.8) using prior handshake hash as prologue
 
-use super::protocol::{
-    parse_incoming_json, ClientInit, IncomingMessage, NoiseHandshake, OutgoingMessage, PskCategory,
-    BIN_TYPE_FRAGMENT, BIN_TYPE_JSON, CIPHER_SUITE_CHACHA, PROTOCOL_VERSION,
-};
+use super::protocol::{OutgoingMessage, PskCategory, BIN_TYPE_FRAGMENT, BIN_TYPE_JSON};
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::ws::{Message as WsMessage, WebSocket};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use curve25519_dalek::montgomery::MontgomeryPoint;
+use encore_common::config::write_private;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Duration;
-use tracing::{debug, info};
+use tracing::{debug, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
 const NOISE_PROTOCOL_NAME: &[u8] = b"Noise_KKpsk2_25519_ChaChaPoly_SHA256";
 const PSK_ID_LABEL: &[u8] = b"sendspin-psk-id-v1";
-const NOISE_MAX_MESSAGE: usize = 65535;
+pub const NOISE_MAX_MESSAGE: usize = 65535;
 const AEAD_TAG: usize = 16;
 /// Largest plaintext of one Noise transport message (type byte included).
 const MAX_PLAINTEXT: usize = NOISE_MAX_MESSAGE - AEAD_TAG;
@@ -42,11 +38,10 @@ const MAX_PLAINTEXT: usize = NOISE_MAX_MESSAGE - AEAD_TAG;
 const FRAGMENT_LAST: u8 = 0x01;
 const FRAGMENT_FIRST: u8 = 0x02;
 const FRAGMENT_RESERVED: u8 = 0xFC;
-/// Cap reassembled payloads to protect the Invoke's 248 MB RAM.
-const MAX_REASSEMBLED: usize = 4 * 1024 * 1024;
-
-/// Per-step handshake timeout (spec §7.7 recommends 30 seconds).
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Caps on reassembled messages, to protect the Invoke's memory: JSON, and sound or covers. No
+/// piece of sound is bigger than the whole buffer for it.
+const MAX_REASSEMBLED_JSON: usize = 64 * 1024;
+const MAX_REASSEMBLED_MEDIA: usize = super::player::BUFFER_CAPACITY_BYTES as usize;
 
 /// `SHA-256("sendspin-sentinel-psk-v1")` (spec §7.4).
 pub const SENTINEL_PSK: [u8; 32] = [
@@ -267,46 +262,31 @@ impl Identity {
         Self { private, public }
     }
 
-    /// Load persisted 32-byte private key from `path`, or create and atomically save one
-    /// with owner-only (`0600`) permissions on Unix.
+    /// Load the private key from `path`, or create one. Servers know the speaker by it, and only
+    /// its owner may read it.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if let Ok(bytes) = std::fs::read(path) {
-            if bytes.len() == 32 {
+        match std::fs::read(path) {
+            Ok(bytes) => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        if meta.permissions().mode() & 0o077 != 0 {
-                            let _ = std::fs::set_permissions(
-                                path,
-                                std::fs::Permissions::from_mode(0o600),
-                            );
-                        }
+                    let mode = std::fs::metadata(path).map(|m| m.permissions().mode());
+                    if mode.is_ok_and(|mode| mode & 0o077 != 0) {
+                        let owner_only = std::fs::Permissions::from_mode(0o600);
+                        let _ = std::fs::set_permissions(path, owner_only);
                     }
                 }
-                let mut priv_key = [0u8; 32];
-                priv_key.copy_from_slice(&bytes);
-                return Ok(Self::from_private(priv_key));
+                if let Ok(private) = bytes.try_into() {
+                    return Ok(Self::from_private(private));
+                }
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // It may still be there, so there must not be another one in its place.
+            Err(e) => return Err(e).context("its key can't be read"),
         }
         let id = Self::generate()?;
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("tmp");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        if let Ok(mut file) = options.open(&tmp) {
-            use std::io::Write;
-            if file.write_all(&id.private).is_ok() && file.sync_all().is_ok() {
-                drop(file);
-                let _ = std::fs::rename(&tmp, path);
-            }
+        if let Err(e) = write_private(path, &id.private) {
+            warn!("Sendspin: servers won't recognize this speaker after a restart: {e}");
         }
         Ok(id)
     }
@@ -328,7 +308,7 @@ pub struct NoiseSession {
     pub server_id: String,
     pub server_key: [u8; 32],
     pub psk_category: PskCategory,
-    pub handshake_hash: Vec<u8>,
+    pub handshake_hash: [u8; 32],
     pub encryptor: NoiseEncryptor,
     pub decryptor: NoiseDecryptor,
 }
@@ -389,6 +369,8 @@ fn fragment(msg_type: u8, payload: &[u8]) -> Vec<Vec<u8>> {
 pub struct NoiseDecryptor {
     cipher: CipherState,
     reassembly: Option<Vec<u8>>,
+    /// Whether anything other than JSON may come in pieces. A stranger has no use for that.
+    pub takes_media: bool,
 }
 
 impl NoiseDecryptor {
@@ -421,6 +403,9 @@ impl NoiseDecryptor {
             if orig_type == BIN_TYPE_FRAGMENT || self.reassembly.is_some() {
                 bail!("Sendspin: malformed first fragment sequence");
             }
+            if orig_type != BIN_TYPE_JSON && !self.takes_media {
+                bail!("Sendspin: fragmented message of type {orig_type} before admission");
+            }
             let mut buf = Vec::with_capacity(1 + fragment.len() - 3);
             buf.push(orig_type);
             buf.extend_from_slice(&fragment[3..]);
@@ -431,7 +416,11 @@ impl NoiseDecryptor {
                 .as_mut()
                 .ok_or_else(|| anyhow!("Sendspin: continuation fragment with none in flight"))?;
             let add_len = fragment.len() - 2;
-            if buf.len() + add_len > MAX_REASSEMBLED {
+            let limit = match buf[0] {
+                BIN_TYPE_JSON => MAX_REASSEMBLED_JSON,
+                _ => MAX_REASSEMBLED_MEDIA,
+            };
+            if buf.len() + add_len > limit {
                 bail!("Sendspin: fragmented message exceeds limit");
             }
             buf.extend_from_slice(&fragment[2..]);
@@ -443,101 +432,6 @@ impl NoiseDecryptor {
             Ok(None)
         }
     }
-}
-
-/// Helper: receive the next non-control WebSocket message within `HANDSHAKE_TIMEOUT`.
-async fn next_ws_frame(socket: &mut WebSocket) -> Result<WsMessage> {
-    loop {
-        let next = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.recv())
-            .await
-            .map_err(|_| anyhow!("Sendspin: handshake timed out"))?;
-        match next {
-            Some(Ok(WsMessage::Ping(data))) => {
-                let _ = socket.send(WsMessage::Pong(data)).await;
-            }
-            Some(Ok(WsMessage::Pong(_))) => continue,
-            Some(Ok(WsMessage::Close(_))) | None => {
-                bail!("Sendspin: peer closed connection during handshake")
-            }
-            Some(Ok(msg)) => return Ok(msg),
-            Some(Err(e)) => bail!("Sendspin: WebSocket error during handshake: {e}"),
-        }
-    }
-}
-
-/// Perform the Sendspin RC1 initial cleartext + Noise `KKpsk2` handshake over an Axum WebSocket.
-pub async fn perform_handshake(
-    socket: &mut WebSocket,
-    identity: &Identity,
-) -> Result<NoiseSession> {
-    // 1. Client -> Server: client/init (cleartext WebSocket text)
-    let client_init = serde_json::to_string(&OutgoingMessage::ClientInit(ClientInit {
-        client_id: identity.client_id(),
-        version: PROTOCOL_VERSION,
-        suite: CIPHER_SUITE_CHACHA.to_string(),
-    }))?;
-    debug!("Sendspin: sending client/init");
-    socket
-        .send(WsMessage::Text(client_init.clone().into()))
-        .await
-        .context("send client/init")?;
-
-    // 2. Server -> Client: server/init (cleartext WebSocket text)
-    let server_init_raw = match next_ws_frame(socket).await? {
-        WsMessage::Text(t) => t.to_string(),
-        other => bail!("Sendspin: expected text server/init, got {other:?}"),
-    };
-    let server_id = match parse_incoming_json(server_init_raw.as_bytes())? {
-        IncomingMessage::ServerInit(init) if init.version == PROTOCOL_VERSION => init.server_id,
-        IncomingMessage::ServerError(err) => {
-            bail!("Sendspin: server rejected client/init: {}", err.reason);
-        }
-        other => bail!("Sendspin: unexpected message instead of server/init: {other:?}"),
-    };
-
-    let server_key_vec = URL_SAFE_NO_PAD
-        .decode(&server_id)
-        .context("decode server_id base64url")?;
-    let server_key: [u8; 32] = server_key_vec
-        .try_into()
-        .map_err(|_| anyhow!("Sendspin: server_id is not a 32-byte Curve25519 key"))?;
-
-    // Exact raw wire bytes of client/init || server/init form the Noise prologue (§7.6).
-    let mut prologue = Vec::with_capacity(client_init.len() + server_init_raw.len());
-    prologue.extend_from_slice(client_init.as_bytes());
-    prologue.extend_from_slice(server_init_raw.as_bytes());
-
-    // 3. Server -> Client: noise/handshake (message 1, cleartext WebSocket text)
-    let msg1_raw = match next_ws_frame(socket).await? {
-        WsMessage::Text(t) => t.to_string(),
-        other => bail!("Sendspin: expected text noise/handshake msg1, got {other:?}"),
-    };
-    let msg1_bytes = match parse_incoming_json(msg1_raw.as_bytes())? {
-        IncomingMessage::NoiseHandshake(h) => URL_SAFE_NO_PAD
-            .decode(&h.data)
-            .context("decode noise message 1 base64url")?,
-        other => bail!("Sendspin: expected noise/handshake msg1, got {other:?}"),
-    };
-
-    let (msg2_bytes, session) = complete_responder_handshake(
-        identity,
-        &server_id,
-        server_key,
-        &prologue,
-        &msg1_bytes,
-        true,
-    )?;
-
-    // 4. Client -> Server: noise/handshake (message 2, cleartext WebSocket text)
-    let msg2_json = serde_json::to_string(&OutgoingMessage::NoiseHandshake(NoiseHandshake {
-        data: URL_SAFE_NO_PAD.encode(&msg2_bytes),
-    }))?;
-    socket
-        .send(WsMessage::Text(msg2_json.into()))
-        .await
-        .context("send noise/handshake msg2")?;
-
-    Ok(session)
 }
 
 /// Core Noise `KKpsk2_25519_ChaChaPoly_SHA256` responder step with injectable ephemeral
@@ -617,7 +511,7 @@ pub fn complete_responder_handshake(
             if payload.psk_category == PskCategory::Sentinel && payload.psk_id == sentinel_id {
                 Ok((SENTINEL_PSK, PskCategory::Sentinel))
             } else if allow_sentinel_fallback {
-                info!(
+                debug!(
                     "Sendspin: no stored {:?} PSK matching server's psk_id; falling back to Sentinel PSK",
                     payload.psk_category
                 );
@@ -638,29 +532,15 @@ pub fn complete_responder_handshake(
             server_id: server_id.to_string(),
             server_key,
             psk_category,
-            handshake_hash: handshake_hash.to_vec(),
+            handshake_hash,
             encryptor: NoiseEncryptor { cipher: tx_cipher },
             decryptor: NoiseDecryptor {
                 cipher: rx_cipher,
                 reassembly: None,
+                takes_media: false,
             },
         },
     ))
-}
-
-/// Send an encrypted JSON message over an Axum WebSocket.
-pub async fn send_encrypted_json(
-    socket: &mut WebSocket,
-    encryptor: &mut NoiseEncryptor,
-    msg: &OutgoingMessage,
-) -> Result<()> {
-    for frame in encryptor.seal_json(msg)? {
-        socket
-            .send(WsMessage::Binary(frame.into()))
-            .await
-            .context("send encrypted Sendspin frame")?;
-    }
-    Ok(())
 }
 
 /// Server-side Noise `KKpsk2` initiator helper for unit & loopback integration tests.
@@ -736,6 +616,7 @@ impl TestInitiator {
             NoiseDecryptor {
                 cipher: rx_cipher,
                 reassembly: None,
+                takes_media: true,
             },
         ))
     }
@@ -884,7 +765,10 @@ mod tests {
         .unwrap();
         let (pt2, _, server_enc, _) = init.read_message2(&msg2).unwrap();
         assert_eq!(pt2, b"{}");
-        (server_enc, client_session.decryptor)
+        let mut decryptor = client_session.decryptor;
+        assert!(!decryptor.takes_media);
+        decryptor.takes_media = true;
+        (server_enc, decryptor)
     }
 
     #[test]
@@ -927,6 +811,20 @@ mod tests {
         let out = dec.open(&frames[2]).unwrap().unwrap();
         assert_eq!(out[0], 4);
         assert_eq!(&out[1..], payload.as_slice());
+    }
+
+    #[test]
+    fn what_comes_in_pieces_has_a_limit() {
+        let arrives = |kind, len, takes_media| {
+            let (mut enc, mut dec) = test_pair();
+            dec.takes_media = takes_media;
+            let frames = enc.seal(kind, &vec![b' '; len]).unwrap();
+            assert!(frames.len() > 1);
+            frames.iter().all(|frame| dec.open(frame).is_ok())
+        };
+        assert!(!arrives(BIN_TYPE_JSON, 70_000, true));
+        assert!(arrives(4, 500_000, true) && !arrives(4, 530_000, true));
+        assert!(!arrives(4, 70_000, false), "strangers have no use for that");
     }
 
     #[test]

@@ -267,7 +267,7 @@ impl Desk {
 
     pub(super) fn show(&self, i: usize, mut playing: Playing) {
         if let Some(track) = &mut playing.track {
-            track.shorten();
+            track.tidy();
         }
         let mut now = self.now();
         // It may take a few seconds to end, but whoever has switched it off is done with it.

@@ -69,6 +69,18 @@ The Encore runs a Wyoming protocol satellite on port 10700, enabling voice assis
 - Text-to-speech playback through the speaker
 - LED ring feedback during voice interaction
 
+## More Than One Speaker
+
+All speakers use the same topics and entity IDs by default, so two of them on one broker get in each other's way. Give each additional speaker an ID of its own: add this line to the `[homeassistant]` section of its `/lsync/encore/config.toml`, then restart it.
+
+```toml
+speaker_id = "kitchen"
+```
+
+Use letters and digits, and a different ID for each speaker. This speaker then appears in Home Assistant as a device of its own, "Encore kitchen", with topics that start with `encore/kitchen/` instead of `encore/`. The `sense` topics move too, from `encore/<device name>/sense/` to `encore/<id>/sense/`, and the old values stay on the broker until somebody deletes them.
+
+Speakers without a `speaker_id` keep the names they have always had. Leave it unset on the speaker your automations already use. Setting it there creates new entities, and the old ones stay behind as unavailable until you delete them.
+
 ## MQTT Topics
 
 For advanced use or custom automations:

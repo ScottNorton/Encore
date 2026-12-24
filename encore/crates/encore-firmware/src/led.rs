@@ -47,6 +47,14 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(1000 / FPS);
 /// How many frames to show the volume arc after a volume change.
 const VOL_ARC_FRAMES: u32 = FPS as u32 * 2; // 2 seconds
 
+/// How much of the remaining way the volume light covers in each frame when the volume
+/// jumps, for example from the dashboard: it glides there.
+const GLIDE: f32 = 0.35;
+
+/// The same while a hand turns the ring. The ring only reports every 100 ms, which already
+/// puts the light behind the hand, so it must not add much of its own.
+const FOLLOW_HAND: f32 = 0.7;
+
 /// Default volume at startup (percent).
 pub const DEFAULT_VOLUME: u8 = 30;
 
@@ -205,6 +213,7 @@ impl Subsystem for LedSubsystem {
         let mut frame_num: u32 = 0;
         let mut vol_arc_countdown: u32 = 0;
         let mut display_volume: f32 = self.volume as f32;
+        let mut turned_by_hand = false;
         let mut is_first_frame: bool = true;
         let mut bin_playback: Option<BinPlayer> = None;
         let mut ticker = interval(FRAME_INTERVAL);
@@ -220,6 +229,7 @@ impl Subsystem for LedSubsystem {
                                 self.volume = (self.volume as u16 + delta).min(100) as u8;
                                 let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                                 vol_arc_countdown = VOL_ARC_FRAMES;
+                                turned_by_hand = true;
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
@@ -235,6 +245,7 @@ impl Subsystem for LedSubsystem {
                                 self.volume = (self.volume as u16).saturating_sub(delta) as u8;
                                 let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                                 vol_arc_countdown = VOL_ARC_FRAMES;
+                                turned_by_hand = true;
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
@@ -283,12 +294,7 @@ impl Subsystem for LedSubsystem {
                     if vol_arc_countdown > 0 {
                         vol_arc_countdown -= 1;
                         let target = self.volume as f32;
-                        let diff = target - display_volume;
-                        if diff.abs() < 0.15 {
-                            display_volume = target;
-                        } else {
-                            display_volume += diff * 0.35;
-                        }
+                        display_volume = next_volume_light(display_volume, target, turned_by_hand);
                         let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
                         let frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
                         if let Ok(mut mcu) = self.mcu.lock() {
@@ -365,6 +371,8 @@ impl Subsystem for LedSubsystem {
                             is_first_frame = true;
                         }
                         Some(LedCmd::SetVolume(level)) => {
+                            // The same value again is only an echo of the turn.
+                            turned_by_hand &= level.min(100) == self.volume;
                             self.volume = level.min(100);
                             let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
                             vol_arc_countdown = VOL_ARC_FRAMES;
@@ -685,6 +693,15 @@ fn volume_color(level: u8) -> (u8, u8, u8) {
     }
 }
 
+/// Where the volume light goes in the next frame, on its way from `shown` to `target`.
+fn next_volume_light(shown: f32, target: f32, turned_by_hand: bool) -> f32 {
+    let way = target - shown;
+    if way.abs() < 0.15 {
+        return target;
+    }
+    shown + way * if turned_by_hand { FOLLOW_HAND } else { GLIDE }
+}
+
 /// Render a smooth, sub-LED anti-aliased volume arc across the 12 outer ring
 /// LEDs plus a subtle center LED, scaled by `brightness` (0-100) and `fade` (0.0..=1.0).
 fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_FRAME_SIZE] {
@@ -870,6 +887,36 @@ mod tests {
         // At full volume + full brightness, the first ring LED carries the red color.
         let frame = render_frame(&LedAnimation::VolumeArc { level: 100 }, 0, 100);
         assert_eq!((frame[0], frame[1], frame[2]), volume_color(100));
+    }
+
+    #[test]
+    fn volume_light_keeps_up_with_a_hand_and_glides_for_a_jump() {
+        const ONE_LED: f32 = 100.0 / 12.0;
+
+        // A quick turn, as measured on a speaker: 10 % in every report, one report every
+        // three frames. The light is there before the next report.
+        let (mut shown, mut target) = (20.0, 20.0);
+        for _ in 0..7 {
+            target += 10.0;
+            for _ in 0..3 {
+                shown = next_volume_light(shown, target, true);
+            }
+            assert!(
+                (target - shown).abs() < ONE_LED / 10.0,
+                "{shown} of {target}"
+            );
+        }
+
+        // A jump from the dashboard takes several small steps and never goes too far.
+        let (mut shown, mut frames) = (10.0, 0);
+        while shown < 90.0 {
+            let next = next_volume_light(shown, 90.0, false);
+            assert!(next > shown && next <= 90.0);
+            assert!(next - shown <= 80.0 * GLIDE + 0.01);
+            shown = next;
+            frames += 1;
+        }
+        assert!((8..=20).contains(&frames), "{frames} frames");
     }
 
     #[test]

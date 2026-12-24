@@ -16,7 +16,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 DEVICE_IP="${1:-$ENCORE_DEVICE_IP}"
 SSH_OPTS="$ENCORE_SSH_OPTS -o ConnectTimeout=5"
-SSH_CMD="sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@$DEVICE_IP"
+SSH_CMD="sshpass -e ssh $SSH_OPTS root@$DEVICE_IP"
 
 KEXEC_MOD="$REPO_ROOT/tools/kexec-module/kernel/kexec-mod.ko"
 REDIR_SO="$REPO_ROOT/tools/kexec-module/user/redir.so"

@@ -8,8 +8,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 DEVICE_IP="${1:-$ENCORE_DEVICE_IP}"
 SSH_OPTS="$ENCORE_SSH_OPTS -o ConnectTimeout=5"
-SSH="sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@$DEVICE_IP"
-SCP="sshpass -p $ENCORE_SSH_PASS scp $SSH_OPTS"
+SSH="sshpass -e ssh $SSH_OPTS root@$DEVICE_IP"
+SCP="sshpass -e scp $SSH_OPTS"
 
 KERNEL_DIR="$REPO_ROOT/firmware/kernel_test"
 KDIR=""

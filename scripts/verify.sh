@@ -3,6 +3,7 @@
 #
 # Built-in checks, no setup needed (these are the ones CI relies on):
 #   - tracked key, certificate, vendor-document, and firmware-image files
+#   - Spotify's logo and player, which only Spotify may pass on
 #   - private-key blocks and well-known token formats in tracked text files
 #   - tracked files larger than MAX_BYTES
 #   - CRLF line endings in tracked shell scripts
@@ -39,6 +40,8 @@ problem() { echo "FAIL: $*"; fail=1; }
 # Never published: keys and certificates, vendor manuals, DSP loader images, and
 # the combined firmware images (they contain stock Harman files).
 BAD_NAMES='(\.(pem|key|p12|pfx|jks|keystore|pdf|ldr|squashfs|img)$|(^|/)83_IMAGE)'
+# Spotify's files: its logo, under its own names or ours, and its player.
+SPOTIFYS='(^|/)((spotify[-_](logo|icon|full|primary)|(full|primary)_logo_(black|white|green)).*\.(svg|png|eps|ai|zip)|[0-9]*-?spotify-.*logo.*\.zip|soloist(_release_.*)?(\.exe|\.tar\.gz|\.zip)?)$'
 KEY_BLOCK='-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----'
 TOKENS='(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{32,}|AIza[0-9A-Za-z_-]{35})'
 SELF=':(exclude)scripts/verify.sh'
@@ -54,6 +57,9 @@ report() {
 echo "=== Tracked files that must not be published ==="
 report "tracked key, certificate, vendor-document, or firmware-image files:" \
     "$(git ls-files | grep -i -E "$BAD_NAMES" || true)"
+
+report "files that belong to Spotify (the build fetches them):" \
+    "$(git ls-files | grep -i -E "$SPOTIFYS" || true)"
 
 echo "=== Private keys and tokens in tracked text ==="
 report "private key block in:" \
@@ -83,6 +89,12 @@ if [ "$HISTORY" = 1 ]; then
             | git cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' \
             | awk '$1 == "blob" { $1 = ""; print }' \
             | grep -i -E "$BAD_NAMES" | sort -u || true)"
+    # shellcheck disable=SC2086
+    report "files that belong to Spotify in history:" \
+        "$(git rev-list --objects $REFS \
+            | git cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' \
+            | awk '$1 == "blob" { print $3 }' \
+            | grep -i -E "$SPOTIFYS" | sort -u || true)"
     # shellcheck disable=SC2086
     report "oversized files in history (size, path):" \
         "$(git rev-list --objects $REFS \

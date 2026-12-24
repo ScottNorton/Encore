@@ -141,6 +141,16 @@ pub async fn speaker_request(
         .await
 }
 
+#[tauri::command]
+pub async fn speaker_picture(
+    connections: State<'_, Connections>,
+    host: String,
+    path: String,
+) -> Result<String, LinkError> {
+    let address = Address::parse(&host)?;
+    connections.link.picture(&address, &path).await
+}
+
 /// Files go over in pieces, because on Android a command can only carry text.
 #[tauri::command]
 pub async fn speaker_upload_start(

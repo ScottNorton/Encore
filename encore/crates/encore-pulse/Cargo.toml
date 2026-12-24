@@ -1,0 +1,19 @@
+[package]
+name = "encore-pulse"
+description = "The libpulse.so.0 that Encore gives to Spotify Soloist, playing into Encore's mixer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+# cdylib: the library itself, built by scripts/build/build_spotify_runtime.py.
+# rlib: so the tests can call it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+encore-audio-link = { path = "../encore-audio-link" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

@@ -82,6 +82,12 @@ impl Link {
         within(ANSWER_TIMEOUT, sent).await
     }
 
+    /// Gets a picture from a speaker the app knows, as a `data:` address.
+    pub async fn picture(&self, address: &Address, path: &str) -> Result<String, LinkError> {
+        let stream = self.connect(address, Newcomers::Refuse).await?;
+        within(ANSWER_TIMEOUT, http::picture(stream, address, path)).await
+    }
+
     /// Starts sending a file of `size` bytes to a speaker the app knows.
     pub async fn upload(
         &self,

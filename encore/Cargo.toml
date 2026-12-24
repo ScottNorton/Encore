@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/encore-firmware",
     "crates/encore-common",
+    "crates/encore-audio-link",
+    "crates/encore-pulse",
     "crates/encore-wasm",
     "crates/encore-app",
     "crates/encore-link",
@@ -26,18 +28,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 async-trait = "0.1"
+# SSH password hashes and their salts.
+sha-crypt = { version = "0.5", default-features = false }
+rand = "0.8"
 futures = "0.3"
 i2cdev = "0.6"
 nix = { version = "0.29", features = ["ioctl", "fs", "mman", "term"] }
-librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
-librespot-playback = { version = "0.8", default-features = false }
-librespot-connect = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
-# No mDNS backend feature: the vendored fork (see [patch.crates-io] below) ships
-# a no-op zeroconf backend so librespot brings up the :48144 HTTP server but
-# advertises nothing. Encore's own mDNS responder is the sole advertiser, which
-# the group-zone logic relies on to rename/suppress the Spotify Connect service.
-librespot-discovery = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
-librespot-metadata = { version = "0.8", default-features = false }
 # No TLS features: Encore talks plain MQTT to the broker, and the default ones
 # would compile in an outdated rustls that nothing uses.
 rumqttc = { version = "0.24", default-features = false }
@@ -55,6 +51,21 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring",
 time = "0.3"
 # Already in the build through rcgen; used directly to read certificate dates.
 x509-parser = { version = "0.18", default-features = false }
+# Primitives for the encryption of Sendspin, Noise KKpsk2_25519_ChaChaPoly_SHA256
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+curve25519-dalek = { version = "4.1", default-features = false }
+getrandom = "0.2"
+# Unpacks Soloist and the libraries it needs.
+flate2 = "1"
+# Fetches Soloist from Spotify. axum brings the first three into the build anyway.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+webpki-roots = "1"
+# The client side of Soloist's WebSocket, which is only reachable from this speaker itself.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [profile.dev]
 panic = "unwind"
@@ -66,22 +77,12 @@ lto = false
 codegen-units = 1
 panic = "unwind"
 
+# For encore-pulse, which travels inside the Encore binary.
+[profile.runtime]
+inherits = "release"
+lto = "fat"
+panic = "abort"
+
 # web-sys is enormous — needs more codegen units to avoid rustc crash on Windows
 [profile.release.package.web-sys]
 codegen-units = 16
-
-# librespot-audio 0.8.0 patched with upstream PR #1722 (CDN failover). librespot
-# 0.8.0 tries only the first CDN URL Spotify returns for a track; when a node
-# answers with a transient non-206 (e.g. a Cloudflare 530), it bails instead of
-# trying the next URL, so every track load fails with StatusCode(530). The patch
-# (vendor/librespot-audio/src/fetch/mod.rs) breaks only on 206 and falls back to
-# the next URL otherwise. Drop this once #1722 ships in a librespot release.
-[patch.crates-io]
-librespot-audio = { path = "vendor/librespot-audio" }
-# Vendored fork of librespot-discovery that adds a no-op zeroconf backend: it
-# brings up the :48144 HTTP server (so the device stays claimable) while
-# advertising nothing, leaving Encore's own AD-bit-tolerant mDNS responder as the
-# single Spotify Connect advertiser. Dropping with-libmdns alone does not work —
-# Discovery::launch() returns Err without a compiled backend and tears the HTTP
-# server down with it.
-librespot-discovery = { path = "crates/vendored/librespot-discovery" }

@@ -5,8 +5,9 @@
 //! here for restore-on-boot.
 
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EncoreConfigFile {
     #[serde(default)]
     pub device: DeviceConfig,
@@ -31,9 +32,9 @@ pub struct EncoreConfigFile {
     #[serde(default)]
     pub group: GroupConfig,
     #[serde(default)]
-    pub debug: DebugConfig,
-    #[serde(default)]
     pub sense: SenseConfig,
+    #[serde(default)]
+    pub sendspin: SendspinConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,12 +57,6 @@ impl Default for DeviceConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
-    #[serde(default = "default_volume")]
-    pub master_volume: u8,
-    #[serde(default = "default_volume")]
-    pub spotify_volume: u8,
-    #[serde(default = "default_volume")]
-    pub bluetooth_volume: u8,
     #[serde(default = "default_duck")]
     pub tts_duck_percent: u8,
     #[serde(default = "default_vol_step")]
@@ -90,9 +85,6 @@ pub struct AudioConfig {
     pub max_volume_reg: u8,
 }
 
-fn default_volume() -> u8 {
-    70
-}
 fn default_duck() -> u8 {
     80
 }
@@ -115,9 +107,6 @@ pub fn default_max_volume_reg() -> u8 {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            master_volume: default_volume(),
-            spotify_volume: default_volume(),
-            bluetooth_volume: default_volume(),
             tts_duck_percent: default_duck(),
             volume_ring_step: default_vol_step(),
             idle_timeout_secs: default_idle_timeout(),
@@ -291,43 +280,39 @@ impl DrcConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpotifyConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    pub cache_path: Option<String>,
-    #[serde(default = "default_bitrate")]
-    pub bitrate: String,
-    #[serde(default = "default_true")]
-    pub gapless: bool,
-    #[serde(default)]
-    pub normalisation: bool,
-    #[serde(default = "default_norm_type")]
-    pub normalisation_type: String,
-    #[serde(default)]
-    pub normalisation_pregain_db: f32,
+    /// Evens out how loud different tracks are: "off", "quiet", "normal", "loud", or "auto" for
+    /// Spotify's own choice.
+    #[serde(default = "default_loudness")]
+    pub loudness: String,
+}
+
+impl SpotifyConfig {
+    /// The setting as Soloist's `--volume-normalization` takes it.
+    pub fn loudness(&self) -> &'static str {
+        ["off", "quiet", "normal", "loud"]
+            .into_iter()
+            .find(|known| *known == self.loudness)
+            .unwrap_or("auto")
+    }
 }
 
 impl Default for SpotifyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            cache_path: None,
-            bitrate: default_bitrate(),
-            gapless: true,
-            normalisation: false,
-            normalisation_type: default_norm_type(),
-            normalisation_pregain_db: 0.0,
+            loudness: default_loudness(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BluetoothConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_true")]
-    pub discoverable: bool,
     /// Mesh mode: when grouped, all members advertise the group name and only
     /// the coordinator stays connectable, so the group looks like one BT
     /// device. Off (default) = normal per-speaker Bluetooth.
@@ -340,32 +325,88 @@ pub struct BluetoothConfig {
     pub latency_target_ms: u16,
 }
 
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mesh_enabled: false,
+            latency_target_ms: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HomeAssistantConfig {
+    #[serde(default)]
     pub enabled: bool,
     pub mqtt_host: Option<String>,
     pub mqtt_port: Option<u16>,
     pub mqtt_user: Option<String>,
     pub mqtt_password: Option<String>,
+    /// Gives this speaker its own MQTT topics and entity IDs, so that several can share a
+    /// broker. Unset keeps the names every speaker has used so far.
+    #[serde(default, deserialize_with = "text_or_number")]
+    pub speaker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WyomingConfig {
+    #[serde(default)]
     pub enabled: bool,
     pub server_host: Option<String>,
     pub server_port: Option<u16>,
+    /// IPv4 address of the Home Assistant that may use the voice satellite.
+    /// Home Assistant stores only a host and port for a Wyoming device, so its
+    /// address is the one thing the speaker can check.
+    pub allowed_ip: Option<String>,
+}
+
+impl WyomingConfig {
+    /// The one address that may connect, or `None` when the voice port must
+    /// stay closed: voice is off, or no usable address is set.
+    pub fn allowed_client(&self) -> Option<Ipv4Addr> {
+        if !self.enabled {
+            return None;
+        }
+        parse_client_ip(self.allowed_ip.as_deref()?)
+    }
+}
+
+/// Parse the address of a single IPv4 host. Host names, ranges and addresses
+/// that can never be one host (such as `0.0.0.0`) are rejected, so nothing a
+/// user types can come to mean "anyone".
+pub fn parse_client_ip(text: &str) -> Option<Ipv4Addr> {
+    let ip: Ipv4Addr = text.trim().parse().ok()?;
+    let one_host = !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast();
+    one_host.then_some(ip)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NetworkConfig {
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
-    #[serde(default = "default_true", alias = "ap_fallback")]
-    pub ap_keep_alive: bool,
     /// Custom AP SSID override. If unset, defaults to `Invoke-XXXX` (MAC-based).
     pub ap_ssid: Option<String>,
     /// Custom AP password override. If unset, defaults to `ridiculous`.
     pub ap_password: Option<String>,
+    /// Extra host names the dashboard may be opened under, each as a whole
+    /// (e.g. ["speaker.example.com"]). Names home networks use always work.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Normalize one host name: lower case, without a trailing dot. Wildcards, bare
+/// endings, ports and URLs are rejected, so an entry can only ever mean one name.
+pub fn parse_host_name(text: &str) -> Option<String> {
+    let name = text.trim().to_ascii_lowercase();
+    let name = name.strip_suffix('.').unwrap_or(&name);
+    let valid = name.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    valid.then(|| name.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,19 +480,10 @@ impl Default for GroupConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct DebugConfig {
-    #[serde(default = "default_debug_mode")]
-    pub default_mode: String,
-    #[serde(default)]
-    pub overrides: std::collections::HashMap<String, String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SenseConfig {
     pub enabled: bool,
-    pub channels: String,      // "left" | "both"
     pub activity_db: f32,      // dB over noise floor to call "activity"
     pub attack_frames: u32,    // consecutive over-threshold frames before Activity
     pub quiet_timeout_s: u32,  // sub-threshold seconds -> decay to Quiet
@@ -463,7 +495,6 @@ impl Default for SenseConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            channels: "left".into(),
             activity_db: 12.0,
             attack_frames: 6,
             quiet_timeout_s: 30,
@@ -474,49 +505,59 @@ impl Default for SenseConfig {
     }
 }
 
+/// Text, or a whole number written without quotes. Anything else counts as not set: an error
+/// here would make the whole file unreadable, and the speaker would lose its WiFi settings.
+fn text_or_number<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Value::deserialize(from)? {
+        Value::Text(text) => Some(text),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Other(_) => None,
+    })
+}
+
 fn default_true() -> bool {
     true
 }
-fn default_bitrate() -> String {
-    "320".into()
-}
-fn default_norm_type() -> String {
+pub(crate) fn default_loudness() -> String {
     "auto".into()
 }
-fn default_debug_mode() -> String {
-    "production".into()
+/// Sendspin (Music Assistant) synchronized audio player configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SendspinConfig {
+    /// Enable the Sendspin player and its `_sendspin._tcp` mDNS advertisement.
+    pub enabled: bool,
+    /// TCP port that servers connect to.
+    pub port: u16,
+    /// Admit servers without pairing, which isn't implemented yet.
+    pub unpaired_access: bool,
+    /// How much earlier than scheduled to play, 0-5000 ms.
+    pub output_delay_ms: u32,
+    /// The server that played here last. It goes first if two connect and neither plays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_server: Option<String>,
 }
 
-impl Default for EncoreConfigFile {
+impl SendspinConfig {
+    /// The most that the protocol allows.
+    pub const MOST_DELAY_MS: u32 = 5000;
+}
+
+impl Default for SendspinConfig {
     fn default() -> Self {
         Self {
-            device: DeviceConfig::default(),
-            audio: AudioConfig::default(),
-            eq: EqConfig::default(),
-            drc: DrcConfig::default(),
-            spotify: SpotifyConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            bluetooth: BluetoothConfig {
-                enabled: true,
-                discoverable: true,
-                mesh_enabled: false,
-                latency_target_ms: 0, // 0 = firmware default
-            },
-            homeassistant: HomeAssistantConfig::default(),
-            wyoming: WyomingConfig::default(),
-            network: NetworkConfig {
-                ap_keep_alive: true,
-                ..Default::default()
-            },
-            vpn: VpnConfig::default(),
-            group: GroupConfig::default(),
-            debug: DebugConfig {
-                default_mode: "production".into(),
-                ..Default::default()
-            },
-            sense: SenseConfig::default(),
+            enabled: false,
+            port: 8928,
+            unpaired_access: false,
+            output_delay_ms: 0,
+            last_server: None,
         }
     }
 }
@@ -525,15 +566,38 @@ impl EncoreConfigFile {
     /// Load config from TOML file, or return defaults if file doesn't exist
     #[cfg(feature = "toml")]
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&content)?)
-        } else {
-            Ok(Self::default())
-        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        // Only the line number: toml's own message quotes the line, which may hold a
+        // password, and callers log this error.
+        toml::from_str(&content).map_err(|e| {
+            let start = e.span().map_or(0, |s| s.start);
+            let line = 1 + content.bytes().take(start).filter(|b| *b == b'\n').count();
+            anyhow::anyhow!("not a valid config, look at line {line}")
+        })
+    }
+
+    /// Where `save` keeps config files that couldn't be read: `config.toml.bad`, then
+    /// `config.toml.bad2` and so on, so a second mistake doesn't cost the first copy.
+    pub fn damaged_copies(path: &std::path::Path) -> [std::path::PathBuf; 5] {
+        ["", "2", "3", "4", "5"].map(|n| path.with_extension(format!("toml.bad{n}")))
+    }
+
+    /// Move the file at `path` to the first free name, or over the last if all are taken.
+    #[cfg(feature = "toml")]
+    fn keep_damaged(path: &std::path::Path) -> std::io::Result<()> {
+        let copies = Self::damaged_copies(path);
+        let free = copies.iter().find(|copy| !copy.exists());
+        std::fs::rename(path, free.unwrap_or(&copies[4]))
     }
 
     /// Save config to TOML file.
+    ///
+    /// A file that is there but can't be read, for example after a typo, is moved to
+    /// one of `damaged_copies` first. If that fails, nothing is saved.
     ///
     /// Atomic: a plain truncate-in-place write (`std::fs::write`) leaves
     /// config.toml empty or half-written if power is cut or the watchdog restarts
@@ -542,32 +606,94 @@ impl EncoreConfigFile {
     /// and every other setting. Write a temp sibling, fsync it, then rename over
     /// the target (atomic on the same filesystem), so a reader always sees either
     /// the complete old file or the complete new one, never a partial one.
+    ///
+    /// Only root may read it, because it holds the Wi-Fi and MQTT passwords.
     #[cfg(feature = "toml")]
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        use std::io::Write;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // Several subsystems save, and they share the temp file.
+        static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        let new = write_beside(path, toml::to_string_pretty(self)?.as_bytes())?;
+        if Self::load(path).is_err() {
+            if let Err(e) = Self::keep_damaged(path) {
+                let _ = std::fs::remove_file(&new);
+                anyhow::bail!("could not keep the damaged config, so nothing was saved: {e}");
+            }
         }
-        let content = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(content.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        // Best-effort: fsync the directory so the rename itself is durable across
-        // a power cut on flash. Not supported everywhere, so ignore failures.
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
-        }
-        Ok(())
+        Ok(put_in_place(&new, path)?)
     }
+}
+
+/// Writes a file that only its owner can read. After a power cut there is either the old one or the
+/// new one, but never half of it.
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    put_in_place(&write_beside(path, data)?, path)
+}
+
+/// The first half of that: the new file is complete, but still has another name.
+fn write_beside(path: &std::path::Path, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut new = path.as_os_str().to_owned();
+    new.push(".tmp");
+    // A leftover from an interrupted save would keep its old permissions.
+    let _ = std::fs::remove_file(&new);
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    let mut file = how.open(&new)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(new.into())
+}
+
+fn put_in_place(new: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(new, path)?;
+    // Best-effort: fsync the directory so the rename itself is durable across
+    // a power cut on flash. Not supported everywhere, so ignore failures.
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_may_leave_out_any_setting() {
+        // One missing line must not cost the owner the whole file.
+        for section in [
+            "device",
+            "audio",
+            "eq",
+            "drc",
+            "spotify",
+            "bluetooth",
+            "homeassistant",
+            "wyoming",
+            "network",
+            "vpn",
+            "group",
+            "sense",
+        ] {
+            let parsed = toml::from_str::<EncoreConfigFile>(&format!("[{section}]\n"));
+            assert!(parsed.is_ok(), "[{section}]: {}", parsed.unwrap_err());
+        }
+
+        let text =
+            "[homeassistant]\nmqtt_host = \"broker.example\"\n\n[wyoming]\nserver_port = 10700\n";
+        let config: EncoreConfigFile = toml::from_str(text).unwrap();
+        assert!(!config.homeassistant.enabled && !config.wyoming.enabled);
+        assert_eq!(
+            config.homeassistant.mqtt_host.as_deref(),
+            Some("broker.example")
+        );
+    }
 
     #[test]
     fn drc_config_to_state_applies_single_band() {
@@ -650,32 +776,26 @@ mod tests {
     fn defaults_are_sane() {
         let cfg = EncoreConfigFile::default();
         assert_eq!(cfg.device.name, "Encore");
-        assert_eq!(cfg.audio.master_volume, 70);
-        assert_eq!(cfg.audio.spotify_volume, 70);
-        assert_eq!(cfg.audio.bluetooth_volume, 70);
         assert_eq!(cfg.audio.tts_duck_percent, 80);
         assert_eq!(cfg.audio.volume_ring_step, 2);
         assert!(cfg.spotify.enabled);
-        assert_eq!(cfg.spotify.bitrate, "320");
-        assert!(cfg.spotify.gapless);
-        assert!(!cfg.spotify.normalisation);
-        assert_eq!(cfg.spotify.normalisation_type, "auto");
-        assert_eq!(cfg.spotify.normalisation_pregain_db, 0.0);
+        assert_eq!(cfg.spotify.loudness(), "auto");
         assert!(cfg.bluetooth.enabled);
-        assert!(cfg.bluetooth.discoverable);
         assert!(!cfg.homeassistant.enabled);
         assert!(!cfg.wyoming.enabled);
-        assert!(cfg.network.ap_keep_alive);
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
-        assert_eq!(cfg.debug.default_mode, "production");
+        assert!(!cfg.sendspin.enabled);
+        assert!(!cfg.sendspin.unpaired_access);
+        assert_eq!(cfg.sendspin.port, 8928);
+        assert_eq!(cfg.sendspin.output_delay_ms, 0);
     }
 
     #[test]
     fn parse_empty_toml_uses_defaults() {
         let cfg: EncoreConfigFile = toml::from_str("").unwrap();
         assert_eq!(cfg.device.name, "Encore");
-        assert_eq!(cfg.audio.master_volume, 70);
+        assert_eq!(cfg.audio.tts_duck_percent, 80);
         // Spotify defaults to enabled=true whether section is present or not.
         assert!(cfg.spotify.enabled);
     }
@@ -687,7 +807,7 @@ mod tests {
 name = "Living Room"
 
 [audio]
-master_volume = 50
+volume_ring_step = 5
 
 [homeassistant]
 enabled = true
@@ -696,9 +816,8 @@ mqtt_port = 1883
 "#;
         let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.device.name, "Living Room");
-        assert_eq!(cfg.audio.master_volume, 50);
+        assert_eq!(cfg.audio.volume_ring_step, 5);
         // Unspecified audio fields keep defaults
-        assert_eq!(cfg.audio.spotify_volume, 70);
         assert_eq!(cfg.audio.tts_duck_percent, 80);
         // HA is enabled with config
         assert!(cfg.homeassistant.enabled);
@@ -707,8 +826,9 @@ mqtt_port = 1883
             Some("192.168.1.100")
         );
         assert_eq!(cfg.homeassistant.mqtt_port, Some(1883));
-        // Spotify defaults to enabled even when section is absent
+        // Both are on even when their section is absent
         assert!(cfg.spotify.enabled);
+        assert!(cfg.bluetooth.enabled);
     }
 
     #[test]
@@ -718,9 +838,6 @@ mqtt_port = 1883
                 name: "Test Speaker".into(),
             },
             audio: AudioConfig {
-                master_volume: 42,
-                spotify_volume: 80,
-                bluetooth_volume: 60,
                 tts_duck_percent: 50,
                 volume_ring_step: 3,
                 idle_timeout_secs: 10,
@@ -733,16 +850,10 @@ mqtt_port = 1883
             drc: DrcConfig::default(),
             spotify: SpotifyConfig {
                 enabled: false,
-                cache_path: Some("/tmp/spotify".into()),
-                bitrate: "160".into(),
-                gapless: false,
-                normalisation: true,
-                normalisation_type: "album".into(),
-                normalisation_pregain_db: -3.0,
+                loudness: "quiet".into(),
             },
             bluetooth: BluetoothConfig {
                 enabled: true,
-                discoverable: false,
                 mesh_enabled: false,
                 latency_target_ms: 0,
             },
@@ -752,40 +863,38 @@ mqtt_port = 1883
                 mqtt_port: Some(1883),
                 mqtt_user: Some("user".into()),
                 mqtt_password: Some("pass".into()),
+                speaker_id: Some("kitchen".into()),
             },
             wyoming: WyomingConfig {
                 enabled: true,
                 server_host: Some("ha.local".into()),
                 server_port: Some(10300),
+                allowed_ip: Some("192.168.1.10".into()),
             },
             network: NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
                 wifi_password: Some("secret".into()),
-                ap_keep_alive: false,
                 ..Default::default()
             },
             vpn: VpnConfig::default(),
             group: GroupConfig::default(),
-            debug: DebugConfig {
-                default_mode: "trace".into(),
-                overrides: [("audio".to_string(), "hold".to_string())].into(),
-            },
             sense: SenseConfig::default(),
+            sendspin: SendspinConfig {
+                enabled: true,
+                port: 8929,
+                unpaired_access: false,
+                output_delay_ms: 45,
+                last_server: Some("someone".into()),
+            },
         };
 
         let toml_str = toml::to_string_pretty(&original).unwrap();
         let parsed: EncoreConfigFile = toml::from_str(&toml_str).unwrap();
 
         assert_eq!(parsed.device.name, "Test Speaker");
-        assert_eq!(parsed.audio.master_volume, 42);
+        assert_eq!(parsed.audio.tts_duck_percent, 50);
         assert!(!parsed.spotify.enabled);
-        assert_eq!(parsed.spotify.cache_path.as_deref(), Some("/tmp/spotify"));
-        assert_eq!(parsed.spotify.bitrate, "160");
-        assert!(!parsed.spotify.gapless);
-        assert!(parsed.spotify.normalisation);
-        assert_eq!(parsed.spotify.normalisation_type, "album");
-        assert!((parsed.spotify.normalisation_pregain_db - (-3.0)).abs() < f32::EPSILON);
-        assert!(!parsed.bluetooth.discoverable);
+        assert_eq!(parsed.spotify.loudness(), "quiet");
         assert!(parsed.homeassistant.enabled);
         assert_eq!(
             parsed.homeassistant.mqtt_host.as_deref(),
@@ -793,20 +902,47 @@ mqtt_port = 1883
         );
         assert!(parsed.wyoming.enabled);
         assert_eq!(parsed.wyoming.server_port, Some(10300));
+        assert_eq!(parsed.wyoming.allowed_ip.as_deref(), Some("192.168.1.10"));
         assert_eq!(parsed.network.wifi_ssid.as_deref(), Some("MyWifi"));
-        assert!(!parsed.network.ap_keep_alive);
-        assert_eq!(parsed.debug.default_mode, "trace");
-        assert_eq!(
-            parsed.debug.overrides.get("audio").map(|s| s.as_str()),
-            Some("hold")
-        );
+    }
+
+    #[test]
+    fn no_speaker_id_makes_the_file_unreadable() {
+        let read = |line: &str| {
+            let file = format!(
+                "[homeassistant]\nenabled = true\n{line}\n[network]\nwifi_ssid = \"Home\"\n"
+            );
+            let cfg: EncoreConfigFile = toml::from_str(&file).expect(line);
+            assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("Home"));
+            assert!(cfg.homeassistant.enabled);
+            cfg
+        };
+        for (line, id) in [
+            ("speaker_id = \"kitchen\"", Some("kitchen")),
+            ("speaker_id = \"2\"", Some("2")),
+            ("speaker_id = 2", Some("2")),
+            ("speaker_id = -2", None),
+            ("speaker_id = 2.5", None),
+            ("speaker_id = true", None),
+            ("speaker_id = [\"kitchen\"]", None),
+            ("speaker_id = { name = \"kitchen\" }", None),
+            ("speaker_id = 2026-01-01", None),
+            ("", None),
+        ] {
+            let cfg = read(line);
+            assert_eq!(cfg.homeassistant.speaker_id.as_deref(), id, "{line}");
+            // The speaker writes the file too, and has to understand what it wrote.
+            let again: EncoreConfigFile =
+                toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+            assert_eq!(again.homeassistant.speaker_id.as_deref(), id, "{line}");
+        }
     }
 
     #[test]
     fn load_nonexistent_file_returns_defaults() {
         let cfg = EncoreConfigFile::load(std::path::Path::new("/nonexistent/config.toml")).unwrap();
         assert_eq!(cfg.device.name, "Encore");
-        assert_eq!(cfg.audio.master_volume, 70);
+        assert_eq!(cfg.audio.tts_duck_percent, 80);
     }
 
     #[test]
@@ -827,6 +963,99 @@ mqtt_port = 1883
 
         // Cleanup
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty folder for one test, and the config path in it.
+    fn test_config(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("encore_test_{name}"));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    /// A duplicate key, as left by a hand edit.
+    const DAMAGED: &str = "[network]\nwifi_ssid = \"Home\"\nwifi_password = \"hunter2\"\nwifi_password = \"hunter2\"\n";
+
+    #[test]
+    fn a_damaged_file_is_kept_on_save() {
+        let path = test_config("damaged");
+        let [kept, second, ..] = EncoreConfigFile::damaged_copies(&path);
+        std::fs::write(&path, DAMAGED).unwrap();
+
+        // Saving settings starts a new file and keeps the damaged one.
+        EncoreConfigFile::default().save(&path).unwrap();
+        assert!(EncoreConfigFile::load(&path).is_ok());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), DAMAGED);
+
+        // Later saves replace a valid file and leave the kept one alone.
+        EncoreConfigFile::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), DAMAGED);
+        assert!(!path.with_extension("toml.tmp").exists());
+
+        // A second mistake doesn't cost the first copy.
+        std::fs::write(&path, "oops").unwrap();
+        EncoreConfigFile::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), DAMAGED);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "oops");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn saves_at_the_same_time_keep_the_damaged_file() {
+        let path = test_config("same_time");
+        std::fs::write(&path, DAMAGED).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| EncoreConfigFile::default().save(&path).unwrap());
+            }
+        });
+        let [kept, second, ..] = EncoreConfigFile::damaged_copies(&path);
+        assert!(EncoreConfigFile::load(&path).is_ok());
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), DAMAGED);
+        assert!(!second.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_counts_as_damaged() {
+        let path = test_config("not_text");
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(EncoreConfigFile::load(&path).is_err());
+        EncoreConfigFile::default().save(&path).unwrap();
+        let kept = std::fs::read(&EncoreConfigFile::damaged_copies(&path)[0]).unwrap();
+        assert_eq!(kept, [0xff, 0xfe, 0x00]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn nothing_is_saved_when_the_damaged_file_cannot_be_kept() {
+        let path = test_config("cannot_keep");
+        std::fs::write(&path, DAMAGED).unwrap();
+        // Folders with something in them can't be replaced by a file.
+        for copy in EncoreConfigFile::damaged_copies(&path) {
+            std::fs::create_dir_all(copy.join("x")).unwrap();
+        }
+        assert!(EncoreConfigFile::default().save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DAMAGED);
+        assert!(!path.with_extension("toml.tmp").exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn load_errors_name_the_line_but_not_what_is_in_it() {
+        let path = test_config("error_text");
+        for (content, line) in [
+            (DAMAGED, "line 4"),
+            ("[network]\nwifi_password = \"hunter2\n", "line 2"),
+            ("[homeassistant]\nenabled = \"hunter2\"\n", "line 2"),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let e = EncoreConfigFile::load(&path).unwrap_err();
+            let text = format!("{e} {e:#} {e:?}");
+            assert!(text.contains(line), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -850,6 +1079,12 @@ mqtt_port = 1883
         assert_eq!(EncoreConfigFile::load(&path).unwrap().device.name, "B");
         // The temp sibling must not linger after a successful save.
         assert!(!path.with_extension("toml.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "it holds passwords");
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -858,45 +1093,68 @@ mqtt_port = 1883
     fn section_present_but_field_missing_uses_serde_default() {
         // When [spotify] section exists but `enabled` is omitted,
         // serde uses field-level default = "default_true" → enabled=true
+        // The other settings are from before Encore 0.2 and mean nothing any more.
         let toml_str = r#"
 [spotify]
 cache_path = "/tmp/spotify"
+bitrate = "160"
+loudness = "deafening"
 "#;
         let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
         assert!(cfg.spotify.enabled); // field-level default kicks in
-        assert_eq!(cfg.spotify.cache_path.as_deref(), Some("/tmp/spotify"));
+        assert_eq!(cfg.spotify.loudness(), "auto", "nothing else gets through");
     }
 
     #[test]
-    fn ap_fallback_alias_maps_to_ap_keep_alive() {
-        // The legacy field name `ap_fallback` is a serde alias for `ap_keep_alive`.
-        let toml_str = r#"
+    fn network_section_from_before_allowed_hosts_still_loads() {
+        let cfg: EncoreConfigFile = toml::from_str("[network]\nwifi_ssid = \"MyWifi\"\n").unwrap();
+        assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("MyWifi"));
+        assert!(cfg.network.allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn a_host_name_entry_means_exactly_one_name() {
+        assert_eq!(
+            parse_host_name(" Speaker.Example.com. ").as_deref(),
+            Some("speaker.example.com")
+        );
+        for bad in [
+            "",
+            ".",
+            "*",
+            "*.example.com",
+            ".example.com",
+            "speaker..example.com",
+            "speaker.example.com:443",
+            "https://speaker.example.com",
+            "speaker.example.com/",
+            "a.example b.example",
+            "[::1]",
+        ] {
+            assert_eq!(parse_host_name(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn settings_that_are_gone_do_no_harm() {
+        let text = r#"
 [network]
+wifi_ssid = "Home"
 ap_fallback = false
-"#;
-        let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
-        assert!(!cfg.network.ap_keep_alive);
-    }
-
-    #[test]
-    fn ap_fallback_alias_true_value() {
-        let toml_str = r#"
-[network]
-ap_fallback = true
-"#;
-        let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
-        assert!(cfg.network.ap_keep_alive);
-    }
-
-    #[test]
-    fn ap_keep_alive_canonical_name_still_parses() {
-        // The canonical field name continues to work alongside the alias.
-        let toml_str = r#"
-[network]
 ap_keep_alive = false
+
+[debug]
+default_mode = "hold"
+[debug.overrides]
+audio = "hold"
+
+[sense]
+enabled = true
+channels = "both"
 "#;
-        let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
-        assert!(!cfg.network.ap_keep_alive);
+        let cfg: EncoreConfigFile = toml::from_str(text).unwrap();
+        assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("Home"));
+        assert!(cfg.sense.enabled);
     }
 
     #[test]
@@ -993,7 +1251,48 @@ ap_keep_alive = false
         assert_eq!(cfg.sense.quiet_timeout_s, 30); // omitted -> default
         let def = SenseConfig::default();
         assert!(!def.enabled);
-        assert_eq!(def.channels, "left");
+    }
+
+    #[test]
+    fn wyoming_section_from_before_allowed_ip_still_loads() {
+        let cfg: EncoreConfigFile = toml::from_str(
+            "[device]\nname = \"Den\"\n[wyoming]\nenabled = true\nserver_host = \"ha.local\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.device.name, "Den");
+        assert!(cfg.wyoming.enabled);
+        // On, but with no address set nobody may connect.
+        assert_eq!(cfg.wyoming.allowed_client(), None);
+        // A section without `enabled` is off, not a parse error.
+        let cfg: EncoreConfigFile =
+            toml::from_str("[wyoming]\nallowed_ip = \"192.168.1.10\"\n").unwrap();
+        assert_eq!(cfg.wyoming.allowed_client(), None);
+    }
+
+    #[test]
+    fn wyoming_allows_one_valid_address_only_while_enabled() {
+        let mut cfg = WyomingConfig {
+            enabled: true,
+            allowed_ip: Some(" 192.168.1.10 ".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.allowed_client(), Some(Ipv4Addr::new(192, 168, 1, 10)));
+        cfg.enabled = false;
+        assert_eq!(cfg.allowed_client(), None);
+
+        for bad in [
+            "",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.251",
+            "192.168.1.0/24",
+            "192.168.1.10:10700",
+            "homeassistant.local",
+            "*",
+            "::1",
+        ] {
+            assert_eq!(parse_client_ip(bad), None, "accepted {bad:?}");
+        }
     }
 
     #[test]

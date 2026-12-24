@@ -41,6 +41,16 @@ pub async fn get(path: &str) -> Result<String, String> {
     }
 }
 
+/// An address to load a picture of the speaker's from, given its path there.
+pub async fn picture(path: &str) -> Option<String> {
+    if !dom::has_tauri() {
+        return Some(format!("{}{path}", origin()));
+    }
+    let args = json!({ "host": host(), "path": path });
+    let picture = invoke("speaker_picture", &to_js(&args)).await;
+    picture.ok()?.as_string()
+}
+
 /// Sends a file, and reports how many bytes of it are gone.
 pub async fn upload(
     path: &str,

@@ -5,6 +5,9 @@
 //! LLM -> piper). Mic audio comes from the native ALSA capture
 //! pipeline (16kHz mono S16) and is streamed as `audio-chunk` events.
 //! TTS responses play via MixerSlot.
+//!
+//! The port is open only while voice is on and a Home Assistant address is set,
+//! and only that address may connect. Saving the settings opens or closes it at once.
 
 pub mod protocol;
 
@@ -15,7 +18,7 @@ use crate::audio::mixer::MixerSlot;
 #[cfg(target_os = "linux")]
 use crate::audio::resample::resample_linear;
 #[cfg(target_os = "linux")]
-use crate::subsystem::{Subsystem, SubsystemContext};
+use crate::subsystem::{Subsystem, SubsystemContext, SubsystemHealth};
 #[cfg(target_os = "linux")]
 use crate::wakeword::VoiceCmd;
 #[cfg(target_os = "linux")]
@@ -23,15 +26,21 @@ use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
 use encore_common::protocol::SubsystemState;
 #[cfg(target_os = "linux")]
-use protocol::{read_event, write_event, WyomingEvent};
+use protocol::{read_event, tts_rate, write_event, WyomingEvent};
 #[cfg(target_os = "linux")]
 use serde_json::json;
 #[cfg(target_os = "linux")]
+use std::net::{IpAddr, Ipv4Addr};
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use tokio::io::BufReader;
 #[cfg(target_os = "linux")]
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(target_os = "linux")]
+use tokio::sync::watch;
 #[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
 
@@ -52,22 +61,54 @@ const MIC_CHANNELS: u16 = 1;
 #[cfg(target_os = "linux")]
 const MIXER_RATE: u32 = 48000;
 
+/// How long a client has to finish the handshake. Home Assistant sends
+/// `run-satellite` as soon as it connects, and gives up on `describe` after 5s.
+#[cfg(target_os = "linux")]
+const HANDSHAKE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
+
+/// Least time between log lines about refused connections.
+#[cfg(target_os = "linux")]
+const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// When someone last talked to the assistant on this speaker.
+static LAST_USE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn note_use() {
+    *LAST_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+/// Whether someone talked to the assistant on this speaker within the last `time`.
+pub fn was_used_within(time: std::time::Duration) -> bool {
+    let last = LAST_USE.lock().unwrap_or_else(|e| e.into_inner());
+    last.is_some_and(|at| at.elapsed() < time)
+}
+
 /// Wyoming voice satellite subsystem.
 #[cfg(target_os = "linux")]
 pub struct WyomingSubsystem {
     port: u16,
     name: String,
+    /// The one address that may connect, or `None` to keep the port closed.
+    access_rx: watch::Receiver<Option<Ipv4Addr>>,
     slot: Arc<MixerSlot>,
-    mic_rx: Option<CaptureConsumer>,
+    /// Lent to each session, so ending one abruptly can't lose the mic.
+    mic_rx: CaptureConsumer,
     voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
     led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
     trigger_rx: Option<tokio::sync::mpsc::Receiver<()>>,
-    suspend_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    /// `true` while another speaker of the group decides what plays here.
+    following: watch::Receiver<bool>,
 }
 
 #[cfg(target_os = "linux")]
 impl WyomingSubsystem {
     pub fn new(
+        access_rx: watch::Receiver<Option<Ipv4Addr>>,
+        following: watch::Receiver<bool>,
         slot: Arc<MixerSlot>,
         mic_rx: CaptureConsumer,
         voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
@@ -79,18 +120,24 @@ impl WyomingSubsystem {
         Self {
             port: port.unwrap_or(DEFAULT_PORT),
             name: name.unwrap_or_else(|| DEFAULT_NAME.to_string()),
+            access_rx,
             slot,
-            mic_rx: Some(mic_rx),
+            mic_rx,
             voice_cmd_tx,
             led_tx,
             trigger_rx,
-            suspend_rx: None,
+            following,
         }
     }
 
-    /// Set the suspend channel for group sync (follower mode pauses Wyoming).
-    pub fn set_suspend_rx(&mut self, rx: tokio::sync::watch::Receiver<bool>) {
-        self.suspend_rx = Some(rx);
+    /// Open the voice port. Dropping the listener closes it.
+    fn listen(&self) -> Result<tokio::net::TcpListener> {
+        let socket = tokio::net::TcpSocket::new_v4().context("create Wyoming socket")?;
+        socket.set_reuseaddr(true).ok();
+        socket
+            .bind(std::net::SocketAddr::from(([0, 0, 0, 0], self.port)))
+            .context("bind Wyoming TCP")?;
+        socket.listen(128).context("listen Wyoming TCP")
     }
 }
 
@@ -130,26 +177,68 @@ impl Subsystem for WyomingSubsystem {
         "wyoming"
     }
 
+    fn can_restart(&self) -> bool {
+        true
+    }
+
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
-        ctx.health.set_state(SubsystemState::Running);
+        let mut refused_logged: Option<Instant> = None;
 
-        let socket = tokio::net::TcpSocket::new_v4().context("create Wyoming socket")?;
-        socket.set_reuseaddr(true).ok();
-        socket
-            .bind(std::net::SocketAddr::from(([0, 0, 0, 0], self.port)))
-            .context("bind Wyoming TCP")?;
-        let listener = socket.listen(128).context("listen Wyoming TCP")?;
-
-        info!("Wyoming: listening on port {}", self.port);
-        let has_suspend = self.suspend_rx.is_some();
-        let (_suspend_dummy_tx, suspend_dummy_rx) = tokio::sync::watch::channel(false);
-        let mut suspend_rx = self.suspend_rx.take().unwrap_or(suspend_dummy_rx);
-        let mut suspended = false;
+        // The open port and who may use it. `None` while voice is closed.
+        let mut open: Option<(tokio::net::TcpListener, Ipv4Addr)> = None;
+        self.access_rx.mark_changed();
 
         loop {
             tokio::select! {
-                accept = listener.accept(), if !suspended => {
+                biased;
+                _ = ctx.shutdown.recv() => {
+                    info!("Wyoming: shutdown");
+                    break;
+                }
+                Ok(()) = self.access_rx.changed() => {
+                    // Close the old port before opening the new one.
+                    drop(open.take());
+                    let access = *self.access_rx.borrow_and_update();
+                    match access {
+                        Some(allowed) => {
+                            open = Some((self.listen()?, allowed));
+                            ctx.health.set_state(SubsystemState::Running);
+                            info!("Wyoming: port {} open to {}", self.port, allowed);
+                        }
+                        None => {
+                            ctx.health.set_state(SubsystemState::Stopped);
+                            info!(
+                                "Wyoming: port closed (voice is off, or has no valid Home Assistant IP address)"
+                            );
+                        }
+                    }
+                }
+                Ok(()) = self.following.changed() => {
+                    if *self.following.borrow_and_update() {
+                        info!("Wyoming: suspended by group (follower mode)");
+                        self.slot.set_active(false);
+                    } else {
+                        // The voice slot is activated per session.
+                        info!("Wyoming: resumed by group");
+                    }
+                }
+                (accept, allowed) = async {
+                    match &open {
+                        Some((listener, allowed)) => (listener.accept().await, *allowed),
+                        None => std::future::pending().await,
+                    }
+                }, if !*self.following.borrow() => {
                     match accept {
+                        Ok((_, addr)) if addr.ip() != IpAddr::V4(allowed) => {
+                            if refused_logged.is_none_or(|t| t.elapsed() >= REFUSED_LOG_INTERVAL) {
+                                refused_logged = Some(Instant::now());
+                                warn!(
+                                    "Wyoming: refused {}, only {} may connect",
+                                    addr.ip(),
+                                    allowed
+                                );
+                            }
+                        }
                         Ok((stream, addr)) => {
                             info!("Wyoming: client connected from {}", addr);
                             // Detect a half-open HA connection in ~35s instead of never.
@@ -157,44 +246,41 @@ impl Subsystem for WyomingSubsystem {
                             let (read_half, write_half) = stream.into_split();
                             let mut reader = BufReader::new(read_half);
 
-                            let trigger_rx = self.trigger_rx.take();
-                            let mic_rx = self.mic_rx.take();
+                            let mut is_over = false;
                             let mut session = Session::new(
                                 &self.name, self.slot.clone(),
-                                mic_rx, self.voice_cmd_tx.clone(),
-                                self.led_tx.clone(), trigger_rx,
+                                self.voice_cmd_tx.clone(), self.led_tx.clone(),
                             );
-                            match session.run(&mut reader, write_half, &ctx).await {
-                                Ok(()) => info!("Wyoming: session ended normally"),
-                                Err(e) => warn!("Wyoming: session error: {}", e),
+                            tokio::select! {
+                                biased;
+                                _ = ctx.shutdown.recv() => is_over = true,
+                                // Voice was switched off or its address changed: hang
+                                // up now. The outer loop then applies the new setting.
+                                Ok(()) = self.access_rx.changed() => {
+                                    info!("Wyoming: voice settings changed, ending session");
+                                    self.access_rx.mark_changed();
+                                }
+                                result = session.run(
+                                    &mut reader, write_half,
+                                    &mut self.mic_rx, &mut self.trigger_rx, &ctx.health,
+                                ) => match result {
+                                    Ok(()) => info!("Wyoming: session ended normally"),
+                                    Err(e) => warn!("Wyoming: session error: {:#}", e),
+                                }
                             }
-                            // Recover owned resources for next session
-                            self.trigger_rx = session.trigger_rx.take();
-                            self.mic_rx = session.mic_rx.take();
+                            if session.streaming {
+                                session.cleanup();
+                            }
                             ctx.health.inc_msg();
+                            if is_over {
+                                info!("Wyoming: shutdown");
+                                break;
+                            }
                         }
                         Err(e) => {
                             warn!("Wyoming: accept error: {}", e);
                         }
                     }
-                }
-                Ok(()) = suspend_rx.changed(), if has_suspend => {
-                    let suspend = *suspend_rx.borrow_and_update();
-                    if suspend && !suspended {
-                        info!("Wyoming: suspended by group (follower mode)");
-                        suspended = true;
-                        self.slot.set_active(false);
-                    } else if !suspend && suspended {
-                        info!("Wyoming: resumed by group");
-                        suspended = false;
-                        // No set_active(true): the voice slot is session-scoped
-                        // (activated with TTS data per session), unlike the
-                        // persistent BT/Spotify stream slots.
-                    }
-                }
-                _ = ctx.shutdown.recv() => {
-                    info!("Wyoming: shutdown");
-                    break;
                 }
             }
         }
@@ -213,10 +299,8 @@ impl Subsystem for WyomingSubsystem {
 struct Session {
     name: String,
     slot: Arc<MixerSlot>,
-    mic_rx: Option<CaptureConsumer>,
     voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
     led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
-    trigger_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     tts_rate: u32,
     muted: bool,
     streaming: bool,
@@ -227,18 +311,14 @@ impl Session {
     fn new(
         name: &str,
         slot: Arc<MixerSlot>,
-        mic_rx: Option<CaptureConsumer>,
         voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
         led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
-        trigger_rx: Option<tokio::sync::mpsc::Receiver<()>>,
     ) -> Self {
         Self {
             name: name.to_string(),
             slot,
-            mic_rx,
             voice_cmd_tx,
             led_tx,
-            trigger_rx,
             tts_rate: 22050,
             muted: false,
             streaming: false,
@@ -255,15 +335,23 @@ impl Session {
         &mut self,
         reader: &mut BufReader<OwnedReadHalf>,
         mut writer: OwnedWriteHalf,
-        ctx: &SubsystemContext,
+        mic_rx: &mut CaptureConsumer,
+        trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
+        health: &SubsystemHealth,
     ) -> Result<()> {
         // Phase 1: Handshake
-        if !self.handshake(reader, &mut writer).await? {
+        let handshake = self.handshake(reader, &mut writer);
+        if !tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .context("handshake timed out")??
+        {
             return Ok(());
         }
 
         // Phase 2: Streaming loop
-        let result = self.streaming_loop(reader, &mut writer, ctx).await;
+        let result = self
+            .streaming_loop(reader, &mut writer, mic_rx, trigger_rx, health)
+            .await;
 
         // Phase 3: Cleanup — always runs, even if the streaming loop errored, so the
         // mixer slot / LED / voice-cmd state never leaks into the next session.
@@ -352,25 +440,20 @@ impl Session {
         &mut self,
         reader: &mut BufReader<OwnedReadHalf>,
         writer: &mut OwnedWriteHalf,
-        ctx: &SubsystemContext,
+        mic_rx: &mut CaptureConsumer,
+        trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
+        health: &SubsystemHealth,
     ) -> Result<()> {
         self.streaming = true;
 
         info!("Wyoming: streaming started (capture pipeline)");
 
-        // Extract owned resources to avoid borrow conflict with self in tokio::select!
-        let mut trigger_rx = self.trigger_rx.take();
-        let mut mic_rx = self.mic_rx.take();
+        // The queue filled up while nobody was connected. Send live audio only.
+        while mic_rx.rx.try_recv().is_ok() {}
 
         while self.streaming {
             tokio::select! {
-                mic_data = async {
-                    if let Some(ref mut consumer) = mic_rx {
-                        consumer.rx.recv().await
-                    } else {
-                        std::future::pending().await
-                    }
-                } => {
+                mic_data = mic_rx.rx.recv() => {
                     match mic_data {
                         Some(samples) if !self.muted => {
                             // Convert i16 samples to raw bytes for Wyoming audio-chunk
@@ -401,11 +484,7 @@ impl Session {
                 event = read_event(reader) => {
                     match event {
                         Ok(Some(ev)) => {
-                            // Never `?` out here: that would skip the mic_rx/trigger_rx
-                            // restore below and leave the satellite permanently deaf on
-                            // every future reconnect. Log and break so cleanup + restore
-                            // run and the accept loop can take a fresh connection.
-                            if let Err(e) = self.handle_event(ev, writer, ctx).await {
+                            if let Err(e) = self.handle_event(ev, writer, health).await {
                                 warn!("Wyoming: handle_event error: {}, disconnecting", e);
                                 break;
                             }
@@ -421,7 +500,7 @@ impl Session {
                     }
                 }
                 trigger = async {
-                    if let Some(ref mut rx) = trigger_rx {
+                    if let Some(rx) = trigger_rx {
                         rx.recv().await
                     } else {
                         std::future::pending().await
@@ -439,10 +518,6 @@ impl Session {
             }
         }
 
-        // Restore owned resources for reuse across sessions
-        self.trigger_rx = trigger_rx;
-        self.mic_rx = mic_rx;
-
         Ok(())
     }
 
@@ -452,13 +527,19 @@ impl Session {
         &mut self,
         event: WyomingEvent,
         writer: &mut OwnedWriteHalf,
-        ctx: &SubsystemContext,
+        health: &SubsystemHealth,
     ) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
+        if matches!(
+            event.event_type.as_str(),
+            "detection" | "voice-started" | "voice-stopped" | "transcript" | "audio-start"
+        ) {
+            note_use();
+        }
         match event.event_type.as_str() {
             "detection" => {
                 let name = event
@@ -467,8 +548,8 @@ impl Session {
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
                 info!("Wyoming: wake word '{}' detected", name);
-                ctx.health.beat(now);
-                ctx.health.inc_msg();
+                health.beat(now);
+                health.inc_msg();
                 self.send_voice_cmd(VoiceCmd::PipelineStarted);
                 self.send_led(crate::led::LedCmd::PlayBin {
                     name: "L_101_c_listening".into(),
@@ -498,28 +579,8 @@ impl Session {
             }
 
             "audio-start" => {
-                let rate = event
-                    .data
-                    .get("rate")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(22050) as u32;
-                let width = event
-                    .data
-                    .get("width")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(2) as u16;
-                let channels = event
-                    .data
-                    .get("channels")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1) as u16;
-
-                info!(
-                    "Wyoming: TTS start {}Hz {}bit {}ch",
-                    rate,
-                    width * 8,
-                    channels
-                );
+                let rate = tts_rate(&event.data)?;
+                info!("Wyoming: TTS start {}Hz", rate);
                 self.muted = true;
                 self.start_playback(rate);
                 self.send_voice_cmd(VoiceCmd::TtsStarted);
@@ -587,6 +648,7 @@ impl Session {
                     .unwrap_or("");
                 warn!("Wyoming: HA error: {}", text);
                 self.muted = false;
+                self.stop_playback(); // or the music would wait for the end of the answer
                 self.send_voice_cmd(VoiceCmd::Abort);
                 // Play the dedicated error animation once (stock state "voice:error"),
                 // then playback ends and the ring falls back to the idle animation.
@@ -660,5 +722,208 @@ impl Session {
         self.send_led(crate::led::LedCmd::Animate(
             encore_common::protocol::LedAnimation::Off,
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::audio::capture::{CaptureChannel, CaptureConsumer};
+    use crate::subsystem::SubsystemHealth;
+    use tokio::net::TcpStream;
+    use tokio::sync::{broadcast, mpsc};
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const LOCALHOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+    struct Speaker {
+        port: u16,
+        access: watch::Sender<Option<Ipv4Addr>>,
+        mic: mpsc::Sender<Vec<i16>>,
+        voice: Arc<MixerSlot>,
+        health: Arc<SubsystemHealth>,
+        _shutdown: broadcast::Sender<()>,
+    }
+
+    fn start(access: Option<Ipv4Addr>) -> Speaker {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+
+        let (access_tx, access_rx) = watch::channel(access);
+        let (mic, rx) = mpsc::channel(8);
+        let voice = MixerSlot::new();
+        let mic_rx = CaptureConsumer {
+            rx,
+            channel: CaptureChannel::Left,
+        };
+        let mut subsystem = WyomingSubsystem::new(
+            access_rx,
+            watch::channel(false).1,
+            voice.clone(),
+            mic_rx,
+            None,
+            Some(port),
+            None,
+            None,
+            None,
+        );
+        let (shutdown, shutdown_rx) = broadcast::channel(1);
+        let health = Arc::new(SubsystemHealth::new());
+        let ctx = SubsystemContext {
+            name: "wyoming",
+            shutdown: shutdown_rx,
+            health: health.clone(),
+        };
+        tokio::spawn(async move { subsystem.run(ctx).await });
+        Speaker {
+            port,
+            access: access_tx,
+            mic,
+            voice,
+            health,
+            _shutdown: shutdown,
+        }
+    }
+
+    impl Speaker {
+        async fn wait_for(&self, state: SubsystemState) {
+            timeout(WAIT, async {
+                while self.health.state.load(std::sync::atomic::Ordering::Relaxed) != state as u8 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("state was not reached");
+        }
+
+        async fn connect(&self) -> std::io::Result<Client> {
+            let stream = TcpStream::connect((LOCALHOST, self.port)).await?;
+            let (read, write) = stream.into_split();
+            Ok(Client {
+                read: BufReader::new(read),
+                write,
+            })
+        }
+    }
+
+    struct Client {
+        read: BufReader<OwnedReadHalf>,
+        write: OwnedWriteHalf,
+    }
+
+    impl Client {
+        async fn send(&mut self, event_type: &str, data: serde_json::Value) {
+            let event = WyomingEvent::new(event_type, data);
+            write_event(&mut self.write, &event).await.unwrap();
+        }
+
+        /// The next event, or `None` once the speaker has hung up.
+        async fn next(&mut self) -> Option<WyomingEvent> {
+            timeout(WAIT, read_event(&mut self.read))
+                .await
+                .expect("the speaker neither answered nor hung up")
+                .unwrap_or(None)
+        }
+
+        /// Start streaming. The answer to `ping` shows that it has begun.
+        async fn run_satellite(&mut self) {
+            self.send("run-satellite", json!({})).await;
+            self.send("ping", json!({})).await;
+            assert_eq!(self.next().await.unwrap().event_type, "pong");
+        }
+    }
+
+    #[tokio::test]
+    async fn port_follows_the_voice_setting() {
+        let speaker = start(None);
+        speaker.wait_for(SubsystemState::Stopped).await;
+        assert!(speaker.connect().await.is_err());
+
+        speaker.access.send_replace(Some(LOCALHOST));
+        speaker.wait_for(SubsystemState::Running).await;
+        let mut client = speaker.connect().await.unwrap();
+        client.send("describe", json!({})).await;
+        assert_eq!(client.next().await.unwrap().event_type, "info");
+        // Streaming has no time limit, so only the setting can end it below.
+        client.run_satellite().await;
+
+        // Switching voice off also ends the open connection.
+        speaker.access.send_replace(None);
+        assert!(client.next().await.is_none());
+        speaker.wait_for(SubsystemState::Stopped).await;
+        assert!(speaker.connect().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn other_addresses_are_refused() {
+        let speaker = start(Some(Ipv4Addr::new(192, 168, 1, 10)));
+        speaker.wait_for(SubsystemState::Running).await;
+        let mut client = speaker.connect().await.unwrap();
+        // The allowed address would get an answer to this.
+        let describe = WyomingEvent::new("describe", json!({}));
+        write_event(&mut client.write, &describe).await.ok();
+        assert!(client.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mic_reaches_the_allowed_address_and_survives_an_ended_session() {
+        let speaker = start(Some(LOCALHOST));
+        speaker.wait_for(SubsystemState::Running).await;
+
+        for round in 1..=2i16 {
+            // Recorded before anyone connected, so it must not be sent.
+            speaker.mic.send(vec![-1; 4]).await.unwrap();
+            let mut client = speaker.connect().await.unwrap();
+            client.run_satellite().await;
+            speaker.mic.send(vec![round; 4]).await.unwrap();
+            let chunk = client.next().await.unwrap();
+            assert_eq!(chunk.event_type, "audio-chunk");
+            assert_eq!(chunk.payload, round.to_le_bytes().repeat(4));
+
+            speaker.access.send_replace(None);
+            assert!(client.next().await.is_none());
+            speaker.wait_for(SubsystemState::Stopped).await;
+            speaker.access.send_replace(Some(LOCALHOST));
+            speaker.wait_for(SubsystemState::Running).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_handshake_times_out() {
+        let speaker = start(Some(LOCALHOST));
+        speaker.wait_for(SubsystemState::Running).await;
+        let mut silent = speaker.connect().await.unwrap();
+        assert!(silent.next().await.is_none());
+        // The next client is served as usual.
+        speaker.connect().await.unwrap().run_satellite().await;
+    }
+
+    #[tokio::test]
+    async fn an_error_in_the_middle_of_an_answer_ends_it() {
+        let speaker = start(Some(LOCALHOST));
+        speaker.wait_for(SubsystemState::Running).await;
+        let mut client = speaker.connect().await.unwrap();
+        client.run_satellite().await;
+        for (event, data, speaks) in [
+            ("audio-start", json!({ "rate": 22_050 }), true),
+            ("error", json!({ "text": "no luck" }), false),
+        ] {
+            client.send(event, data).await;
+            client.send("ping", json!({})).await;
+            while client.next().await.unwrap().event_type != "pong" {}
+            assert_eq!(speaker.voice.is_active(), speaks, "after {event}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_sample_rate_ends_the_session() {
+        let speaker = start(Some(LOCALHOST));
+        speaker.wait_for(SubsystemState::Running).await;
+        let mut client = speaker.connect().await.unwrap();
+        client.run_satellite().await;
+        client.send("audio-start", json!({ "rate": 1 })).await;
+        assert!(client.next().await.is_none());
     }
 }

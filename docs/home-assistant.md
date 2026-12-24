@@ -17,7 +17,7 @@ The Encore integrates with Home Assistant via MQTT auto-discovery and the Wyomin
 ## Setup
 
 1. Open the Encore web dashboard (`https://encore.local` or `https://<device-ip>`)
-2. Go to **Settings > Integrations**
+2. Go to **Settings > Services**
 3. Under **Home Assistant (MQTT)**, turn on **Enabled** and enter the address of your MQTT broker, plus the user name and password if it needs them
 4. Click **Save**, then restart the speaker (**Settings > System > Reboot**)
 
@@ -53,14 +53,20 @@ Copy the relevant sections into your HA `configuration.yaml`.
 
 ## Wyoming Voice Satellite
 
-The Encore runs a Wyoming protocol satellite on port 10700, enabling voice assistant pipelines through Home Assistant.
+The Encore can run a Wyoming protocol satellite on port 10700, enabling voice assistant pipelines through Home Assistant. It is off by default, and only the Home Assistant address you enter can connect.
 
 ### Setup
 
-1. In Home Assistant, go to Settings → Devices & Services
-2. Add integration: **Wyoming Protocol**
-3. Host: your device IP
-4. Port: 10700
+1. In the Encore dashboard, go to **Settings > Services** and find **Wyoming Voice Satellite**
+2. Enter your **Home Assistant IP Address**, turn on **Enabled**, and save
+3. In Home Assistant, go to Settings → Devices & Services
+4. Add integration: **Wyoming Protocol**
+5. Host: your device IP
+6. Port: 10700
+
+Give Home Assistant a fixed IP address in your router, because voice stops working if it changes. If Home Assistant can't connect, the speaker's Logs page shows the address that was refused.
+
+The address check is not a password. The dashboard has no login, so anyone who can open it can change this setting. While voice is on, Home Assistant receives microphone audio continuously. Muting the mic replaces that audio with silence.
 
 ### Features
 
@@ -68,6 +74,18 @@ The Encore runs a Wyoming protocol satellite on port 10700, enabling voice assis
 - Speech-to-text via HA pipeline
 - Text-to-speech playback through the speaker
 - LED ring feedback during voice interaction
+
+## More Than One Speaker
+
+All speakers use the same topics and entity IDs by default, so two of them on one broker get in each other's way. Give each additional speaker an ID of its own: add this line to the `[homeassistant]` section of its `/lsync/encore/config.toml`, then restart it.
+
+```toml
+speaker_id = "kitchen"
+```
+
+Use letters and digits, and a different ID for each speaker. This speaker then appears in Home Assistant as a device of its own, "Encore kitchen", with topics that start with `encore/kitchen/` instead of `encore/`. The `sense` topics move too, from `encore/<device name>/sense/` to `encore/<id>/sense/`, and the old values stay on the broker until somebody deletes them.
+
+Speakers without a `speaker_id` keep the names they have always had. Leave it unset on the speaker your automations already use. Setting it there creates new entities, and the old ones stay behind as unavailable until you delete them.
 
 ## MQTT Topics
 
@@ -81,7 +99,7 @@ For advanced use or custom automations:
 | `encore/number/volume/set` | ← HA | Volume control (integer 0-100) |
 | `encore/number/volume/state` | → HA | Reserved, not sent yet |
 | `encore/select/effect/set` | ← HA | LED effect selection |
-| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous) |
+| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous), for whatever plays or played last. In a group, it doesn't matter which speaker is connected |
 | `encore/sensor/cpu/state` | → HA | CPU usage percentage |
 | `encore/sensor/memory/state` | → HA | Memory usage percentage |
 | `encore/sensor/wifi/state` | → HA | Reserved, not sent yet |

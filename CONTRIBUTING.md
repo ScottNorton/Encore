@@ -54,7 +54,8 @@ has ever been permanently bricked.
 
 ## Areas Where Help Is Valuable
 
-- **Audio sources**: AirPlay, DLNA, Chromecast Audio protocols
+- **Audio sources**: AirPlay, DLNA, Chromecast Audio protocols. [Adding a service](docs/plugins.md)
+  shows how they plug in
 - **DSP audio processing**: the ADSP-21489 SHARC has significant untapped
   capability for EQ, room correction, and custom audio effects
 - **Multi-room audio**: synchronized playback across multiple Invoke speakers

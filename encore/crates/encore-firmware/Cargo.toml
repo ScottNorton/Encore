@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 encore-common = { workspace = true, features = ["toml"] }
+encore-audio-link = { path = "../encore-audio-link" }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -16,14 +17,11 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
+sha-crypt.workspace = true
+rand.workspace = true
 futures.workspace = true
 i2cdev.workspace = true
 nix.workspace = true
-librespot-core.workspace = true
-librespot-playback.workspace = true
-librespot-connect.workspace = true
-librespot-discovery.workspace = true
-librespot-metadata.workspace = true
 rumqttc.workspace = true
 axum.workspace = true
 tower-http.workspace = true
@@ -39,6 +37,23 @@ microfft.workspace = true
 rcgen.workspace = true
 time.workspace = true
 x509-parser.workspace = true
+chacha20poly1305.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+curve25519-dalek.workspace = true
+getrandom.workspace = true
+flate2.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+webpki-roots.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+bytes = "1"
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+encore-pulse = { path = "../encore-pulse" }

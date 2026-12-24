@@ -21,9 +21,11 @@ Power on
     → /etc/init.d/S02bootlog    — persistent boot logging
     → /sbin/mount_partition.sh  — OUR MAIN ENTRY POINT
       → mount /factory_setting and /lsync (persistent storage)
+      → ssh_access.sh             (this speaker's own SSH password and host key)
       → wpa_supplicant_setup.sh (stock WiFi init)
       → auto_wifi_firewall.sh &   (backgrounded — connect WiFi + activate firewall)
       → usb_gadget.sh &           (backgrounded — USB RNDIS gadget: usb0 at 10.55.55.1)
+      → usb_ssh &                 (backgrounded — SSH over the USB cable, port 2222)
       → encore_supervisor.sh      (foreground — watchdog + crash monitor + Encore launch)
 ```
 
@@ -44,8 +46,10 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `network/` | wpa_supplicant control, firewall, AP mode, mDNS (`encore.local`), NTP, DNS management, RPS | yes |
 | `web/` | Axum HTTPS server, REST API, WebSocket, embedded WASM dashboard | yes |
 | `watchdog.rs` | SoC `/dev/watchdog` (10s pet) — MCU has no watchdog | yes |
-| `spotify.rs` | librespot-core integration, mDNS discovery | no |
-| `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ) | no |
+| `plugin/` | The socket every music service plugs into: whose turn it is, orders, what the dashboard shows ([details](plugins.md)) | yes |
+| `spotify/` | Plugin: downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
+| `sendspin/` | Plugin: lets Music Assistant play here, in time with other speakers ([details](sendspin.md)) | no |
+| `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ). Uses the same socket | no |
 | `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
 | `vpn/` | WireGuard via boringtun (userspace TUN) | no |
@@ -67,7 +71,7 @@ The Marvell 88W8887 wireless module (inside a Libre Wireless LS9AD combo module)
 
 Alongside WiFi and the AP, the device brings up a USB RNDIS network gadget at boot. `mount_partition.sh` backgrounds `rootfs/sbin/usb_gadget.sh`, which creates the `usb0` interface at 10.55.55.1 and runs a small DHCP server on that link (pool 10.55.55.10-50). Plugging a USB cable from the speaker's USB Mini-B port into a computer makes the speaker appear as a USB network adapter; on Windows it binds the built-in RNDIS driver automatically. The gadget advertises no gateway and no DNS, so plugging in does not disturb the computer's existing internet connection.
 
-Because it does not depend on the WiFi radio and comes up automatically, the gadget gives WiFi-independent access to SSH (`root@10.55.55.1`) and the dashboard (`http://10.55.55.1/`), and doubles as a recovery channel when WiFi or the AP is unavailable. `usb_gadget.sh` spawns `usb_gadget_monitor.sh`, which restarts the gadget if the link drops.
+Because it does not depend on the WiFi radio and comes up automatically, the gadget gives WiFi-independent access to SSH (`root@10.55.55.1`, port 2222) and the dashboard (`http://10.55.55.1/`), and doubles as a recovery channel when WiFi or the AP is unavailable. `usb_gadget.sh` spawns `usb_gadget_monitor.sh`, which restarts the gadget if the link drops.
 
 This relies on patched `g_ether`/RNDIS kernel modules (baked into the rootfs at `/usr/lib/usbgadget/`). The Marvell `mv_udc` controller stalls multi-packet bulk transfers, so the gadget MTU is fixed at 400 bytes to keep every frame in a single USB packet. This caps throughput (measured around 7 MB/s, enough for the dashboard, SSH, and OTA uploads) but keeps the link reliable.
 
@@ -94,7 +98,8 @@ The AP is kept active for remote access.
 |-------------|-----------|---------|
 | `/factory_setting` | yaffs2 | Factory calibration data (read-only in practice) |
 | `/lsync` | yaffs2 | User data: config, logs, WiFi credentials, Encore binary |
-| `/data` | tmpfs | Runtime data: Spotify cache, WiFi state |
+| `/data` | tmpfs | Runtime data: WiFi state |
+| `/run/encore-spotify` | tmpfs | Spotify's player with its libraries, data and cache |
 
 Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at startup).
 
@@ -119,12 +124,25 @@ cleartext on the LAN. The API has no authentication, so browser requests from
 origins other than the device itself, the desktop app, or localhost are
 rejected, and CORS is limited to that same allowlist.
 
+Both servers also check the `Host` header of every request and only answer to names
+that can belong to the speaker: IP addresses, `localhost`, `tauri.localhost`, names
+without a dot, names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or
+`.fritz.box`, and the names in the `allowed_hosts` setting. Anything else gets a 403 that says to use
+the IP address. On the setup Wi-Fi, where every name leads to the speaker, pages opened
+under another name are redirected to `http://192.168.43.1/` instead. See
+[troubleshooting.md](troubleshooting.md#this-speaker-doesnt-answer-to-the-name-you-used)
+for networks with an unusual name.
+
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/api/system` | GET | System metrics (uptime, CPU, memory, firmware version) |
 | `/api/config` | GET | Read config file (passwords and VPN keys are redacted) |
 | `/api/config` | POST | Save config file (absent or blank secrets keep their stored value) |
 | `/api/logs` | GET | Log history as JSON array |
+| `/api/ssh` | GET | Who can log in over SSH, and whether a change is waiting for the button |
+| `/api/ssh/password` | POST | Ask to set the root password (made after a long press of the Bluetooth button) |
+| `/api/ssh/close` | POST | Ask to remove the password and close SSH (same button press) |
+| `/api/ssh/progress`, `/api/ssh/cancel` | POST | Follow or cancel a request, by the id it returned |
 | `/api/crashes` | GET | All crash reports |
 | `/api/crashes/{subsystem}` | GET | Last crash for a subsystem |
 | `/api/wifi/scan` | GET | Trigger WiFi scan |
@@ -134,20 +152,38 @@ rejected, and CORS is limited to that same allowlist.
 | `/api/factory-reset` | POST | Delete the settings and the saved WiFi network, then reboot into setup mode |
 | `/api/setup` | GET | Check setup mode status |
 | `/api/setup/complete` | POST | Finalize first-boot setup |
+| `/api/services/{id}` | POST | Change a setting of a service, or switch it on or off. See [plugins.md](plugins.md) |
+| `/api/services/{id}/cover` | GET | The cover of what a service plays, if the service got the picture itself |
+| `/api/spotify` | POST, DELETE | Set Spotify up with a key, or remove it. See [spotify.md](spotify.md) |
 | `/ca.crt` | GET | Download TLS CA certificate |
 | `/ws` | GET | WebSocket upgrade for real-time telemetry |
 
 Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](troubleshooting.md).
+
+### SSH access
+
+The rootfs is read-only and the same on every speaker, so a speaker's own SSH password hash and host key live in `/lsync/encore/ssh/` (root only). `ssh_access.sh` mounts them over `/etc/shadow` and `/etc/rsa_host_key` at boot, before init starts Dropbear. Dropbear reads the shadow file at every login, so a change from the dashboard counts immediately; the host key counts from the next restart.
+
+| `/lsync/encore/ssh/root.hash` | Who can log in |
+|---|---|
+| a SHA-512 crypt hash | whoever knows this speaker's password |
+| `closed` | nobody (new speakers, and after removing the password) |
+| damaged | nobody |
+| missing, on a speaker that already ran Encore | whoever knows the old shared password |
+
+Over the USB cable, `usb_ssh` (`encore-firmware/src/bin/usb_ssh.rs`) answers on port 2222, always with the default password and without needing Encore. Its socket is bound to the `usb0` device, because Linux would also answer for 10.55.55.1 when a packet comes in over WiFi. It starts Dropbear for each connection in a mount namespace with its own `/etc/shadow`, so port 22 isn't affected. The shell itself runs in the normal namespace again.
+
+The API has no login, so a request alone changes nothing. It waits up to 60 seconds for a long press of the Bluetooth button, which only the loop in `led.rs` reports, straight from the button controller. One request can wait at a time, others are refused, and there is a 10-second pause after each. While one waits, the `/api/debug/` tools are off, because they can talk to that controller, and once they have changed something, requests are refused until the next restart.
 
 ## WebSocket Protocol
 
 The WebSocket at `/ws` carries bidirectional messages:
 
 - **ServerMsg** (firmware → dashboard): system status, subsystem health, audio levels,
-  spectrum/waveform data, track changes, Bluetooth events, LED state, crash reports,
+  spectrum/waveform data, music services and what they play, Bluetooth events, LED state, crash reports,
   EQ/DRC state, DSP info, group sync status, boot mode, WiFi connect results,
   time sync status, network info with signal quality
-- **ClientMsg** (dashboard → firmware): volume control, Spotify playback, Bluetooth
+- **ClientMsg** (dashboard → firmware): volume control, orders for whatever plays, Bluetooth
   management, LED animations, WiFi config, EQ/DRC parameters, DSP register access,
   speaker group settings, group channel assignment, debug mode, subsystem restart
 
@@ -159,7 +195,7 @@ type definitions.
 The web dashboard is a single-page WASM application (`encore-wasm` crate) embedded in the Encore binary via `rust-embed`. It provides:
 
 - 5 pages: Stage, Sound, Lights, Groups, Settings. Setup is a separate full-screen mode (hides the navigation) shown on first boot.
-- Settings holds Network, Devices (Bluetooth), Integrations (Home Assistant and voice), and System. System holds Status, Health, Logs, Crash log, Firmware update, Reboot, About, Appearance, and Advanced (the full configuration editor).
+- Settings holds Network, Devices (Bluetooth), Services (the music services, voice, and Home Assistant), and System. System holds Status, Health, Logs, Crash log, Firmware update, Reboot, About, Appearance, and Advanced (the full configuration editor).
 - Canvas 2D graphics: LED ring visualization, VU meter, EQ curve, sparkline, knob
 - Real-time telemetry via WebSocket (`/ws`)
 - PWA with offline support
@@ -214,7 +250,7 @@ For cross-subnet discovery (where mDNS doesn't reach), static bootstrap peers ca
 
 ### Leader Election
 
-When audio starts playing on a speaker, it triggers a leader election. A speaker that is playing something always beats one that isn't. Between speakers that are both playing, the one with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Only Spotify and Bluetooth audio sources trigger elections; Wyoming TTS playback does not.
+When audio starts playing on a speaker, it triggers a leader election. A speaker that is playing something always beats one that isn't. Between speakers that are both playing, the one with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Every music service triggers elections, except for Music Assistant, which keeps its speakers together by itself. The assistant's voice does not.
 
 ### Audio Streaming
 

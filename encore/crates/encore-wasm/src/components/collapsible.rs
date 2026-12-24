@@ -1,7 +1,7 @@
 //! Collapsible disclosure — a clickable header with a caret that shows/hides a
 //! body. Extracted from the inline Developer-card pattern in `network.rs` and
-//! reused for advanced/disclosure sections (Spotify settings, Animation
-//! Designer, subsystem holds).
+//! reused for advanced/disclosure sections (Animation Designer, subsystem
+//! holds).
 
 use std::cell::Cell;
 use std::rc::Rc;

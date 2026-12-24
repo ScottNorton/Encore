@@ -1,6 +1,7 @@
 //! Requests over a connection that is already open and checked. One connection per request.
 
 use crate::{unreachable, Address, Stream};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use encore_common::app_link::{Answer, LinkError};
 use futures::channel::mpsc;
@@ -36,7 +37,29 @@ pub async fn request(
     let request = request
         .body(Full::new(Bytes::from(json.unwrap_or_default())))
         .map_err(|e| unreachable(&e.to_string()))?;
-    exchange(stream, request).await
+    exchange(stream, request).await.map(text)
+}
+
+/// A picture as a `data:` address, which a page can show without a connection of its own.
+pub async fn picture(stream: Stream, address: &Address, path: &str) -> Result<String, LinkError> {
+    let request = start(address, Method::GET, path)?
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| unreachable(&e.to_string()))?;
+    let (status, body) = exchange(stream, request).await?;
+    let kind = match &body[..] {
+        [0xFF, 0xD8, 0xFF, ..] => "jpeg",
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [b'G', b'I', b'F', b'8', ..] => "gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "webp",
+        _ => return Err(unreachable("not a picture")),
+    };
+    if status != 200 {
+        return Err(unreachable("no picture"));
+    }
+    Ok(format!(
+        "data:image/{kind};base64,{}",
+        STANDARD.encode(body)
+    ))
 }
 
 fn start(
@@ -53,7 +76,7 @@ fn start(
         .header(header::HOST, address.to_string()))
 }
 
-async fn exchange<B>(stream: Stream, request: Request<B>) -> Result<Answer, LinkError>
+async fn exchange<B>(stream: Stream, request: Request<B>) -> Result<(u16, Bytes), LinkError>
 where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn Error + Send + Sync>>,
@@ -70,10 +93,14 @@ where
         .await
         .map_err(|e| unreachable(&e.to_string()))?
         .to_bytes();
-    Ok(Answer {
+    Ok((status, body))
+}
+
+fn text((status, body): (u16, Bytes)) -> Answer {
+    Answer {
         status,
         body: String::from_utf8_lossy(&body).into_owned(),
-    })
+    }
 }
 
 /// A file on its way to the speaker, piece by piece.
@@ -110,7 +137,7 @@ impl Upload {
             .map_err(|e| unreachable(&e.to_string()))?;
         Ok(Self {
             pieces,
-            answer: tokio::spawn(exchange(stream, request)),
+            answer: tokio::spawn(async { exchange(stream, request).await.map(text) }),
         })
     }
 

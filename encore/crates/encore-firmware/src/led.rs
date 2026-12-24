@@ -4,6 +4,7 @@
 //! and writes 39-byte frames to the MCU via I2C.
 
 use crate::audio::subsystem::AudioCmd;
+use crate::lights::{Bluetooth, Front, Lights};
 use crate::mcu::{Mcu, McuEvent, LED_COUNT, LED_FRAME_SIZE};
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
@@ -11,7 +12,7 @@ use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
 use tracing::{debug, info};
 
@@ -29,6 +30,10 @@ pub enum LedCmd {
     SafeBootComplete,
     /// Update the volume ring step size (1-5% per detent click).
     SetVolStep(u8),
+    /// The connection has changed, for the light in front.
+    Front(Front),
+    /// Bluetooth has changed, for the light at its button.
+    Bluetooth(Bluetooth),
 }
 
 /// Physical button actions routed from MCU events to main.rs.
@@ -56,11 +61,30 @@ const GLIDE: f32 = 0.35;
 const FOLLOW_HAND: f32 = 0.7;
 
 /// Default volume at startup (percent).
-const DEFAULT_VOLUME: u8 = 30;
+pub const DEFAULT_VOLUME: u8 = 30;
 
 /// Cache of stock .bin animation files (loaded once at startup).
 struct AnimationCache {
     files: HashMap<String, Vec<[u8; LED_FRAME_SIZE]>>,
+}
+
+/// The light while the microphone is off.
+const MIC_OFF: &str = "L_301_d_micoff";
+/// What Harman's file shows for it, on all LEDs.
+const MIC_OFF_COLOR: [u8; 3] = [0xB5, 0x03, 0x03];
+
+/// Brightness of the microphone light, the only one that people leave on for hours. After a
+/// long time at Harman's brightness (71 % PWM), a speaker reported touches that nobody made,
+/// probably because the LEDs warm up the touch sensor. That stopped at 35 %.
+const PERSISTENT_BIN_THERMAL_SCALE: f32 = 0.35;
+
+/// Scale every RGB byte in a raw LED frame by `scale` (0.0..=1.0).
+fn scale_bin_frame(frame: &[u8; LED_FRAME_SIZE], scale: f32) -> [u8; LED_FRAME_SIZE] {
+    let mut out = [0u8; LED_FRAME_SIZE];
+    for (dst, &src) in out.iter_mut().zip(frame.iter()) {
+        *dst = scale_byte(src, scale);
+    }
+    out
 }
 
 impl AnimationCache {
@@ -105,6 +129,19 @@ impl AnimationCache {
             }
         }
         info!("LED: loaded {} animation files", files.len());
+
+        // keep: a muted microphone must be visible, and Harman's last firmware, which Encore's
+        // images are built from, doesn't have this file. So Encore draws the light itself.
+        let mic_off = files.entry(MIC_OFF.to_string()).or_insert_with(|| {
+            let mut frame = [0u8; LED_FRAME_SIZE];
+            for led in frame.chunks_exact_mut(3) {
+                led.copy_from_slice(&MIC_OFF_COLOR);
+            }
+            vec![frame]
+        });
+        for frame in mic_off {
+            *frame = scale_bin_frame(frame, PERSISTENT_BIN_THERMAL_SCALE);
+        }
         AnimationCache { files }
     }
 
@@ -130,6 +167,7 @@ pub struct LedSubsystem {
     mcu: Arc<std::sync::Mutex<Mcu>>,
     ws_tx: Option<broadcast::Sender<String>>,
     group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    volume_tx: Option<watch::Sender<u8>>,
     brightness: u8,
     volume: u8,
     vol_step: u8,
@@ -150,6 +188,7 @@ impl LedSubsystem {
             mcu,
             ws_tx: None,
             group_cmd_tx: None,
+            volume_tx: None,
             brightness: 100,
             volume: DEFAULT_VOLUME,
             vol_step: vol_step.clamp(1, 5),
@@ -165,6 +204,11 @@ impl LedSubsystem {
         self.group_cmd_tx = Some(tx);
     }
 
+    /// Set where the current volume is published, for whoever shares it.
+    pub fn set_volume_tx(&mut self, tx: watch::Sender<u8>) {
+        self.volume_tx = Some(tx);
+    }
+
     fn broadcast_led(&self, anim: &LedAnimation) {
         if let Some(ref tx) = self.ws_tx {
             let msg = ServerMsg::LedStateChanged(anim.clone());
@@ -175,11 +219,11 @@ impl LedSubsystem {
     }
 
     fn broadcast_volume(&self) {
+        if let Some(tx) = &self.volume_tx {
+            tx.send_replace(self.volume);
+        }
         if let Some(ref tx) = self.ws_tx {
-            let msg = ServerMsg::VolumeChanged {
-                source: encore_common::protocol::SourceId::System,
-                level: self.volume,
-            };
+            let msg = ServerMsg::VolumeChanged { level: self.volume };
             if let Ok(json) = serde_json::to_string(&msg) {
                 let _ = tx.send(json);
             }
@@ -208,7 +252,10 @@ impl Subsystem for LedSubsystem {
         let mut display_volume: f32 = self.volume as f32;
         let mut turned_by_hand = false;
         let mut is_first_frame: bool = true;
+        let mut press_shown = false;
+        let now = std::time::Instant::now;
         let mut bin_playback: Option<BinPlayer> = None;
+        let mut lights = Lights::default();
         let mut ticker = interval(FRAME_INTERVAL);
 
         loop {
@@ -226,7 +273,7 @@ impl Subsystem for LedSubsystem {
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (+{})", self.volume, steps);
                             }
@@ -242,7 +289,7 @@ impl Subsystem for LedSubsystem {
                                 self.broadcast_volume();
                                 self.broadcast_led(&LedAnimation::VolumeArc { level: self.volume });
                                 if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::SetVolume(self.volume));
+                                    let _ = tx.try_send(crate::group::GroupCmd::ShareVolume(self.volume));
                                 }
                                 info!("Volume: {} (-{})", self.volume, steps);
                             }
@@ -252,11 +299,18 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(McuEvent::TouchLongPress)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::VoiceTrigger);
                             }
+                            // Too short for the request below, but not meant for pairing either.
+                            Ok(Some(McuEvent::BluetoothShort))
+                                if crate::ssh::PRESS.is_waiting(now()) => {}
                             Ok(Some(McuEvent::BluetoothShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::BluetoothToggle);
                             }
                             Ok(Some(McuEvent::BluetoothLong)) => {
-                                debug!("MCU: bluetooth long press (reserved)");
+                                // keep: the only place that may confirm a request. It has to be
+                                // the real button, so nothing from the network may lead here.
+                                if !crate::ssh::PRESS.pressed(now()) {
+                                    debug!("MCU: bluetooth long press, nothing to confirm");
+                                }
                             }
                             Ok(Some(McuEvent::MicShort)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::MicToggle);
@@ -276,10 +330,28 @@ impl Subsystem for LedSubsystem {
                             Ok(Some(event)) => {
                                 debug!("MCU event: {:?}", event);
                             }
-                            Ok(None) => {} // no event pending
+                            Ok(None) => crate::ssh::PRESS.no_event(now()),
                             Err(e) => {
                                 debug!("MCU read_event error: {}", e);
                             }
+                        }
+
+                        // While a request waits for the button, the ring shows that and nothing
+                        // else. Animations and volume from the network wait until it is over.
+                        let waiting = crate::ssh::PRESS.is_waiting(now());
+                        if waiting != press_shown {
+                            press_shown = waiting;
+                            is_first_frame = true;
+                            if let Some(player) = &mut bin_playback {
+                                player.is_first_batch = true;
+                            }
+                        }
+                        if waiting {
+                            let frame = render_waiting_for_press(frame_num);
+                            let _ = mcu.set_led_frames(&[frame], is_first_frame);
+                            is_first_frame = false;
+                            frame_num = frame_num.wrapping_add(1);
+                            continue;
                         }
                     }
 
@@ -342,6 +414,13 @@ impl Subsystem for LedSubsystem {
                         }
                     }
 
+                    if let Some(new) = lights.change() {
+                        info!("Lights: {:?}", new);
+                        if let Ok(mut mcu) = self.mcu.lock() {
+                            let _ = mcu.set_lights(new);
+                        }
+                    }
+
                     frame_num = frame_num.wrapping_add(1);
 
                     if frame_num.is_multiple_of(FPS as u32 * 10) {
@@ -375,7 +454,12 @@ impl Subsystem for LedSubsystem {
                         }
                         Some(LedCmd::PlayBin { name, repeat }) => {
                             if let Some(frames) = cache.get(&name) {
-                                info!("LED: playing {} ({} frames, repeat={})", name, frames.len(), repeat);
+                                info!(
+                                    "LED: playing {} ({} frames, repeat={})",
+                                    name,
+                                    frames.len(),
+                                    repeat
+                                );
                                 bin_playback = Some(BinPlayer {
                                     frames: frames.clone(),
                                     position: 0,
@@ -386,6 +470,8 @@ impl Subsystem for LedSubsystem {
                                 info!("LED: animation '{}' not found in cache", name);
                             }
                         }
+                        Some(LedCmd::Front(front)) => lights.front = front,
+                        Some(LedCmd::Bluetooth(bluetooth)) => lights.bluetooth = bluetooth,
                         Some(LedCmd::SetVolStep(step)) => {
                             self.vol_step = step.clamp(1, 5);
                             debug!("LED: vol_step -> {}", self.vol_step);
@@ -496,6 +582,17 @@ impl Subsystem for LedSubsystem {
 
         Ok(())
     }
+}
+
+/// The ring while the speaker waits for the Bluetooth button: two white lights that circle
+/// opposite each other.
+fn render_waiting_for_press(frame_num: u32) -> [u8; LED_FRAME_SIZE] {
+    let mut frame = [0u8; LED_FRAME_SIZE];
+    let step = (frame_num / 3 % 12) as usize;
+    for led in [step, (step + 6) % 12] {
+        frame[led * 3..led * 3 + 3].fill(255);
+    }
+    frame
 }
 
 /// Render a single animation frame.
@@ -926,5 +1023,43 @@ mod tests {
         // fade = 0.0 -> completely dark.
         let f_off = render_volume_arc_smooth(50.0, 100, 0.0);
         assert_eq!(f_off, [0u8; LED_FRAME_SIZE]);
+    }
+
+    #[test]
+    fn a_muted_microphone_shows_with_and_without_harmans_file() {
+        let dir = std::env::temp_dir().join(format!("encore-lights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bright = [0xB5, 0x03, 0x03].repeat(LED_COUNT);
+        std::fs::write(dir.join("L_302_d_wifisetup.bin"), &bright).unwrap();
+
+        // Harman's last firmware has no file for it. The light is there, and it is dim.
+        let cache = AnimationCache::load(&dir);
+        let drawn = cache.get(MIC_OFF).unwrap().clone();
+        assert_eq!(drawn.len(), 1);
+        for led in drawn[0].chunks_exact(3) {
+            assert!((40..=64).contains(&led[0]) && led[1] < 5 && led[2] < 5);
+        }
+
+        // An older one has. The light is the same, and nothing else gets dimmer.
+        std::fs::write(dir.join("L_301_d_micoff.bin"), &bright).unwrap();
+        let cache = AnimationCache::load(&dir);
+        assert_eq!(cache.get(MIC_OFF).unwrap(), &drawn);
+        assert_eq!(cache.get("L_302_d_wifisetup").unwrap()[0].to_vec(), bright);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scale_bin_frame_caps_persistent_micoff_brightness() {
+        // Stock L_301_d_micoff uses (0xB5, 0x03, 0x03) across all 13 LEDs.
+        let mut frame = [0u8; LED_FRAME_SIZE];
+        for i in 0..LED_COUNT {
+            frame[i * 3] = 0xB5;
+            frame[i * 3 + 1] = 0x03;
+            frame[i * 3 + 2] = 0x03;
+        }
+        let scaled = scale_bin_frame(&frame, PERSISTENT_BIN_THERMAL_SCALE);
+        assert!(scaled[0] > 0 && scaled[0] <= 64);
+        assert_eq!(scaled[0], scale_byte(0xB5, PERSISTENT_BIN_THERMAL_SCALE));
+        assert_eq!(scaled[1], scale_byte(0x03, PERSISTENT_BIN_THERMAL_SCALE));
     }
 }

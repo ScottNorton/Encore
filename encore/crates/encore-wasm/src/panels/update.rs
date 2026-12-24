@@ -3,6 +3,7 @@
 use crate::components::modal::Modal;
 use crate::dom;
 use encore_common::app_link::Answer;
+use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -667,7 +668,27 @@ fn show_upload_result(result: Result<Answer, String>, label: &str) {
     }
 }
 
+thread_local! {
+    /// What was just installed, and when. Set until the speaker has restarted with it.
+    static INSTALLED: RefCell<Option<(String, f64)>> = const { RefCell::new(None) };
+}
+
+/// The speaker has said how long it has been running. If that is less than the time since the
+/// upload, it has restarted.
+pub fn on_uptime(seconds: u64) {
+    let restarted = INSTALLED.with_borrow_mut(|i| {
+        i.take_if(|(_, at)| {
+            let since = (js_sys::Date::now() - *at) / 1000.0;
+            (seconds as f64) < since
+        })
+    });
+    if let Some((label, _)) = restarted {
+        set_upload_status(&format!("{label} \u{2014} the speaker is running again"));
+    }
+}
+
 fn show_upload_success(label: &str) {
+    INSTALLED.set(Some((label.to_string(), js_sys::Date::now())));
     set_progress(100);
     if let Some(fill) = dom::get_el("upload-fill") {
         dom::set_style(&fill, "background", "var(--green)");

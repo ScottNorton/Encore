@@ -12,11 +12,16 @@
 pub mod api;
 mod certstore;
 mod fallback;
+pub mod host;
+mod log_limit;
 pub mod tls;
 
 pub mod log_layer;
+mod ssh;
 pub mod ws;
 
+use crate::plugin::desk::Desk;
+use crate::plugin::settings::SettingsFile;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 use axum::http::{header, Uri};
@@ -65,6 +70,16 @@ pub struct AppState {
     pub wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state for reconnecting clients (set by network subsystem).
     pub network_state_cache: crate::network::NetworkStateCache,
+    pub services: Services,
+}
+
+/// What the web server needs for everything around the services.
+#[derive(Clone)]
+pub struct Services {
+    pub desk: Arc<Desk>,
+    pub settings: Arc<SettingsFile>,
+    /// For the page where Spotify is set up.
+    pub spotify: mpsc::Sender<crate::spotify::SetupRequest>,
 }
 
 /// Web server subsystem.
@@ -75,7 +90,8 @@ pub struct WebSubsystem {
     /// Sender end — cloned into AppState for WebSocket handlers.
     client_tx: mpsc::Sender<encore_common::protocol::ClientMsg>,
     /// Subsystem status receiver — taken by run() for broadcasting.
-    status_rx: Option<mpsc::Receiver<SubsystemSnapshot>>,
+    /// Needed again if the server has to start over.
+    status_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<SubsystemSnapshot>>>>,
     /// Pre-created broadcast channel (shared with main for config routing).
     ws_tx_pre: Option<broadcast::Sender<String>>,
     /// Whether the AP is currently active (shared with network subsystem).
@@ -90,10 +106,11 @@ pub struct WebSubsystem {
     wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state (shared with network subsystem).
     network_state_cache: crate::network::NetworkStateCache,
+    services: Services,
 }
 
 impl WebSubsystem {
-    pub fn new(port: Option<u16>) -> Self {
+    pub fn new(port: Option<u16>, services: Services) -> Self {
         let (client_tx, client_rx) = mpsc::channel(256);
         Self {
             port: port.unwrap_or(DEFAULT_HTTPS_PORT),
@@ -107,6 +124,7 @@ impl WebSubsystem {
             boot_source: "unknown".to_string(),
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
+            services,
         }
     }
 
@@ -144,7 +162,7 @@ impl WebSubsystem {
 
     /// Give the subsystem status receiver for broadcasting to dashboard.
     pub fn set_status_rx(&mut self, rx: mpsc::Receiver<SubsystemSnapshot>) {
-        self.status_rx = Some(rx);
+        self.status_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
     }
 
     /// Set the shared WiFi result cache (from network subsystem).
@@ -169,9 +187,9 @@ impl Subsystem for WebSubsystem {
 
         let ws_tx = self
             .ws_tx_pre
-            .take()
+            .clone()
             .unwrap_or_else(|| broadcast::channel::<String>(256).0);
-        let debug_state = self.debug_state.take();
+        let debug_state = self.debug_state.clone();
         let state = Arc::new(AppState {
             ws_tx: ws_tx.clone(),
             client_tx: self.client_tx.clone(),
@@ -181,6 +199,7 @@ impl Subsystem for WebSubsystem {
             boot_source: self.boot_source.clone(),
             wifi_result_cache: self.wifi_result_cache.clone(),
             network_state_cache: self.network_state_cache.clone(),
+            services: self.services.clone(),
         });
 
         // Spawn 1Hz system status broadcaster
@@ -223,10 +242,11 @@ impl Subsystem for WebSubsystem {
         });
 
         // Spawn subsystem status forwarder (if we have a receiver)
-        if let Some(mut status_rx) = self.status_rx.take() {
+        if let Some(status_rx) = self.status_rx.clone() {
             let ws_tx_sub = ws_tx.clone();
             let mut shutdown_sub = ctx.shutdown.resubscribe();
             tokio::spawn(async move {
+                let mut status_rx = status_rx.lock_owned().await;
                 loop {
                     tokio::select! {
                         snap = status_rx.recv() => {
@@ -255,6 +275,7 @@ impl Subsystem for WebSubsystem {
             .route("/api/setup", get(api::setup_handler))
             .route("/api/setup/complete", post(api::setup_complete_handler))
             .route("/api/logs", get(api::logs_handler))
+            .nest("/api/ssh", ssh::router())
             .route("/api/crashes", get(api::crashes_handler))
             .route(
                 "/api/crashes/{subsystem}",
@@ -272,6 +293,12 @@ impl Subsystem for WebSubsystem {
             .route("/api/wifi/scan", get(api::wifi_scan_handler))
             .route("/api/reboot", post(api::reboot_handler))
             .route("/api/factory-reset", post(api::factory_reset_handler))
+            .route(
+                "/api/spotify",
+                post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
+            )
+            .route("/api/services/{id}", post(api::service_change_handler))
+            .route("/api/services/{id}/cover", get(api::service_cover_handler))
             .route("/ca.crt", get(tls::ca_cert_handler))
             .route("/ws", get(ws::ws_handler))
             .fallback(static_handler)
@@ -290,12 +317,16 @@ impl Subsystem for WebSubsystem {
             .layer(axum::middleware::from_fn(origin_gate))
             .layer(cors_layer());
 
-        // Read device name from config for TLS cert generation
-        let device_name = std::fs::read_to_string(CONFIG_PATH)
-            .ok()
-            .and_then(|s| toml::from_str::<encore_common::config::EncoreConfigFile>(&s).ok())
-            .map(|c| c.device.name)
-            .unwrap_or_else(|| "Encore".into());
+        let config =
+            encore_common::config::EncoreConfigFile::load(CONFIG_PATH.as_ref()).unwrap_or_default();
+        host::HOST_NAMES.set_extra(&config.network.allowed_hosts);
+        // For TLS cert generation
+        let device_name = config.device.name;
+
+        // Outermost, so nothing above answers to a name that isn't the speaker's.
+        let app = app.layer(axum::middleware::from_fn(|req, next| {
+            host::host_gate(&host::HOST_NAMES, req, next)
+        }));
 
         // Build TLS config: try the runtime CA-signed cert, then the build-provided
         // pair, then a throwaway in-memory cert
@@ -333,10 +364,7 @@ impl Subsystem for WebSubsystem {
             });
         }
 
-        let tls_listener = TlsListener {
-            tcp: listener,
-            acceptor: shared_tls,
-        };
+        let tls_listener = TlsListener::new(listener, shared_tls);
 
         let mut shutdown = ctx.shutdown;
         axum::serve(tls_listener, app)
@@ -553,10 +581,56 @@ async fn renew_certs_when_due(
     }
 }
 
+/// More handshakes at once than a busy home needs.
+const MAX_HANDSHAKES: usize = 64;
+/// Plenty for a phone with bad WiFi. Whoever stays silent for longer is gone.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+type Greeted = (
+    tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    std::net::SocketAddr,
+);
+
 /// TLS-wrapping listener that implements axum's Listener trait.
 struct TlsListener {
     tcp: tokio::net::TcpListener,
     acceptor: SharedAcceptor,
+    /// One task for each connection that is still in its handshake, so that a silent one
+    /// doesn't hold up the others.
+    handshakes: tokio::task::JoinSet<Option<Greeted>>,
+}
+
+impl TlsListener {
+    fn new(tcp: tokio::net::TcpListener, acceptor: SharedAcceptor) -> Self {
+        Self {
+            tcp,
+            acceptor,
+            handshakes: tokio::task::JoinSet::new(),
+        }
+    }
+
+    fn greet(&mut self, stream: tokio::net::TcpStream, addr: std::net::SocketAddr) {
+        if !crate::spotify::room::is_welcome(addr) {
+            if crate::spotify::system::LOG.take() {
+                tracing::warn!("Web: refused a connection from this speaker itself");
+            }
+            return;
+        }
+        let acceptor = self.acceptor.current();
+        self.handshakes.spawn(async move {
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => Some((tls, addr)),
+                Ok(Err(e)) => {
+                    tracing::debug!("TLS handshake failed from {}: {}", addr, e);
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("TLS handshake from {} timed out", addr);
+                    None
+                }
+            }
+        });
+    }
 }
 
 #[allow(refining_impl_trait)]
@@ -567,20 +641,20 @@ impl axum::serve::Listener for TlsListener {
     fn accept(&mut self) -> impl std::future::Future<Output = (Self::Io, Self::Addr)> + Send + '_ {
         async {
             loop {
-                let (stream, addr) = match self.tcp.accept().await {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        tracing::error!("TCP accept error: {}", e);
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        continue;
+                tokio::select! {
+                    Some(done) = self.handshakes.join_next() => {
+                        if let Ok(Some(greeted)) = done {
+                            return greeted;
+                        }
                     }
-                };
-                let acceptor = self.acceptor.current();
-                match acceptor.accept(stream).await {
-                    Ok(tls) => return (tls, addr),
-                    Err(e) => {
-                        tracing::debug!("TLS handshake failed from {}: {}", addr, e);
-                        continue;
+                    conn = self.tcp.accept(), if self.handshakes.len() < MAX_HANDSHAKES => {
+                        match conn {
+                            Ok((stream, addr)) => self.greet(stream, addr),
+                            Err(e) => {
+                                tracing::error!("TCP accept error: {}", e);
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                        }
                     }
                 }
             }
@@ -617,6 +691,7 @@ async fn run_http_portal(
         .route("/api/setup", get(api::setup_handler))
         .route("/api/setup/complete", post(api::setup_complete_handler))
         .route("/api/logs", get(api::logs_handler))
+        .nest("/api/ssh", ssh::router())
         .route("/api/crashes", get(api::crashes_handler))
         .route(
             "/api/crashes/{subsystem}",
@@ -634,6 +709,12 @@ async fn run_http_portal(
         .route("/api/wifi/scan", get(api::wifi_scan_handler))
         .route("/api/reboot", post(api::reboot_handler))
         .route("/api/factory-reset", post(api::factory_reset_handler))
+        .route(
+            "/api/spotify",
+            post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
+        )
+        .route("/api/services/{id}", post(api::service_change_handler))
+        .route("/api/services/{id}/cover", get(api::service_cover_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))
         .route("/ws", get(ws::ws_handler))
         .fallback(portal_fallback)
@@ -653,7 +734,10 @@ async fn run_http_portal(
             http_local_gate(req, next, https_port)
         }))
         .layer(axum::middleware::from_fn(origin_gate))
-        .layer(cors_layer());
+        .layer(cors_layer())
+        .layer(axum::middleware::from_fn(|req, next| {
+            host::host_gate(&host::HOST_NAMES, req, next)
+        }));
 
     let socket = tokio::net::TcpSocket::new_v4().context("create HTTP portal socket")?;
     socket.set_reuseaddr(true).ok();
@@ -682,9 +766,8 @@ async fn run_http_portal(
 
 /// Is this peer on a TLS-incapable device link (AP subnet, USB RNDIS, or
 /// loopback)? Classified by the connection's peer address, NOT the Host
-/// header (which any LAN client controls) and NOT the ap_active flag
-/// (ap_keep_alive defaults to true, so the AP being up must not exempt the
-/// whole LAN from the HTTPS upgrade).
+/// header (which any LAN client controls) and NOT the ap_active flag (the AP
+/// being up must not exempt the whole LAN from the HTTPS upgrade).
 fn on_local_link(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -701,11 +784,15 @@ async fn http_local_gate(
     next: axum::middleware::Next,
     https_port: u16,
 ) -> Response {
-    let local = req
+    let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        // No peer info — fail closed, upgrade to HTTPS.
-        .is_some_and(|ci| on_local_link(ci.0.ip()));
+        .map(|ci| ci.0);
+    // No peer info — fail closed, upgrade to HTTPS.
+    let local = peer.is_some_and(|p| on_local_link(p.ip()));
+    if local && !peer.is_some_and(crate::spotify::room::is_welcome) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
     if local || req.uri().path() == "/ca.crt" {
         return next.run(req).await;
     }
@@ -735,20 +822,20 @@ async fn portal_fallback(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     req: axum::extract::Request,
 ) -> Response {
-    let from_ap =
-        matches!(addr.ip(), std::net::IpAddr::V4(v4) if v4.octets()[..3] == [192, 168, 43]);
-    if from_ap && is_captive_portal_probe(req.uri().path()) {
-        return axum::response::Redirect::temporary("http://192.168.43.1/").into_response();
+    if host::on_setup_wifi(addr.ip()) && is_captive_portal_probe(req.uri().path()) {
+        return axum::response::Redirect::temporary(host::AP_DASHBOARD).into_response();
     }
     static_handler(req.uri().clone()).await
 }
 
 // ── Cross-origin policy ─────────────────────────────────────────────────
 //
-// The API has no auth — LAN reachability is the trust boundary — so the one
-// control against a hostile web page riding the user's browser is the Origin
-// header: attacker-visible but not forgeable from a page. Two pieces:
+// The API has no auth — LAN reachability is the trust boundary — so what keeps
+// a hostile web page from riding the user's browser are the Host and Origin
+// headers: attacker-visible but not forgeable from a page. Three pieces:
 //
+// - `host::host_gate` runs first and refuses host names that can't belong to
+//   the speaker. The other two rely on it: they trust the request's own Host.
 // - `origin_gate` rejects browser requests from unknown origins server-side.
 //   This is what actually protects /ws (WebSocket upgrades ignore CORS) and
 //   state-changing simple POSTs like /api/update (CORS never blocks the
@@ -800,7 +887,11 @@ async fn origin_gate(req: axum::extract::Request, next: axum::middleware::Next) 
             .get(header::HOST)
             .and_then(|v| v.to_str().ok());
         if !origin_allowed(origin, host) {
-            warn!("Web: rejected cross-origin request from {}", origin);
+            static REJECTED: log_limit::LogLimit = log_limit::LogLimit::new();
+            REJECTED.warn(&format!(
+                "Web: rejected cross-origin request from {}",
+                origin
+            ));
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -818,7 +909,11 @@ fn cors_layer() -> CorsLayer {
                 .and_then(|v| v.to_str().ok());
             origin.to_str().is_ok_and(|o| origin_allowed(o, host))
         }))
-        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::DELETE,
+        ])
         .allow_headers([header::CONTENT_TYPE])
 }
 
@@ -839,7 +934,50 @@ fn is_captive_portal_probe(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{on_local_link, origin_allowed};
+    use super::*;
+
+    #[tokio::test]
+    async fn silent_connections_do_not_hold_up_the_others() {
+        use axum::serve::Listener;
+        use std::time::Duration;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::rustls::{crypto::ring, ClientConfig, RootCertStore};
+
+        let identity = rcgen::generate_simple_self_signed(vec!["encore.local".into()]).unwrap();
+        let acceptor = build_acceptor_from_pem(
+            identity.cert.pem().as_bytes(),
+            identity.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut trusted = RootCertStore::empty();
+        trusted.add(identity.cert.der().clone()).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(trusted)
+            .with_no_client_auth();
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener = TlsListener::new(tcp, SharedAcceptor::new(acceptor, Vec::new()));
+
+        let mut silent = Vec::new();
+        for _ in 0..5 {
+            silent.push(TcpStream::connect(address).await.unwrap());
+        }
+        let dashboard = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let ours = stream.local_addr().unwrap();
+            let name = "encore.local".try_into().unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            (connector.connect(name, stream).await.unwrap(), ours)
+        });
+
+        let served = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        let (_, served) = served.expect("held up by the silent ones");
+        assert_eq!(served, dashboard.await.unwrap().1);
+        assert_eq!(listener.handshakes.len(), silent.len());
+    }
 
     #[test]
     fn origin_allowed_same_host_any_scheme_or_port() {
@@ -869,6 +1007,39 @@ mod tests {
             "http://127.0.0.1:8765",
             Some("192.168.1.50")
         ));
+    }
+
+    /// What a browser is told when it asks whether a page may use `method`.
+    async fn asked_first(origin: &str, method: &str) -> (Option<String>, Option<String>) {
+        let app = Router::new()
+            .route("/api/spotify", post(|| async {}).delete(|| async {}))
+            .layer(cors_layer());
+        let request = axum::extract::Request::builder()
+            .method("OPTIONS")
+            .uri("/api/spotify")
+            .header(header::HOST, "192.168.1.50")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, method)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let app = hyper_util::service::TowerToHyperService::new(app);
+        let answer = hyper::service::Service::call(&app, request).await.unwrap();
+        let header = |name| Some(answer.headers().get(name)?.to_str().ok()?.to_string());
+        (
+            header(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            header(header::ACCESS_CONTROL_ALLOW_METHODS),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_app_may_set_spotify_up_and_remove_it() {
+        for method in ["POST", "DELETE"] {
+            let (origin, methods) = asked_first("tauri://localhost", method).await;
+            assert_eq!(origin.as_deref(), Some("tauri://localhost"));
+            assert!(methods.is_some_and(|m| m.split(',').any(|m| m == method)));
+        }
+        let (origin, _) = asked_first("https://evil.example", "DELETE").await;
+        assert_eq!(origin, None);
     }
 
     #[test]

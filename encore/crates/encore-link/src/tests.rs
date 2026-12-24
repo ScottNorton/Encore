@@ -139,6 +139,10 @@ impl Speaker {
             )
             .route("/ws", get(echo))
             .route("/api/setup", get(|| async { "{}" }))
+            .route(
+                "/cover",
+                get(|| async { [&b"\xFF\xD8\xFF"[..], b"picture"].concat() }),
+            )
             .route("/api/config", post(|body: String| async { body }))
             .route("/api/update", post(receive))
             .route(
@@ -613,4 +617,26 @@ async fn an_upload_the_speaker_refuses_ends() {
     let mut upload = upload.await.unwrap();
     while upload.send(vec![7; 100_000]).await {}
     assert!(!upload.finish().await.is_ok_and(|answer| answer.ok()));
+}
+
+#[tokio::test]
+async fn pictures_come_over_the_checked_connection() {
+    let app = App::new("picture");
+    let (ca, other) = (Ca::new(), Ca::new());
+    let speaker = Speaker::start(&ca).await;
+    app.opens(&speaker, Newcomers::WelcomeTheFirst)
+        .await
+        .unwrap();
+    let get = |path| app.link.picture(&speaker.address, path);
+
+    let picture = get("/cover").await.unwrap();
+    assert_eq!(picture, "data:image/jpeg;base64,/9j/cGljdHVyZQ==");
+    assert!(get("/api/setup").await.is_err(), "that is no picture");
+
+    speaker.becomes(other.sign(-1, 825), &other.pem);
+    assert!(matches!(
+        get("/cover").await,
+        Err(LinkError::Changed { .. })
+    ));
+    assert_eq!(speaker.was_asked(), []);
 }

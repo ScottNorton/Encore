@@ -6,12 +6,24 @@ file persists across reboots and firmware updates.
 You can edit the config in three ways:
 
 1. **Web dashboard** -- most settings are editable from the Settings panel
-2. **SSH** -- `vi /lsync/encore/config.toml` (password: `ridiculous`)
+2. **SSH** -- `vi /lsync/encore/config.toml` (see [SSH access](troubleshooting.md#ssh-access))
 3. **OTA** -- some settings can be changed via the REST API
 
 The file uses [TOML](https://toml.io/) syntax. Every field has a built-in default, so
 you only need to include the settings you want to change. An empty file (or no file at
 all) is valid and will use all defaults.
+
+If the file has a mistake in it, such as the same setting twice, the speaker starts with
+the default settings and leaves the file as it is. It may not join your Wi-Fi then, but its
+setup Wi-Fi `Invoke-XXXX` is there. The log says which line to look at. Fix the file and
+reboot to get your settings back.
+
+Saving settings before that, for example by choosing a Wi-Fi network, starts a new file.
+The damaged one is then kept next to it as `config.toml.bad`, so you can copy your settings
+over. If there is one already, the next is called `config.toml.bad2`, and so on up to 5.
+They still have your passwords in them, so delete them when you are done. A factory reset
+deletes them too. Switching a service on or off isn't worth a new file, so that is refused until
+the old one is fixed.
 
 > All subsystem defaults are consistent whether the config section is present or absent.
 > Spotify is enabled by default. To disable it, set `enabled = false` explicitly.
@@ -27,9 +39,6 @@ This file shows every section with its default values:
 name = "Encore"
 
 [audio]
-master_volume = 70
-spotify_volume = 70
-bluetooth_volume = 70
 tts_duck_percent = 80
 volume_ring_step = 2
 idle_timeout_secs = 5
@@ -50,16 +59,18 @@ bands = []
 
 [spotify]
 enabled = true
-bitrate = "320"
-gapless = true
-normalisation = false
-normalisation_type = "auto"
-normalisation_pregain_db = 0.0
-# cache_path is unset by default
+loudness = "auto"
+
+[sendspin]
+enabled = false
+port = 8928
+unpaired_access = false
+output_delay_ms = 0
 
 [bluetooth]
 enabled = true
-discoverable = true
+mesh_enabled = false
+latency_target_ms = 0
 
 [homeassistant]
 enabled = false
@@ -70,15 +81,16 @@ enabled = false
 
 [wyoming]
 enabled = false
+# allowed_ip = "192.168.1.10"   # your Home Assistant; required for voice
 # server_host = "ha.local"
 # server_port = 10300
 
 [network]
 # wifi_ssid = "MyNetwork"
 # wifi_password = "secret"
-ap_keep_alive = true
 # ap_ssid = "Invoke-XXXX"     # override auto-generated AP SSID
 # ap_password = "ridiculous"   # override default AP password
+# allowed_hosts = ["speaker.example.com"]   # extra names for the dashboard
 
 [vpn]
 enabled = false
@@ -96,13 +108,8 @@ group_name = "Home"
 channel = "stereo"
 # peer_id is auto-generated on first boot
 
-[debug]
-default_mode = "production"
-# overrides = { audio = "hold", network = "trace" }
-
 [sense]
 enabled = false
-channels = "left"
 activity_db = 12.0
 attack_frames = 6
 quiet_timeout_s = 30
@@ -123,19 +130,18 @@ General device identity.
 |--------|--------|------------|-------------|
 | `name` | string | `"Encore"` | Display name shown in Spotify Connect, Bluetooth pairing, mDNS, and the web dashboard. |
 
-Changes take effect on reboot (mDNS and Spotify Connect names are set at startup).
+Changes take effect on reboot, except for Spotify, which takes a new name once the music has stopped.
 
 ---
 
 ### `[audio]`
 
-Volume levels and mixing behavior. All volumes are 0-100 (percent).
+Volume levels and mixing behavior. All volumes are 0-100 (percent). There is one volume for
+everything that plays. It isn't a setting: the speaker starts at 30, and the ring, the dashboard and
+the apps change it. Older settings such as `master_volume` and `spotify_volume` are ignored.
 
 | Field              | Type | Default | Description |
 |--------------------|------|---------|-------------|
-| `master_volume`    | u8   | `70`    | Master output volume applied after all source mixing. |
-| `spotify_volume`   | u8   | `70`    | Spotify Connect source volume. |
-| `bluetooth_volume` | u8   | `70`    | Bluetooth A2DP source volume. |
 | `tts_duck_percent` | u8   | `80`    | How much to duck music volume during TTS playback (percent of current volume). |
 | `volume_ring_step` | u8   | `2`     | Volume change per MCU volume ring tick. |
 | `idle_timeout_secs` | u32 | `5`     | Seconds of silence before muting the amp (Active to Idle). |
@@ -144,8 +150,7 @@ Volume levels and mixing behavior. All volumes are 0-100 (percent).
 | `max_volume_reg` | u8 | `55` | How loud 100% is, as a register value of the DAC. **Lower is louder.** Values below `24` count as `24`. Going below the default can strain the speaker. |
 | `eq_boot_preset` | string or null | *unset* | Sound preset at startup: `"flat"`, `"bass_boost"`, `"vocal_clarity"`, `"warm"`, or `"late_night"`. |
 
-Volume changes take effect immediately (the mixer reads these at runtime). Values are
-persisted to config on change so they survive reboot.
+A new `volume_ring_step` from the dashboard takes effect at once, everything else after a restart.
 
 ---
 
@@ -236,19 +241,32 @@ across reboots.
 
 ### `[spotify]`
 
-Spotify Connect integration via librespot.
+Spotify Connect through Spotify's own player. See [Spotify](spotify.md) for how to set it up.
 
 | Field                      | Type           | Default   | Description |
 |----------------------------|----------------|-----------|-------------|
-| `enabled`                  | bool           | `true`    | Enable Spotify Connect. Device appears in Spotify app when enabled. |
-| `cache_path`               | string or null | *unset*   | Directory for cached Spotify audio files. `null`/omitted = no caching. |
-| `bitrate`                  | string         | `"320"`   | Audio bitrate: `"96"`, `"160"`, or `"320"` (kbps). |
-| `gapless`                  | bool           | `true`    | Enable gapless playback between tracks. |
-| `normalisation`            | bool           | `false`   | Enable volume normalization (ReplayGain). |
-| `normalisation_type`       | string         | `"auto"`  | Normalization mode: `"auto"`, `"album"`, or `"track"`. |
-| `normalisation_pregain_db` | f32            | `0.0`     | Pre-gain offset in dB applied before normalization. |
+| `enabled`                  | bool           | `true`    | Load and run Spotify's player once a key has been entered. |
+| `loudness`                 | string         | `"auto"`  | Evens out quiet and loud songs: `"off"`, `"quiet"`, `"normal"`, `"loud"`, or `"auto"` for what Spotify suggests. |
 
-Some Spotify changes require a reboot. Disabling Spotify removes the Spotify tab from the dashboard.
+Switching it on or off takes effect at once, a different loudness once the music has stopped. The key isn't in this file:
+the dashboard hands it over, and it is kept with the login in `/lsync/encore/spotify/`. Settings
+of earlier versions, such as `bitrate`, are ignored. Quality is set in the Spotify app.
+
+---
+
+### `[sendspin]`
+
+The player for Music Assistant. See [Music Assistant](sendspin.md) for how to set it up.
+
+| Field             | Type   | Default | Description |
+|-------------------|--------|---------|-------------|
+| `enabled`         | bool   | `false` | Announce the speaker to Music Assistant and let it play here. |
+| `port`            | u16    | `8928`  | Where Music Assistant connects to. |
+| `unpaired_access` | bool   | `false` | Allow it without pairing. Nothing plays without this, because pairing isn't there yet. |
+| `output_delay_ms` | u32    | `0`     | How much earlier to play than asked for, up to `5000`. The dashboard and Music Assistant change it, too. |
+| `last_server`     | string | none    | Which server has played here last. Encore sets it by itself. |
+
+Everything takes effect at once, a different port or name of the speaker once the music has stopped.
 
 ---
 
@@ -256,12 +274,14 @@ Some Spotify changes require a reboot. Disabling Spotify removes the Spotify tab
 
 Bluetooth A2DP sink (aptX HD, aptX, SBC). Uses raw kernel sockets.
 
-| Field          | Type | Default | Description |
-|----------------|------|---------|-------------|
-| `enabled`      | bool | `true`  | Enable Bluetooth A2DP sink. |
-| `discoverable` | bool | `true`  | Whether the device is visible for Bluetooth pairing. |
+| Field               | Type | Default | Description |
+|---------------------|------|---------|-------------|
+| `enabled`           | bool | `true`  | Enable Bluetooth A2DP sink. Takes effect after a restart. |
+| `mesh_enabled`      | bool | `false` | Speakers in a [group](groups.md) appear as a single Bluetooth device. Takes effect immediately. |
+| `latency_target_ms` | u16  | `0`     | How far the sound is behind the phone, in milliseconds, from 40 to 400. `0` = 100. This much is kept waiting to ride out small delays of the radio. After a dropout, it can be up to 250 more for a while. If you hear gaps, try more. If videos are out of sync, try less. Takes effect after a restart. |
 
-Bluetooth changes take effect immediately.
+The speaker can be found while no device is connected. An older setting, `discoverable`, never
+had an effect and is ignored.
 
 ---
 
@@ -277,6 +297,7 @@ setup instructions.
 | `mqtt_port`     | u16 or null    | *unset*  | MQTT broker port (typically `1883`). |
 | `mqtt_user`     | string or null | *unset*  | MQTT username for authentication. |
 | `mqtt_password` | string or null | *unset*  | MQTT password for authentication. |
+| `speaker_id`    | string or null | *unset*  | Own topics and entities for this speaker, needed when several share a broker. See [home-assistant.md](home-assistant.md#more-than-one-speaker). |
 
 If the file has a `[homeassistant]` section, it must contain `enabled`. The same goes for `[wyoming]`.
 
@@ -291,10 +312,13 @@ Wyoming voice satellite protocol for Home Assistant voice pipelines.
 | Field         | Type           | Default | Description |
 |---------------|----------------|---------|-------------|
 | `enabled`     | bool           | `false` | Enable the Wyoming voice satellite. |
-| `server_host` | string or null | *unset* | Wyoming server hostname (your Home Assistant instance). |
-| `server_port` | u16 or null    | *unset* | Wyoming server port (typically `10300`). |
+| `allowed_ip`  | string or null | *unset* | IPv4 address of your Home Assistant, the only one that may connect. Host names are not accepted. |
+| `server_host` | string or null | *unset* | Not used. |
+| `server_port` | u16 or null    | *unset* | Not used. The speaker always listens on port 10700. |
 
-Wyoming changes currently require a reboot.
+The voice port is open only while `enabled` is `true` and `allowed_ip` is valid.
+Changes saved from the dashboard or the API take effect immediately; edits to the
+file need a reboot.
 
 ---
 
@@ -306,14 +330,13 @@ WiFi client and access point configuration.
 |-----------------|----------------|---------|-------------|
 | `wifi_ssid`     | string or null | *unset* | WiFi network name to connect to. |
 | `wifi_password` | string or null | *unset* | WiFi network password (WPA2). |
-| `ap_keep_alive` | bool           | `true`  | Has no effect at the moment, see below. Alias: `ap_fallback`. |
 | `ap_ssid`       | string or null | *auto*  | Override the AP SSID. Defaults to `Invoke-XXXX` (last 4 hex of WiFi MAC). |
 | `ap_password`   | string or null | `"ridiculous"` | Override the AP password. |
+| `allowed_hosts` | array of strings | `[]`  | Extra host names the dashboard may be opened under, each a full name such as `"speaker.example.com"`. IP addresses, `.local` and the usual home network names always work. Changes saved from the dashboard or the API take effect immediately. See [troubleshooting](troubleshooting.md#this-speaker-doesnt-answer-to-the-name-you-used). |
 
 When `wifi_ssid` is unset, the device stays in AP mode (SSID `Invoke-XXXX` where XXXX
 is derived from the WiFi MAC, password `ridiculous`). When WiFi credentials are set, the device connects to WiFi on boot. Once
 connected, it switches its own AP off and brings it back if the WiFi connection is lost.
-`ap_keep_alive` is saved, but the firmware doesn't act on it.
 
 Some network changes currently require a reboot.
 
@@ -353,34 +376,7 @@ synchronized audio playback.
 | `party_mode` | bool           | `false`     | Accept audio streams from any group name, not just the configured one. |
 
 Changes in this file take effect after a reboot. On the dashboard's Groups page, group mode,
-party mode, the name, and the channel change at once. A new name or
-channel can be lost at the next restart, so set them in this file to keep them.
-
----
-
-### `[debug]`
-
-Crash capture behavior.
-
-> These settings are saved, but the firmware doesn't act on them at the moment. To hold a crashed
-> subsystem, use **Settings > Network > Developer** in the dashboard. That choice lasts until the
-> next restart.
-
-| Field          | Type                 | Default        | Description |
-|----------------|----------------------|----------------|-------------|
-| `default_mode` | string               | `"production"` | Default crash capture mode. Values: `"production"` (restart after a crash), `"hold"` (stay stopped after a crash), `"trace"` (no function yet). |
-| `overrides`    | map of string:string | `{}`           | Per-subsystem mode overrides. Keys are subsystem names (e.g. `"audio"`, `"network"`), values are mode strings. |
-
-Example:
-
-```toml
-[debug]
-default_mode = "production"
-
-[debug.overrides]
-audio = "hold"
-network = "trace"
-```
+party mode, the name, and the channel change at once and are saved.
 
 ---
 
@@ -392,7 +388,6 @@ Home Assistant over MQTT, so `[homeassistant]` must be set up too. Only the leve
 | Field              | Type   | Default  | Description |
 |--------------------|--------|----------|-------------|
 | `enabled`          | bool   | `false`  | Turn the feature on. |
-| `channels`         | string | `"left"` | Reserved. The left channel is always used. |
 | `activity_db`      | f32    | `12.0`   | How far above the background noise counts as activity, in dB. |
 | `attack_frames`    | u32    | `6`      | How many loud readings in a row it takes. |
 | `quiet_timeout_s`  | u32    | `30`     | Seconds of quiet before the room counts as quiet again. |

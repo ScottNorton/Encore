@@ -147,7 +147,8 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 > **Do not `kill` the Encore process.** A dirty kill leaves WiFi, the DSP, Bluetooth, and
 > the watchdog in undefined states and can require a USB reflash to recover. To restart,
 > reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH).
-> The **Restart** buttons on the Health page don't do anything yet.
+> Bluetooth, Spotify, voice, Home Assistant, and the room sensor can also start again by themselves:
+> press **Restart** on the Health page. The other parts only start together with the speaker.
 
 ### LED ring not responding
 
@@ -155,12 +156,38 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 2. The MCU communicates over I2C at address 0x36
 3. Reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH)
 
+### A phone doesn't find the speaker over Bluetooth
+
+New phones can only see the speaker for two minutes after somebody has pressed its Bluetooth button,
+or **Pair a new phone** on the Bluetooth page. The light at the button blinks slowly meanwhile. Only a
+speaker that no phone has ever been paired with is always visible. After you forget the last phone,
+it takes the button, too.
+
+- **The phone was paired before, but has forgotten the speaker.** Then it counts as a new one. Press
+  the button and pair it again.
+- **The speaker has forgotten the phone**, for example after a factory reset. Remove the speaker from
+  the phone's list, press the button, and pair it again.
+- **Another phone is connected.** Pressing the button sends it away for these two minutes.
+- **The speaker is part of a group that shows up as one device.** Only one speaker of it takes new
+  phones. It blinks, whichever button you have pressed. The Bluetooth page says which one it is, and
+  Bluetooth has to be on there.
+
+This is on purpose. A speaker has no screen to compare a number on, so without the button, anyone in
+range could pair and play.
+
+**Look through your paired devices once.** Before this rule, anyone in range could pair at any time,
+and whoever did still can connect. The list is on the Bluetooth page. **Forget** every device that you
+don't know.
+
 ### Spotify Connect not appearing
 
-1. Check Encore log: `grep -i spotify /lsync/encore/encore.log`
-2. Verify WiFi is connected (Spotify needs network access for mDNS discovery)
-3. Check config: Spotify must be enabled in the web dashboard settings
-4. Restart the Spotify subsystem from the dashboard, or reboot the device
+The Stage in the dashboard says how far Spotify is, and what to do if something is wrong.
+[Spotify](spotify.md#when-it-doesnt-work) explains each message.
+
+### The speaker doesn't show up in Music Assistant
+
+It is off at first. Switch it on under **Settings > Services**. The Stage then says what is missing,
+and [Music Assistant](sendspin.md#when-it-doesnt-work) explains it.
 
 ### Web dashboard not loading
 
@@ -168,23 +195,88 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 2. The web server starts with Encore — if Encore is running, the dashboard should be available
 3. Try the AP: connect to `Invoke-XXXX` WiFi and access `https://encore.local` or `http://192.168.43.1`
 
+### "This speaker doesn't answer to the name you used"
+
+The dashboard only opens under names that can't belong to a website on the internet, so
+that no website can pass itself off as your speaker. Its IP address always works, and so do
+`encore.local`, names without a dot, and names ending in `.local`, `.lan`, `.home`,
+`.home.arpa`, `.internal` or `.fritz.box`.
+
+If your router gives devices another ending, or you use a domain of your own, either:
+
+- open the dashboard by the speaker's IP address, which your router's device list shows, or
+- open **Settings > System > Advanced** in the dashboard, enter the full name, such as
+  `speaker.example.com`, under **Extra Host Names**, and save. It works at once, without a
+  reboot. Each entry allows exactly that name, and wildcards aren't accepted. The setting
+  is `allowed_hosts` in [the configuration](config-reference.md#network).
+
+Only add names whose DNS you or your router control. The speaker's certificate doesn't
+cover them, so the browser keeps warning about it even with the CA installed.
+
 ### Can't SSH into device
 
-- Default credentials: `root` / `ridiculous`
+- The user is `root`, and the password is the one you set in the dashboard. A speaker without
+  one accepts nobody. See [SSH access](#ssh-access) for how to set or replace it.
+- "REMOTE HOST IDENTIFICATION HAS CHANGED" is expected once, after the update that gives each
+  speaker its own key and a restart. Forget the old key with `ssh-keygen -R encore.local` (and
+  the same for the IP address, if you use it). If it comes up at any other time, find out why
+  before you type the password.
 - Use legacy SSH options (the device has an old dropbear):
   ```bash
   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@encore.local
   ```
 - If IP changed (DHCP), check your router's client list or connect via the AP
-- **If WiFi and the AP are both unavailable**, reach the device over USB instead. Plug
-  a USB cable from the speaker into your computer and SSH to `root@10.55.55.1`. See
+- **Nothing else works?** Plug a USB cable from the speaker into your computer. SSH always
+  answers there, on port 2222 of `10.55.55.1` with the default password `ridiculous`. See
   [Reaching the device over USB](#reaching-the-device-over-usb) below.
-- **Alternative — ADB**: The stock `init.rc` activates ADB (`/sbin/adbd-root` respawns).
-  Connect via USB and use `adb shell` for root access. The kernel's Android composite gadget
-  also has a CDC ACM function (`/dev/ttyGS0`) — the ramdisk `inittab` runs a getty on it,
-  but the main rootfs `init.rc` only lists `"adb"` in the active USB functions (ACM is
-  configured but not activated). To enable USB serial, you would need to add `acm` to the
-  `functions` sysfs attribute.
+- ADB is not a way in. The stock `init.rc` contains the service, but it is disabled and nothing
+  starts it, and the USB port is used for the network link above.
+
+### SSH access
+
+Each speaker has its own root password, and a new speaker accepts nobody until you set one.
+
+The dashboard shows the state under **Settings > System > About**:
+
+| Password | Meaning |
+|---|---|
+| Default | The old password every speaker had, `ridiculous`, still works. Anyone on your network can log in and control the speaker completely. Set your own. |
+| Own | Only the password you set works. |
+| Closed | Nobody can log in over WiFi until you set a password. |
+
+**Set or change it:** enter a password there or let the page suggest one, and click **Set**. Two
+white lights then circle on the ring. Hold the Bluetooth button on the speaker for a few seconds
+to confirm. The page says when to press and whether it worked. The new password counts from the
+next login. **Close SSH** removes the password in the same way.
+
+If the page asks you to restart before you log in, do so. The speaker then uses its own SSH key.
+Until then it identifies itself with one that is public.
+
+If the page says that someone else is changing the password, don't press the button. The
+dashboard has no login, so anyone on your network can ask for a change, but only somebody at
+the speaker can confirm it.
+
+**Lost it?** Set a new one the same way. The old one can't be shown, because only a hash of it is
+stored. `passwd` on the speaker doesn't work, because the system is read-only.
+
+**Over a USB cable you always get in,** with user `root`, port 2222 and the default password
+`ridiculous`:
+
+```bash
+ssh -p 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
+```
+
+This works whatever is set for the WiFi, without Encore, and with a lost password. It only answers
+on the cable, never over WiFi. Whoever can plug in a cable could flash the speaker anyway. To
+switch Encore back on, for example, delete `/lsync/encore/disabled` there and restart. It is part of
+the full firmware, and it needs the speaker's system to start. If that doesn't start either,
+flash it again ([flashing.md](flashing.md)).
+
+**Speakers that already ran an older Encore** keep accepting the password every speaker used to
+have, `ridiculous`, until you set your own. The dashboard shows a warning until then. If you only
+updated the Encore binary, install the full firmware (`rootfs.squashfs`) first. The part that
+applies the password at boot is in there. Until then a factory reset leaves SSH as it is too, so
+the old password keeps working. Going back to older firmware brings `ridiculous` back.
 
 ## HTTPS / TLS Setup
 
@@ -227,8 +319,16 @@ One limit remains. A speaker that never gets onto a network cannot learn the dat
 
 ## Factory Reset
 
-The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.). To fully
-reset the device and trigger the first-boot setup wizard, you need to clear it manually via SSH.
+The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.).
+
+The simplest way is **Settings > System > Reboot > Factory Reset** in the dashboard. It clears
+the settings and the WiFi network, and the speaker comes back in setup mode. Your SSH password
+stays. To remove it too, for example before giving the speaker away, use **Close SSH** above
+**Factory Reset** first and confirm with the Bluetooth button. SSH is then closed until a new
+password is set. A speaker still on the old shared password is closed by the reset.
+
+You can also clear things by hand over SSH, as follows. Leave `/lsync/encore/ssh` alone:
+without `root.hash` in it, the speaker accepts the old shared password again.
 
 ### Reset Encore Config Only
 
@@ -237,7 +337,7 @@ previously saved wpa_supplicant networks.
 
 ```bash
 ssh root@encore.local
-rm -f /lsync/encore/config.toml /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+rm -f /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
 rm -rf /lsync/encore/crashes
 reboot
 ```
@@ -250,8 +350,8 @@ mode and present the setup wizard when you connect to the `Invoke-XXXX` access p
 ```bash
 ssh root@encore.local
 
-# Clear Encore config
-rm -f /lsync/encore/config.toml /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
+# Clear Encore config, and forget all paired phones
+rm -f /lsync/encore/bt_keys /lsync/encore/bt_names /lsync/encore/bt_last /lsync/encore/config.toml /lsync/encore/config.toml.bad* /lsync/encore/disabled /lsync/encore/safe_mode /lsync/encore/encore.bad
 rm -rf /lsync/encore/crashes
 
 # Clear saved WiFi networks from wpa_supplicant
@@ -290,9 +390,10 @@ network adapter when you plug its USB Mini-B port into a computer. No WiFi is re
    link, so your computer gets an address on its own (pool `10.55.55.10`-`10.55.55.50`).
    The link advertises no gateway and no DNS, so it does not disturb your normal internet
    (for example a phone tether).
-2. The speaker is at `10.55.55.1`. Open the dashboard at `http://10.55.55.1/`, or SSH in:
+2. The speaker is at `10.55.55.1`. Open the dashboard at `http://10.55.55.1/`, or SSH in with
+   the password `ridiculous`:
    ```bash
-   ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
+   ssh -p 2222 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa root@10.55.55.1
    ```
    The same HTTP/WebSocket API and OTA upload that the apps use are available on this link.
 
@@ -318,7 +419,7 @@ See [flashing.md](flashing.md) for the full procedure.
 
 ### Persistent storage corrupted
 
-If `/lsync` is corrupted and causing boot issues, you can format it from U-Boot or by flashing a fresh image. The rootfs itself is read-only (SquashFS), so corruption only affects the writable yaffs2 partitions.
+If `/lsync` is corrupted and causing boot issues, flashing a fresh image does not help, because it leaves `/lsync` alone. There is no tested way to clear only this partition from U-Boot. Do not use the `nanderase 0 2048` command from the examples in Harman's package: it erases the whole chip, including the bootloader and the factory data that only your speaker has. The rootfs itself is read-only (SquashFS), so corruption only affects the writable yaffs2 partitions.
 
 ## Crash Diagnostics
 
@@ -356,8 +457,8 @@ You can choose per subsystem what happens after a crash:
 | `trace` | Accepted, but has no function yet. |
 
 Set it in the dashboard under **Settings > Network > Developer**, or with the WebSocket command
-`SetDebugMode`. The choice lasts until the next restart. The `[debug]` section in `config.toml`
-is saved, but has no effect at the moment.
+`SetDebugMode`. The choice lasts until the next restart. **Restart** on the Health page starts a held
+subsystem again, if there is that button for it.
 
 ### Hardware Debug API
 

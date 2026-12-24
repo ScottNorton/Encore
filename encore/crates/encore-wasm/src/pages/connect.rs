@@ -160,6 +160,9 @@ pub fn connect_to_speaker(host: &str) {
         s.boot_config_received = false;
         s.boot_system_received = false;
         s.connected = false;
+        // It may be another speaker.
+        s.services = Default::default();
+        s.master_volume = None;
     });
 
     // Transition logo to connecting state and hide connect form

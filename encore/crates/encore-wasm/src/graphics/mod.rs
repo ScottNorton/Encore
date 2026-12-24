@@ -4,6 +4,7 @@
 
 pub mod color_wheel;
 pub mod eq_curve;
+pub mod icons;
 pub mod knob;
 pub mod led_ring;
 pub mod ovation;

@@ -70,6 +70,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
             speaker::speaker_close,
             speaker::speaker_accept,
             speaker::speaker_request,
+            speaker::speaker_picture,
             speaker::speaker_upload_start,
             speaker::speaker_upload_piece,
             speaker::speaker_upload_finish,

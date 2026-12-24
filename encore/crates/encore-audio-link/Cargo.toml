@@ -1,0 +1,12 @@
+[package]
+name = "encore-audio-link"
+description = "Messages between Encore and the sound library it gives to Spotify Soloist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# No dependencies on purpose: this is also compiled into the library that runs
+# inside Soloist's locked folder (see encore-pulse).
+[dependencies]

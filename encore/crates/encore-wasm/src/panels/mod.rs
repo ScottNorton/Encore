@@ -4,7 +4,7 @@ mod about;
 mod config;
 pub mod health;
 mod theme;
-mod update;
+pub mod update;
 
 /// Render panel content into the panel body.
 pub fn render(id: &str, container: &web_sys::Element) {
@@ -196,6 +196,8 @@ fn render_factory_reset(container: &web_sys::Element) {
     dom::set_style(&msg, "margin-bottom", "16px");
     dom::append(container, &msg);
 
+    crate::ssh::before_reset(container);
+
     let btn_row = dom::create_div();
     dom::set_class(&btn_row, "flex mt-16");
     dom::set_style(&btn_row, "justify-content", "center");
@@ -207,7 +209,12 @@ fn render_factory_reset(container: &web_sys::Element) {
             "Erase & Reset",
             || {
                 wasm_bindgen_futures::spawn_local(async {
-                    let _ = crate::link::request("POST", "/api/factory-reset", None).await;
+                    let answer = crate::link::request("POST", "/api/factory-reset", None).await;
+                    // No answer can also mean that the speaker is already restarting.
+                    if answer.is_ok_and(|a| !a.ok()) {
+                        crate::components::toast::error("Reset failed, try again");
+                        return;
+                    }
 
                     if let Some(el) = dom::get_el("panel-body") {
                         dom::clear(&el);

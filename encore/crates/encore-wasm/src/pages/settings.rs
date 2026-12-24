@@ -8,7 +8,6 @@ struct Link {
     seg: &'static str,
     label: &'static str,
     desc: &'static str,
-    experimental: bool,
 }
 
 const TOP: &[Link] = &[
@@ -16,25 +15,21 @@ const TOP: &[Link] = &[
         seg: "network",
         label: "Network",
         desc: "WiFi, access point, and VPN",
-        experimental: false,
     },
     Link {
         seg: "devices",
         label: "Devices",
         desc: "Bluetooth pairing",
-        experimental: false,
     },
     Link {
-        seg: "integrations",
-        label: "Integrations",
-        desc: "Home Assistant and voice",
-        experimental: true,
+        seg: "services",
+        label: "Services",
+        desc: "What plays here, voice, and Home Assistant",
     },
     Link {
         seg: "system",
         label: "System",
         desc: "Status, logs, updates, and device info",
-        experimental: false,
     },
 ];
 
@@ -43,55 +38,46 @@ const SYSTEM: &[Link] = &[
         seg: "status",
         label: "Status",
         desc: "Live CPU, memory, and network",
-        experimental: false,
     },
     Link {
         seg: "health",
         label: "Health",
         desc: "Subsystem status and restart",
-        experimental: false,
     },
     Link {
         seg: "logs",
         label: "Logs",
         desc: "Live system log stream",
-        experimental: false,
     },
     Link {
         seg: "crashes",
         label: "Crash log",
         desc: "Recorded subsystem crashes",
-        experimental: false,
     },
     Link {
         seg: "update",
         label: "Firmware update",
         desc: "Install a new firmware build",
-        experimental: false,
     },
     Link {
         seg: "reboot",
         label: "Reboot",
         desc: "Restart the speaker",
-        experimental: false,
     },
     Link {
         seg: "about",
         label: "About",
         desc: "Device, version, and SSH access",
-        experimental: false,
     },
     Link {
         seg: "theme",
         label: "Appearance",
         desc: "Dark, light, or follow the device",
-        experimental: false,
     },
     Link {
         seg: "advanced",
         label: "Advanced",
         desc: "Full configuration editor",
-        experimental: false,
     },
 ];
 
@@ -116,14 +102,26 @@ pub fn render(segments: &[String], container: &web_sys::Element) {
             "settings",
             crate::pages::bluetooth::render,
         ),
-        Some("integrations") => sub_page(
+        Some("services") if at_spotify(segments) => sub_page(
             container,
-            "Integrations",
-            "settings",
-            crate::pages::assistant::render,
+            "Spotify",
+            "settings/services",
+            crate::pages::spotify::render,
         ),
+        Some("services") => sub_page(
+            container,
+            "Services",
+            "settings",
+            crate::pages::services::render,
+        ),
+        // A bookmark from before.
+        Some("integrations") => dom::go_to("settings/services"),
         Some(other) => not_found(container, other),
     }
+}
+
+fn at_spotify(segments: &[String]) -> bool {
+    segments.get(1).is_some_and(|s| s == "spotify")
 }
 
 /// Update hook for the live settings sub-surfaces (others are static forms).
@@ -131,7 +129,10 @@ pub fn update(segments: &[String]) {
     match segments.last().map(|s| s.as_str()) {
         Some("network") => crate::pages::network::update(),
         Some("devices") => crate::pages::bluetooth::update(),
-        Some("integrations") => crate::pages::assistant::update(),
+        Some("services") => {
+            crate::pages::services::update();
+            crate::pages::assistant::update();
+        }
         Some("status") => crate::pages::dashboard::update(),
         _ => {}
     }
@@ -201,8 +202,9 @@ fn sub_page(
 ) {
     section_title(container, title, Some(back));
     let body = dom::el("div", "settings-body", None);
-    render_body(&body);
+    // In the page before it is filled, because pages look for their elements there.
     dom::append(container, &body);
+    render_body(&body);
 }
 
 /// A page title row. When `back` is set, the title is a tappable "‹ title".
@@ -237,14 +239,8 @@ fn render_menu(container: &web_sys::Element, items: &[Link], base: &str) {
 
         // Label + description stacked, so each row says what's inside.
         let main = dom::el("div", "settings-row-main", None);
-        let topline = dom::el("div", "settings-row-topline", None);
-        let label = dom::el("span", "settings-row-label", Some(item.label));
-        dom::append(&topline, &label);
-        if item.experimental {
-            let badge = dom::el("span", "badge-experimental", Some("experimental"));
-            dom::append(&topline, &badge);
-        }
-        dom::append(&main, &topline);
+        let label = dom::el("div", "settings-row-label", Some(item.label));
+        dom::append(&main, &label);
         if !item.desc.is_empty() {
             let desc = dom::el("div", "settings-row-desc", Some(item.desc));
             dom::append(&main, &desc);

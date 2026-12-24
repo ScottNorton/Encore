@@ -2,7 +2,8 @@
 
 use crate::components::TextField;
 use crate::dom;
-use encore_common::protocol::{ClientMsg, EncoreConfig};
+use encore_common::config::parse_host_name;
+use encore_common::protocol::ClientMsg;
 
 pub fn render(container: &web_sys::Element) {
     // Request latest config
@@ -11,8 +12,12 @@ pub fn render(container: &web_sys::Element) {
     let form = dom::create_div();
     form.set_id("config-form");
 
-    // Build sections from current config (or defaults)
-    let cfg = crate::state::with(|s| s.config.clone().unwrap_or_default());
+    // Without them, the form would show factory settings, and saving it would set those.
+    let Some(cfg) = crate::state::with(|s| s.config.clone()) else {
+        let text = "The speaker hasn't sent its settings yet. Please open this page again.";
+        dom::append(container, &dom::el("p", "text-muted", Some(text)));
+        return;
+    };
 
     // Device section
     section(
@@ -31,9 +36,6 @@ pub fn render(container: &web_sys::Element) {
         &form,
         "Audio",
         &[
-            field_range("cfg-master-vol", "Master Volume", cfg.master_volume),
-            field_range("cfg-spotify-vol", "Spotify Volume", cfg.spotify_volume),
-            field_range("cfg-bt-vol", "Bluetooth Volume", cfg.bluetooth_volume),
             field_range("cfg-tts-duck", "TTS Duck %", cfg.tts_duck_percent),
             field_range(
                 "cfg-max-vol-limit",
@@ -45,28 +47,6 @@ pub fn render(container: &web_sys::Element) {
                  Raising it gets louder but risks driver or hearing damage — the \
                  default was calibrated by ear. A hard safety floor still applies.",
             ),
-        ],
-    );
-
-    // Spotify section
-    section(
-        &form,
-        "Spotify",
-        &[field_toggle(
-            "cfg-spotify-en",
-            "Enabled",
-            cfg.spotify_enabled,
-        )],
-    );
-
-    // Bluetooth section
-    section(
-        &form,
-        "Bluetooth",
-        &[
-            field_toggle("cfg-bt-en", "Enabled", cfg.bluetooth_enabled),
-            field_toggle("cfg-bt-disc", "Discoverable", cfg.bluetooth_discoverable),
-            field_toggle("cfg-bt-mesh", "Mesh Mode", cfg.bluetooth_mesh_enabled),
         ],
     );
 
@@ -87,7 +67,17 @@ pub fn render(container: &web_sys::Element) {
                 cfg.wifi_password.as_deref().unwrap_or(""),
                 "",
             ),
-            field_toggle("cfg-ap-keep-alive", "Keep AP Alive", cfg.ap_keep_alive),
+            TextField::create(
+                "cfg-allowed-hosts",
+                "Extra Host Names",
+                &cfg.allowed_hosts.unwrap_or_default().join(", "),
+                "speaker.example.com",
+            ),
+            field_note(
+                "Only needed to open this dashboard under a name of your own. \
+                 The IP address, .local and the usual home network names always work. \
+                 Separate several names with commas.",
+            ),
         ],
     );
 
@@ -140,18 +130,6 @@ pub fn render(container: &web_sys::Element) {
                 "",
             ),
         ],
-    );
-
-    // Debug section
-    section(
-        &form,
-        "Debug",
-        &[TextField::create(
-            "cfg-debug-mode",
-            "Mode",
-            &cfg.debug_mode,
-            "",
-        )],
     );
 
     dom::append(container, &form);
@@ -225,18 +203,28 @@ fn field_range(id: &str, label: &str, value: u8) -> web_sys::Element {
     wrap
 }
 
-/// Map the DAC loudness-cap register to a friendly "max volume limit" percent.
-/// The register is inverted (lower = louder): 0x18 (24) is the hard floor = 100%,
-/// 0xA0 (160) is very quiet = 0%.
+/// The register for the loudest volume, as a percentage for people. The register counts the other
+/// way round: 24 is the loudest that is safe (100%), and 160 is very quiet (0%).
+///
+/// There are more register values than percentages, so both directions round to the safe side: what
+/// is set is never louder than the percentage that is shown.
 fn reg_to_limit_pct(reg: u8) -> u8 {
-    let reg = reg.clamp(24, 160) as u32;
-    (((160 - reg) * 100) / 136) as u8
+    let steps = 160 - u32::from(reg.clamp(24, 160));
+    (steps * 100).div_ceil(136) as u8
 }
 
-/// Inverse of `reg_to_limit_pct`. The firmware re-clamps to its hard safety floor.
+/// The other way. The speaker itself also refuses anything that isn't safe.
 fn limit_pct_to_reg(pct: u8) -> u8 {
-    let pct = pct.min(100) as u32;
-    (160 - (pct * 136) / 100).clamp(24, 160) as u8
+    160 - (u32::from(pct.min(100)) * 136 / 100) as u8
+}
+
+/// What to save as the loudest volume. Several register values share a percentage, so the stored
+/// one stays unless the slider says something else.
+fn limit_to_save(wanted: Option<u8>, stored: u8) -> u8 {
+    match wanted {
+        Some(pct) if pct != reg_to_limit_pct(stored) => limit_pct_to_reg(pct),
+        _ => stored,
+    }
 }
 
 /// A small inline note/warning rendered under a field.
@@ -276,6 +264,17 @@ fn get_input_value(id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Has the user changed this text field since it was drawn or last saved?
+fn take_edit(id: &str) -> bool {
+    use wasm_bindgen::JsCast;
+    let input = dom::get_el(id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok());
+    input.is_some_and(|input| {
+        let edited = input.value() != input.default_value();
+        input.set_default_value(&input.value());
+        edited
+    })
+}
+
 fn get_checkbox(id: &str) -> bool {
     use wasm_bindgen::JsCast;
     dom::get_el(id)
@@ -286,165 +285,102 @@ fn get_checkbox(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn save_config() {
-    let config = EncoreConfig {
-        device_name: get_input_value("cfg-name"),
-        master_volume: get_input_value("cfg-master-vol").parse().unwrap_or(70),
-        spotify_volume: get_input_value("cfg-spotify-vol").parse().unwrap_or(70),
-        bluetooth_volume: get_input_value("cfg-bt-vol").parse().unwrap_or(70),
-        tts_duck_percent: get_input_value("cfg-tts-duck").parse().unwrap_or(80),
-        max_volume_reg: limit_pct_to_reg(
-            get_input_value("cfg-max-vol-limit").parse().unwrap_or(77),
-        ),
-        volume_ring_step: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.volume_ring_step).unwrap_or(2)
-        }),
-        spotify_enabled: get_checkbox("cfg-spotify-en"),
-        spotify_bitrate: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_bitrate.clone())
-                .unwrap_or_else(|| "320".into())
-        }),
-        spotify_gapless: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.spotify_gapless).unwrap_or(true)
-        }),
-        spotify_normalisation: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_normalisation)
-                .unwrap_or(false)
-        }),
-        spotify_normalisation_type: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_normalisation_type.clone())
-                .unwrap_or_else(|| "auto".into())
-        }),
-        spotify_normalisation_pregain_db: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.spotify_normalisation_pregain_db)
-                .unwrap_or(0.0)
-        }),
-        bluetooth_enabled: get_checkbox("cfg-bt-en"),
-        bluetooth_discoverable: get_checkbox("cfg-bt-disc"),
-        bluetooth_mesh_enabled: get_checkbox("cfg-bt-mesh"),
-        homeassistant_enabled: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.homeassistant_enabled)
-                .unwrap_or(false)
-        }),
-        mqtt_host: crate::state::with(|s| s.config.as_ref().and_then(|c| c.mqtt_host.clone())),
-        mqtt_port: crate::state::with(|s| s.config.as_ref().and_then(|c| c.mqtt_port)),
-        mqtt_user: crate::state::with(|s| s.config.as_ref().and_then(|c| c.mqtt_user.clone())),
-        mqtt_password: crate::state::with(|s| {
-            s.config.as_ref().and_then(|c| c.mqtt_password.clone())
-        }),
-        wyoming_enabled: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.wyoming_enabled)
-                .unwrap_or(false)
-        }),
-        wyoming_host: crate::state::with(|s| {
-            s.config.as_ref().and_then(|c| c.wyoming_host.clone())
-        }),
-        wyoming_port: crate::state::with(|s| s.config.as_ref().and_then(|c| c.wyoming_port)),
-        wifi_ssid: {
-            let v = get_input_value("cfg-wifi-ssid");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        wifi_password: {
-            let v = get_input_value("cfg-wifi-pass");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        ap_keep_alive: get_checkbox("cfg-ap-keep-alive"),
-        ap_ssid: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_ssid.clone())),
-        ap_password: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_password.clone())),
-        vpn_enabled: get_checkbox("cfg-vpn-en"),
-        vpn_private_key: {
-            let v = get_input_value("cfg-vpn-key");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_address: {
-            let v = get_input_value("cfg-vpn-addr");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_public_key: {
-            let v = get_input_value("cfg-vpn-peer-pub");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_preshared_key: {
-            let v = get_input_value("cfg-vpn-peer-psk");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_endpoint: {
-            let v = get_input_value("cfg-vpn-endpoint");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_allowed_ips: {
-            let v = get_input_value("cfg-vpn-allowed");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_persistent_keepalive: get_input_value("cfg-vpn-keepalive").parse().unwrap_or(25),
-        group_enabled: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.group_enabled).unwrap_or(false)
-        }),
-        group_name: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.group_name.clone())
-                .unwrap_or_else(|| "Living Room".into())
-        }),
-        group_channel: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.group_channel.clone())
-                .unwrap_or_else(|| "stereo".into())
-        }),
-        group_peers: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.group_peers.clone())
-                .unwrap_or_default()
-        }),
-        debug_mode: get_input_value("cfg-debug-mode"),
-    };
+/// The extra host names as typed, or the first one that isn't a host name.
+fn parse_host_names(text: &str) -> Result<Vec<String>, String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| parse_host_name(entry).ok_or_else(|| entry.to_string()))
+        .collect()
+}
 
-    crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(config)));
-    crate::components::toast::success("Configuration saved");
+fn save_config() {
+    let allowed_hosts = match parse_host_names(&get_input_value("cfg-allowed-hosts")) {
+        Ok(names) => names,
+        Err(entry) => {
+            crate::components::toast::error(&format!(
+                "Not saved. \"{entry}\" isn't a host name. Enter names like \
+                 speaker.example.com, without https:// or a port."
+            ));
+            return;
+        }
+    };
+    let some = |id| Some(get_input_value(id)).filter(|v| !v.is_empty());
+    let saved = crate::saving::change(|cfg| {
+        cfg.device_name = get_input_value("cfg-name");
+        if let Ok(percent) = get_input_value("cfg-tts-duck").parse() {
+            cfg.tts_duck_percent = percent;
+        }
+        let limit = get_input_value("cfg-max-vol-limit").parse().ok();
+        cfg.max_volume_reg = limit_to_save(limit, cfg.max_volume_reg);
+        cfg.wifi_ssid = some("cfg-wifi-ssid");
+        cfg.wifi_password = some("cfg-wifi-pass");
+        // Left out, the speaker keeps the names it has.
+        cfg.allowed_hosts = take_edit("cfg-allowed-hosts").then_some(allowed_hosts);
+        cfg.vpn_enabled = get_checkbox("cfg-vpn-en");
+        cfg.vpn_private_key = some("cfg-vpn-key");
+        cfg.vpn_address = some("cfg-vpn-addr");
+        cfg.vpn_peer_public_key = some("cfg-vpn-peer-pub");
+        cfg.vpn_peer_preshared_key = some("cfg-vpn-peer-psk");
+        cfg.vpn_peer_endpoint = some("cfg-vpn-endpoint");
+        cfg.vpn_peer_allowed_ips = some("cfg-vpn-allowed");
+        if let Ok(seconds) = get_input_value("cfg-vpn-keepalive").parse() {
+            cfg.vpn_persistent_keepalive = seconds;
+        }
+    });
+    if saved {
+        crate::components::toast::success("Configuration saved");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_percentage_comes_back_as_it_was() {
+        for pct in 0..=100 {
+            assert_eq!(reg_to_limit_pct(limit_pct_to_reg(pct)), pct);
+        }
+        assert_eq!((limit_pct_to_reg(100), limit_pct_to_reg(0)), (24, 160));
+    }
+
+    #[test]
+    fn saving_without_a_change_keeps_the_limit() {
+        for reg in 0..=255 {
+            assert_eq!(limit_to_save(Some(reg_to_limit_pct(reg)), reg), reg);
+            assert_eq!(limit_to_save(None, reg), reg, "the field is gone");
+        }
+    }
+
+    #[test]
+    fn a_change_can_be_taken_back_without_opening_the_page_again() {
+        let before = limit_pct_to_reg(50);
+        let louder = limit_to_save(Some(80), before);
+        assert_eq!(louder, limit_pct_to_reg(80));
+        assert_eq!(limit_to_save(Some(50), louder), before);
+    }
+
+    #[test]
+    fn a_limit_does_not_drift_even_if_it_is_written_each_time() {
+        for reg in 24..=160 {
+            let once = limit_pct_to_reg(reg_to_limit_pct(reg));
+            assert_eq!(limit_pct_to_reg(reg_to_limit_pct(once)), once);
+            assert!(once.abs_diff(reg) <= 1, "{reg} became {once}");
+        }
+    }
+
+    #[test]
+    fn it_never_gets_louder_than_what_was_chosen() {
+        for pct in 0..=100u8 {
+            let reg = limit_pct_to_reg(pct);
+            // Without rounding, and a higher register is quieter.
+            let exact = 160.0 - f64::from(pct) * 1.36;
+            assert!(f64::from(reg) >= exact - 1e-9, "{pct}% became {reg}");
+        }
+        for reg in 24..=160 {
+            let exact = f64::from(160 - reg) / 1.36;
+            assert!(f64::from(reg_to_limit_pct(reg)) >= exact - 1e-9, "{reg}");
+        }
+    }
 }

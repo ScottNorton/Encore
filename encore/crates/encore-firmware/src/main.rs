@@ -38,6 +38,7 @@ mod spotify;
 mod ssh;
 mod subsystem;
 mod tickets;
+mod voice;
 #[cfg(target_os = "linux")]
 mod vpn;
 #[cfg(target_os = "linux")]

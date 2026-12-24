@@ -741,6 +741,100 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             }
         }
 
+        LedAnimation::CortanaListening => {
+            // Iconic Cortana electric cyan/azure breathing halo + bright pulsing center.
+            // Scaled to 45% PWM to avoid thermal drift on the Invoke's capacitive dome.
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let breath = ((t_ms / 1800.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let wave_phase = (t_ms / 2400.0) * std::f32::consts::TAU;
+            for i in 0..12usize {
+                let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
+                let shimmer = (angle - wave_phase).sin() * 0.12 + 0.88;
+                let intensity = cscale * (0.48 + 0.52 * breath) * shimmer;
+                frame[i * 3] = scale_byte(12, intensity);
+                frame[i * 3 + 1] = scale_byte(195, intensity);
+                frame[i * 3 + 2] = scale_byte(255, intensity);
+            }
+            let c_breath = ((t_ms / 1200.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            frame[12 * 3] = scale_byte((50.0 + 90.0 * c_breath) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((205.0 + 45.0 * c_breath) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte(255, cscale);
+        }
+
+        LedAnimation::CortanaThinking => {
+            // Signature Cortana dual-arc orbital spin in cyan/cobalt (45% PWM cap).
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let pos = (t_ms / 800.0 * 12.0) % 12.0;
+            let opp = (pos + 6.0) % 12.0;
+            for i in 0..12usize {
+                let fi = i as f32;
+                let d1 = {
+                    let d = (fi - pos).rem_euclid(12.0);
+                    d.min(12.0 - d)
+                };
+                let d2 = {
+                    let d = (fi - opp).rem_euclid(12.0);
+                    d.min(12.0 - d)
+                };
+                let d = d1.min(d2);
+                let arc = (1.0 - d / 2.8).max(0.0);
+                let intensity = 0.16 + 0.84 * arc * arc;
+                frame[i * 3] = scale_byte((8.0 + 42.0 * arc) as u8, cscale);
+                frame[i * 3 + 1] = scale_byte((40.0 + 185.0 * intensity) as u8, cscale);
+                frame[i * 3 + 2] = scale_byte((145.0 + 110.0 * intensity) as u8, cscale);
+            }
+            let core = ((t_ms / 900.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            frame[12 * 3] = scale_byte((10.0 + 35.0 * core) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((110.0 + 110.0 * core) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte((200.0 + 55.0 * core) as u8, cscale);
+        }
+
+        LedAnimation::CortanaSpeaking { level } => {
+            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level (45% PWM cap).
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let env = (*level as f32 / 100.0).clamp(0.0, 1.0);
+            let idle_wave = ((t_ms / 750.0) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let energy = (env * 0.85 + idle_wave * 0.25).clamp(0.15, 1.0);
+            let spin = (t_ms / 1400.0) * std::f32::consts::TAU;
+            for i in 0..12usize {
+                let angle = (i as f32 / 12.0) * std::f32::consts::TAU;
+                let lobe = (2.0 * angle + spin).sin() * 0.18 + 0.82;
+                let v = (energy * lobe).clamp(0.0, 1.0);
+                frame[i * 3] = scale_byte((20.0 + 140.0 * v * v) as u8, cscale);
+                frame[i * 3 + 1] = scale_byte((130.0 + 120.0 * v) as u8, cscale);
+                frame[i * 3 + 2] = scale_byte(255, cscale);
+            }
+            frame[12 * 3] = scale_byte((80.0 + 165.0 * energy) as u8, cscale);
+            frame[12 * 3 + 1] = scale_byte((215.0 + 40.0 * energy) as u8, cscale);
+            frame[12 * 3 + 2] = scale_byte(255, cscale);
+        }
+
+        LedAnimation::CortanaError => {
+            // Warm coral/violet double pulse over 900ms (45% PWM cap).
+            let cscale = scale * 0.45;
+            let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
+            let phase = (t_ms % 900.0) / 900.0;
+            let pulse = if phase < 0.22 {
+                (phase / 0.22 * std::f32::consts::PI).sin()
+            } else if (0.32..0.54).contains(&phase) {
+                ((phase - 0.32) / 0.22 * std::f32::consts::PI).sin()
+            } else {
+                0.08
+            };
+            let s = cscale * pulse;
+            for i in 0..12usize {
+                frame[i * 3] = scale_byte(255, s);
+                frame[i * 3 + 1] = scale_byte(70, s);
+                frame[i * 3 + 2] = scale_byte(95, s);
+            }
+            frame[12 * 3] = scale_byte(170, s);
+            frame[12 * 3 + 1] = scale_byte(40, s);
+            frame[12 * 3 + 2] = scale_byte(225, s);
+        }
+
         LedAnimation::Custom { ref frames } => {
             // Play custom frame sequence — select frame by index wrapping at FPS
             if !frames.is_empty() {

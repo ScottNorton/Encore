@@ -199,6 +199,102 @@ fn compute_frame(anim: &LedAnimation, t_ms: f64) -> [(u8, u8, u8); NUM_TOTAL] {
             };
             colors
         }
+        LedAnimation::CortanaListening => {
+            // Iconic Cortana electric cyan/azure breathing halo + bright pulsing center.
+            let breath = (std::f64::consts::TAU * t_ms / 1800.0).sin() * 0.5 + 0.5;
+            let wave_phase = std::f64::consts::TAU * t_ms / 2400.0;
+            let mut colors = [(0u8, 0u8, 0u8); NUM_TOTAL];
+            for i in 0..NUM_RING {
+                let angle = (i as f64 / NUM_RING as f64) * std::f64::consts::TAU;
+                let shimmer = (angle - wave_phase).sin() * 0.12 + 0.88;
+                let intensity = (0.48 + 0.52 * breath) * shimmer;
+                colors[i] = (
+                    (12.0 * intensity) as u8,
+                    (195.0 * intensity) as u8,
+                    (255.0 * intensity) as u8,
+                );
+            }
+            let c_breath = (std::f64::consts::TAU * t_ms / 1200.0).sin() * 0.5 + 0.5;
+            colors[NUM_RING] = (
+                (50.0 + 90.0 * c_breath) as u8,
+                (205.0 + 45.0 * c_breath) as u8,
+                255,
+            );
+            colors
+        }
+        LedAnimation::CortanaThinking => {
+            // Signature Cortana dual-arc orbital spin in cyan/cobalt.
+            let pos = (t_ms / 800.0 * NUM_RING as f64) % NUM_RING as f64;
+            let opp = (pos + (NUM_RING as f64 / 2.0)) % NUM_RING as f64;
+            let mut colors = [(0u8, 0u8, 0u8); NUM_TOTAL];
+            for i in 0..NUM_RING {
+                let d1 = {
+                    let d = (i as f64 - pos).rem_euclid(NUM_RING as f64);
+                    d.min(NUM_RING as f64 - d)
+                };
+                let d2 = {
+                    let d = (i as f64 - opp).rem_euclid(NUM_RING as f64);
+                    d.min(NUM_RING as f64 - d)
+                };
+                let d = d1.min(d2);
+                let arc = (1.0 - d / 2.8).max(0.0);
+                let intensity = 0.16 + 0.84 * arc * arc;
+                colors[i] = (
+                    (8.0 + 42.0 * arc) as u8,
+                    (40.0 + 185.0 * intensity) as u8,
+                    (145.0 + 110.0 * intensity) as u8,
+                );
+            }
+            let core = (std::f64::consts::TAU * t_ms / 900.0).sin() * 0.5 + 0.5;
+            colors[NUM_RING] = (
+                (10.0 + 35.0 * core) as u8,
+                (110.0 + 110.0 * core) as u8,
+                (200.0 + 55.0 * core) as u8,
+            );
+            colors
+        }
+        LedAnimation::CortanaSpeaking { level } => {
+            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level.
+            let env = (*level as f64 / 100.0).clamp(0.0, 1.0);
+            let idle_wave = (std::f64::consts::TAU * t_ms / 750.0).sin() * 0.5 + 0.5;
+            let energy = (env * 0.85 + idle_wave * 0.25).clamp(0.15, 1.0);
+            let spin = std::f64::consts::TAU * t_ms / 1400.0;
+            let mut colors = [(0u8, 0u8, 0u8); NUM_TOTAL];
+            for i in 0..NUM_RING {
+                let angle = (i as f64 / NUM_RING as f64) * std::f64::consts::TAU;
+                let lobe = (2.0 * angle + spin).sin() * 0.18 + 0.82;
+                let v = (energy * lobe).clamp(0.0, 1.0);
+                colors[i] = ((20.0 + 140.0 * v * v) as u8, (130.0 + 120.0 * v) as u8, 255);
+            }
+            colors[NUM_RING] = (
+                (80.0 + 165.0 * energy) as u8,
+                (215.0 + 40.0 * energy) as u8,
+                255,
+            );
+            colors
+        }
+        LedAnimation::CortanaError => {
+            // Warm coral/violet double pulse.
+            let phase = (t_ms % 900.0) / 900.0;
+            let pulse = if phase < 0.22 {
+                (phase / 0.22 * std::f64::consts::PI).sin()
+            } else if (0.32..0.54).contains(&phase) {
+                ((phase - 0.32) / 0.22 * std::f64::consts::PI).sin()
+            } else {
+                0.08
+            };
+            let mut colors = [(
+                (255.0 * pulse) as u8,
+                (70.0 * pulse) as u8,
+                (95.0 * pulse) as u8,
+            ); NUM_TOTAL];
+            colors[NUM_RING] = (
+                (170.0 * pulse) as u8,
+                (40.0 * pulse) as u8,
+                (225.0 * pulse) as u8,
+            );
+            colors
+        }
         LedAnimation::Custom { ref frames } => {
             if frames.is_empty() {
                 return [(0, 0, 0); NUM_TOTAL];

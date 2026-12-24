@@ -62,6 +62,8 @@ pub struct MixerSlot {
     gain: AtomicU32,
     /// Marks the voice/TTS slot: it is never ducked, and its activity ducks others.
     is_voice: AtomicBool,
+    /// Explicit duck request (e.g. while listening after wake word / PTT, before TTS starts).
+    duck_requested: AtomicBool,
     /// Paused by its own source: fades out, then keeps what is queued.
     paused: AtomicBool,
     /// Never heard together with another source: fades out and waits while one plays.
@@ -88,6 +90,7 @@ impl MixerSlot {
             active: AtomicBool::new(false),
             gain: AtomicU32::new(GAIN_UNITY),
             is_voice: AtomicBool::new(false),
+            duck_requested: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             exclusive: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
@@ -228,6 +231,16 @@ impl MixerSlot {
         self.is_voice.load(Ordering::Relaxed)
     }
 
+    /// Request ducking of non-voice slots (e.g. while listening for a voice command).
+    pub fn set_duck_requested(&self, duck: bool) {
+        self.duck_requested.store(duck, Ordering::Release);
+    }
+
+    /// Whether this slot is currently requesting ducking of other sources.
+    pub fn is_duck_requested(&self) -> bool {
+        self.duck_requested.load(Ordering::Acquire)
+    }
+
     /// Forget everything queued so far. Safe while the mixer is reading: it skips ahead by
     /// itself, and the read position stays its own.
     pub fn clear(&self) {
@@ -324,6 +337,7 @@ pub fn mix(sources: &[Arc<MixerSlot>], duck: u32, out: &mut [i32]) -> bool {
     // Decided once for all of them, as one bit each, because more sound may arrive at any moment.
     let (mut heard, mut voice) = (0u32, false);
     for (i, slot) in sources.iter().enumerate() {
+        voice |= slot.is_voice() && slot.is_duck_requested();
         if has_sound(slot) && !slot.is_silenced() {
             heard |= 1 << i;
             voice |= slot.is_voice();

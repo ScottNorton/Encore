@@ -229,9 +229,13 @@ impl Shown {
             LedAnimation::Pulse { r, g, b } => ("Pulse", Some((*r, *g, *b))),
             LedAnimation::VolumeArc { .. } => ("Volume Arc", None),
             // Encore's own animations have colors of their own and no name in the list.
-            LedAnimation::BootSurge | LedAnimation::SafeMode | LedAnimation::Custom { .. } => {
-                ("None", None)
-            }
+            LedAnimation::BootSurge
+            | LedAnimation::SafeMode
+            | LedAnimation::Custom { .. }
+            | LedAnimation::CortanaListening
+            | LedAnimation::CortanaThinking
+            | LedAnimation::CortanaSpeaking { .. }
+            | LedAnimation::CortanaError => ("None", None),
         };
         let look = match color {
             Some(color) if color != self.look.on_ring() => match Look::from_ring(color) {

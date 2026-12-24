@@ -52,14 +52,46 @@ pub struct LedFrame {
 #[serde(tag = "kind")]
 pub enum LedAnimation {
     Off,
-    Solid { r: u8, g: u8, b: u8 },
-    Breathe { r: u8, g: u8, b: u8, period_ms: u16 },
-    Spin { r: u8, g: u8, b: u8, speed: u8 },
-    Pulse { r: u8, g: u8, b: u8 },
-    VolumeArc { level: u8 },
+    Solid {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    Breathe {
+        r: u8,
+        g: u8,
+        b: u8,
+        period_ms: u16,
+    },
+    Spin {
+        r: u8,
+        g: u8,
+        b: u8,
+        speed: u8,
+    },
+    Pulse {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    VolumeArc {
+        level: u8,
+    },
     BootSurge,
     SafeMode,
-    Custom { frames: Vec<LedFrame> },
+    Custom {
+        frames: Vec<LedFrame>,
+    },
+    /// Cortana listening halo (electric cyan/azure breathing ring + pulsing center).
+    CortanaListening,
+    /// Cortana thinking orbital dual-arc spin (cobalt/cyan arcs + pulsing core).
+    CortanaThinking,
+    /// Cortana voice-reactive speaking bloom (`level` 0..=100 from live TTS envelope).
+    CortanaSpeaking {
+        level: u8,
+    },
+    /// Cortana error double-pulse (warm coral/violet flash).
+    CortanaError,
 }
 
 /// Biquad filter shape for parametric EQ

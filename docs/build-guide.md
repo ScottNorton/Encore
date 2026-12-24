@@ -179,8 +179,11 @@ Then deploy `build/encore` to the device by either:
 2. **SSH**: stage it manually, then reboot:
    ```bash
    cat build/encore | ssh root@<device-ip> 'cat > /run/encore_next'
-   ssh root@<device-ip> 'cp /run/encore_next /lsync/encore/encore_next && sync && reboot'
+   ssh root@<device-ip> 'cp /run/encore_next /lsync/encore/encore_next && sync' \
+     && curl -k -X POST https://<device-ip>/api/reboot
    ```
+   Don't use `reboot` over SSH. It can leave the speaker
+   [without sound and light](hardware.md#dont-cut-off-a-transfer).
    (Upload to `/run` first; writing directly into `/lsync` over SSH can silently truncate.)
 
 The boot script puts a staged binary in place at the next start. If it crashes within five minutes,

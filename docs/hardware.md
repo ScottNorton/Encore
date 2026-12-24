@@ -180,6 +180,39 @@ Findings indicate it includes it's own DAC, but the GPU does not support compute
 | 0x4C | TI PCM5121 DAC | Volume + reconstruction (Program 1) | On-chip miniDSP (Program 5) present but **unused** — needs the full PurePath flow image we lack; EQ/DRC run in software |
 | 0x64 | — | **Unused** | Zero references in any decompiled binary. Absent or unpopulated. |
 
+### Don't Cut Off a Transfer
+
+Two things can do that. Both are rare, and look like something else entirely.
+
+**A restart.** The chips don't restart together with the SoC. One that was just sending a zero keeps the
+data line down and waits for the next clock, which never comes. Then none of them can be reached, there
+is no sound and no light, and restarting again doesn't help. You can tell from two things: the kernel
+says `i2c_designware f7e81400.i2c: controller timed out`, and Encore starts 17 seconds after the kernel
+instead of 9.
+
+Something on the board notices that after almost five minutes (275 to 297 seconds in four cases), and
+restarts everything, including the chips. It isn't known yet what does that. Over the USB cable, this
+restart looks different from others: the SoC's own USB device shows up 4.0 seconds after Encore's network
+adapter has gone, and not after 3.3.
+
+Encore reads the buttons 30 times a second, so the bus is in use about 2 % of the time. That's why
+everything that restarts the speaker goes through `restart.rs`. It waits until the bus is free, and
+closes it for everyone. With a bus that was in use without a pause, 10 of 10 restarts went well like
+that. Without it, 3 of 4 got stuck. `reboot` over SSH doesn't do this. Restart the speaker from the
+dashboard, or like this:
+
+```bash
+curl -k -X POST https://<device-ip>/api/reboot
+```
+
+**A signal.** If one arrives, the kernel's driver (`i2c-designware`) gives up at once, but the transfer
+goes on, and disturbs the next ones. That can also end in an interrupt that never stops, which freezes
+the speaker until the watchdog restarts it. [Linux 3.11 has fixed
+this](https://github.com/torvalds/linux/commit/38d7fadef4973bb94e36897fcb6bb6a12fdd10c9), and the speaker
+has 3.8. There was one such signal at every start, when `insmod` for Bluetooth was done, because tokio
+asks for it. So `mcu/i2c.rs` lets no signal through during a transfer. When a test sent 60 of them in a
+second, 11 of 30 transfers failed without that. With it, 3000 signals couldn't disturb any of 1391.
+
 ### IO Expander (0x20) — Mute & Power Control
 
 | Bit | Mask | Register | Controls | Set (1) | Clear (0) |
@@ -402,8 +435,8 @@ If the process dies without closing the fd, the device reboots. Encore pets the
 watchdog every 10 seconds. Encore also sends MCU I2C command 0x24 every 30 seconds
 (stock sent it every 5 seconds), but this is a confirmed NO-OP — the MCU firmware has
 a dispatcher that ignores command 0x24 entirely, and the MCU's own WDT_A is stopped at
-boot. The SoC hardware watchdog is the only system reset source; the MCU cannot reset
-the device.
+boot. Something else can restart the device as well, but only if the I2C bus is stuck: see
+[Don't Cut Off a Transfer](#dont-cut-off-a-transfer).
 
 ## NAND Partition Layout
 

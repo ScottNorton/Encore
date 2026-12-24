@@ -50,6 +50,18 @@ Replace `<size>` with the exact byte count shown at the end of `make firmware` o
 
 ### No audio output
 
+**Does the ring stay dark, too, since a restart or an update?** Then wait for five minutes. The speaker
+starts once more by itself, and everything works again. If you don't want to wait, pull its plug for
+ten seconds. Restarting it from the dashboard doesn't help: the chips for the sound and the lights don't
+restart with it, and one of them can keep all others from answering. The first page of the dashboard
+tells you if that's the case.
+
+Before version 0.2.0, about one in sixty restarts ended like this. Since then, the speaker waits for
+the right moment. When you update to 0.2.0, the old version still does the restart, so it can happen
+one more time. [What goes on there](hardware.md#dont-cut-off-a-transfer)
+
+If only the sound is missing:
+
 1. Check amp mute state: The IO Expander at I2C 0x20 controls muting. Encore unmutes on startup.
 2. Verify DSP firmware loaded: Check `/lsync/encore/encore.log` for DSP upload messages
 3. Check ALSA: `aplay -l` should show the sound card; `amixer` shows volume controls
@@ -151,6 +163,8 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 > press **Restart** on the Health page. The other parts only start together with the speaker.
 
 ### LED ring not responding
+
+If there is no sound either, see [No audio output](#no-audio-output). Otherwise:
 
 1. Check Encore log for MCU I2C errors: `grep -i mcu /lsync/encore/encore.log`
 2. The MCU communicates over I2C at address 0x36

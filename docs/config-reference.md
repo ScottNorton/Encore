@@ -348,7 +348,8 @@ Some network changes currently require a reboot.
 
 ### `[vpn]`
 
-WireGuard VPN via userspace boringtun (TUN interface).
+WireGuard VPN via userspace boringtun (TUN interface). **It can't start on a speaker yet:** it
+insists on a firewall rule (NAT) that the stock kernel doesn't support.
 
 | Field                  | Type           | Default | Description |
 |------------------------|----------------|---------|-------------|

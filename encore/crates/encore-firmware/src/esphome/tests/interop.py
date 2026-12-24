@@ -97,9 +97,6 @@ async def main():
     assert isinstance(player, MediaPlayerInfo), player
     formats = [(f.format, f.sample_rate, f.num_channels, f.sample_bytes) for f in player.supported_formats]
     assert formats == [("wav", 48000, 1, 2)] * 2, formats
-    states = asyncio.Queue()
-    api.subscribe_states(states.put_nowait)
-
     home = HomeAssistant(api)
     api.subscribe_voice_assistant(
         handle_start=home.on_start,
@@ -109,6 +106,10 @@ async def main():
     )
     config = await api.get_voice_assistant_configuration(5)
     assert not config.available_wake_words
+    # Only now, it wants to know how the player is.
+    states = asyncio.Queue()
+    api.subscribe_states(states.put_nowait)
+    assert isinstance(await asyncio.wait_for(states.get(), 5), MediaPlayerEntityState)
 
     # A question, and its answer asks something back.
     await home.run(USE_VAD | USE_WAKE_WORD)
@@ -150,9 +151,12 @@ async def main():
             break
     api.send_voice_assistant_timer_event(Timer.VOICE_ASSISTANT_TIMER_FINISHED, "tea", "Tea", 60, 0, True)
     api.media_player_command(player.key, command=MediaPlayerCommand.STOP)
-    await home.run(USE_VAD | USE_WAKE_WORD)
+    # The run was still waiting for the wake word all the time, and does so again.
+    await asyncio.sleep(1)
+    while not home.sound.empty():
+        home.sound.get_nowait()
     await home.hear()
-    assert home.stops.empty(), "it ended a run that it should have left alone"
+    assert home.starts.empty() and home.stops.empty(), "it ended a run that it should have left alone"
     await api.disconnect()
     print("done", flush=True)
 

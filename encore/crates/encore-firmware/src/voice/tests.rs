@@ -78,7 +78,9 @@ impl Speaker {
             muted: muted.clone(),
             ring: ring.clone(),
             touches,
-            esphome: way(Arc::new(Esphome { mac: MAC.into() })),
+            esphome: way(Arc::new(Esphome {
+                mac: || Some(MAC.into()),
+            })),
             wyoming: way(Arc::new(Wyoming)),
             key: key.subscribe(),
         };

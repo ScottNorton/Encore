@@ -253,10 +253,10 @@ async fn write(
                 WyomingEvent::with_payload("audio-chunk", sound.clone(), bytes)
             }
             Order::StopListening => WyomingEvent::new("audio-stop", json!({})),
-            Order::Heard => WyomingEvent::new("played", json!({})),
-            Order::Cancel => bail!("somebody has interrupted it"),
+            Order::Heard(_) => WyomingEvent::new("played", json!({})),
+            Order::Cancel(_) => bail!("somebody has interrupted it"),
             // There is no way to say this. What still comes isn't heard.
-            Order::Enough | Order::Volume(_) => continue,
+            Order::Enough(_) | Order::Volume(_) => continue,
         };
         write_event(&mut writer, &event).await?;
     }

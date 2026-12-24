@@ -15,8 +15,13 @@
 //!   somebody has finished, so the speaker only says it if it has waited for too long.
 //! - Before an announcement, Home Assistant ends the run, and says so first. So the speaker waits for
 //!   a moment before it asks for the next one, and doesn't ask while an announcement plays.
+//! - After an announcement, the next "it is over" counts for that one. So if it comes instead of an
+//!   answer, nothing is said about the answer.
 //! - It waits for up to five minutes to hear that an answer or an announcement is over, and does
 //!   nothing else until then. So it always gets to know, also if something went wrong.
+//! - Versions before 2026.4 say nothing at all if they have no wake word engine. So a run that
+//!   doesn't begin counts as one that can't.
+//! - Whoever has switched off the voice part of the speaker there can still use the player.
 //! - It asks which wake words the speaker knows, and waits for five seconds. An empty answer means
 //!   that Home Assistant listens for them.
 //! - It keeps track of the conversation itself, so its id isn't needed.
@@ -27,7 +32,9 @@ mod sound;
 #[cfg(test)]
 mod tests;
 
-use crate::voice::{Assistant, Connection, Host, Line, News, Order, Timers, INTRODUCTION, LOG};
+use crate::voice::{
+    Assistant, Connection, Host, Line, News, Order, Timers, Which, INTRODUCTION, LOG,
+};
 use anyhow::{bail, ensure, Context, Result};
 use noise::{NoiseReader, NoiseWriter};
 use proto::{command, event, kind, timer, Message, PLAYER};
@@ -54,16 +61,19 @@ const MOMENT: Duration = Duration::from_millis(300);
 const PING: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(75);
 
+/// How long Home Assistant may take to begin a run that it has accepted.
+const BEGINNING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
 pub struct Esphome {
-    /// The MAC address of the Wi-Fi, such as "aa:bb:cc:dd:ee:ff".
-    pub mac: String,
+    /// The MAC address of the Wi-Fi, such as "aa:bb:cc:dd:ee:ff", once there is one.
+    pub mac: fn() -> Option<String>,
 }
 
 /// What Home Assistant needs to know to set the speaker up by itself.
-pub fn details(name: &str, mac: &str) -> Vec<String> {
+pub fn details(name: &str, mac: Option<String>) -> Vec<String> {
     vec![
         format!("friendly_name={name}"),
-        format!("mac={}", mac.replace(':', "").to_ascii_lowercase()),
+        format!("mac={}", mac.unwrap_or_default().replace(':', "")),
         format!("version={}", encore_common::VERSION),
         "network=wifi".into(),
         format!("api_encryption={}", noise::PROTOCOL),
@@ -118,9 +128,9 @@ impl Assistant for Esphome {
         stream.set_nodelay(true)?;
         let home = stream.peer_addr()?.ip().to_canonical();
         let me = Me {
-            node: proto::truncate_utf8(&crate::home::host_name(&host.name), 31).to_string(),
+            node: crate::home::host_name(&host.name),
             name: host.name.clone(),
-            mac: self.mac.clone(),
+            mac: (self.mac)().context("the Wi-Fi has no address yet")?,
         };
         let (reader, writer) = stream.into_split();
         let accept = noise::accept(reader, writer, key.bytes(), &me.node, &me.mac);
@@ -134,17 +144,20 @@ impl Assistant for Esphome {
             for (kind, answer) in me.answers(kind) {
                 writer.send(kind, &answer).await?;
             }
-            match kind {
+            let has_voice = match kind {
                 kind::DISCONNECT => return Ok(None),
-                kind::SUBSCRIBE_VOICE if Message::read(&message)?.is(1) => {
-                    return Ok(Some(Box::new(Satellite {
-                        me,
-                        home,
-                        reader,
-                        writer,
-                    })));
-                }
-                _ => {}
+                kind::SUBSCRIBE_VOICE => Message::read(&message)?.is(1),
+                _ => false,
+            };
+            // Usually, voice comes first.
+            if has_voice || kind == kind::SUBSCRIBE_STATES {
+                return Ok(Some(Box::new(Satellite {
+                    me,
+                    home,
+                    reader,
+                    writer,
+                    has_voice,
+                })));
             }
             next = reader.next().await?;
         }
@@ -158,6 +171,7 @@ struct Satellite {
     home: IpAddr,
     reader: Reader,
     writer: Writer,
+    has_voice: bool,
 }
 
 #[async_trait::async_trait]
@@ -168,6 +182,7 @@ impl Connection for Satellite {
             home,
             reader,
             writer,
+            has_voice,
         } = *self;
         let (to, messages) = mpsc::channel(8);
         let translator = Translator {
@@ -176,6 +191,8 @@ impl Connection for Satellite {
             writer,
             news: line.news,
             timers: Timers::default(),
+            has_voice,
+            which: 0,
             run: Run::default(),
             next: None,
             ended: None,
@@ -202,6 +219,9 @@ async fn read(mut reader: Reader, to: mpsc::Sender<(u16, Vec<u8>)>) -> Result<()
 #[derive(Default)]
 struct Run {
     asked: bool,
+    wake_word: bool,
+    /// If it hasn't begun by then, it can't.
+    begins_by: Option<Instant>,
     /// Home Assistant takes sound for it.
     is_open: bool,
     has_begun: bool,
@@ -233,6 +253,10 @@ struct Translator {
     writer: Writer,
     news: mpsc::Sender<News>,
     timers: Timers,
+    /// Home Assistant wants to hear somebody here.
+    has_voice: bool,
+    /// How many answers and announcements there were.
+    which: Which,
     run: Run,
     /// The run to ask for next, whether it begins with the wake word, and when.
     next: Option<(bool, Instant)>,
@@ -279,6 +303,7 @@ impl Translator {
         let mut last_heard = Instant::now();
         loop {
             let start = self.next.map(|(_, at)| at);
+            let begins_by = self.run.begins_by;
             tokio::select! {
                 message = messages.recv() => {
                     let Some((kind, message)) = message else {
@@ -298,6 +323,7 @@ impl Translator {
                 },
                 arrival = arrival(&mut self.reply) => self.take(arrival).await?,
                 () = sleep_until(start.unwrap_or(last_heard)), if start.is_some() => self.start().await?,
+                () = sleep_until(begins_by.unwrap_or(last_heard)), if begins_by.is_some() => self.give_up().await?,
                 _ = ping.tick() => {
                     ensure!(last_heard.elapsed() < SILENCE, "it says nothing any more");
                     self.writer.send(kind::PING, &[]).await?;
@@ -316,6 +342,17 @@ impl Translator {
         match order {
             // While something plays, the core asks again once it is over.
             Order::Arm if self.reply.is_some() => {}
+            Order::Arm if !self.has_voice => {
+                let news = News::Failed {
+                    no_wake_word: true,
+                    why: "voice is switched off there".into(),
+                };
+                self.tell(news).await?;
+            }
+            Order::Listen if !self.has_voice => {
+                self.tell(News::error("voice is switched off there"))
+                    .await?;
+            }
             Order::Arm => self.next = Some((true, self.after_ending(Instant::now() + MOMENT))),
             Order::Listen => self.next = Some((false, self.after_ending(Instant::now()))),
             Order::Sound(speech) => {
@@ -331,17 +368,21 @@ impl Translator {
                     .send(kind::AUDIO, &proto::end_of_audio())
                     .await?;
             }
-            Order::Cancel => {
+            Order::Cancel(which) => {
                 self.next = None;
                 if std::mem::take(&mut self.run).asked {
                     self.ended = Some(Instant::now());
                     self.writer.send(kind::RUN, &proto::abort_run()).await?;
                 }
-                self.finish(true).await?;
-                self.tell(News::Ended).await?;
+                // If the next answer is on its way already, it isn't meant.
+                if which == self.which {
+                    self.finish(true).await?;
+                    self.tell(News::Ended).await?;
+                }
             }
-            Order::Heard => self.finish(true).await?,
-            Order::Enough => {
+            Order::Heard(which) | Order::Enough(which) if which != self.which => {}
+            Order::Heard(_) => self.finish(true).await?,
+            Order::Enough(_) => {
                 if let Some(reply) = &mut self.reply {
                     reply.work.abort_all();
                     reply.pieces = None;
@@ -350,7 +391,8 @@ impl Translator {
             }
             Order::Volume(volume) => {
                 self.volume = volume;
-                if volume > 0 {
+                // What is on its way since before that is still the old one.
+                if volume > 0 && self.before_mute != Some(volume) {
                     self.before_mute = None;
                 }
                 self.show_player().await?;
@@ -370,11 +412,21 @@ impl Translator {
         };
         self.run = Run {
             asked: true,
+            wake_word,
             ..Default::default()
         };
         self.writer
             .send(kind::RUN, &proto::start_run(wake_word))
             .await
+    }
+
+    /// The run can't begin.
+    async fn give_up(&mut self) -> Result<()> {
+        let news = match std::mem::take(&mut self.run).wake_word {
+            true => News::error("wake-engine-missing"),
+            false => News::error("the run doesn't begin"),
+        };
+        self.tell(news).await
     }
 
     // ── What Home Assistant says ──
@@ -384,8 +436,20 @@ impl Translator {
         let message = Message::read(message)?;
         match kind {
             kind::DISCONNECT => return Ok(false),
-            // It comes back if it still wants to talk.
-            kind::SUBSCRIBE_VOICE => return Ok(message.is(1)),
+            kind::SUBSCRIBE_STATES => self.show_player().await?,
+            kind::SUBSCRIBE_VOICE if message.is(1) != self.has_voice => {
+                self.has_voice = message.is(1);
+                self.run = Run::default();
+                self.next = None;
+                self.tell(match self.has_voice {
+                    true => News::Ready,
+                    false => News::Failed {
+                        no_wake_word: true,
+                        why: "voice was switched off there".into(),
+                    },
+                })
+                .await?;
+            }
             kind::RUN_ANSWER if self.run.asked => {
                 if message.is(2) {
                     self.run = Run::default();
@@ -394,6 +458,9 @@ impl Translator {
                     bail!("it wants sound over another connection, which wouldn't be encrypted");
                 } else {
                     self.run.is_open = true;
+                    if !self.run.has_begun {
+                        self.run.begins_by = Some(Instant::now() + BEGINNING);
+                    }
                 }
             }
             kind::EVENT => self.follow(message).await?,
@@ -426,6 +493,7 @@ impl Translator {
         let what = message.number(1);
         if what == event::RUN_START && self.run.asked {
             self.run.has_begun = true;
+            self.run.begins_by = None;
             self.run.address = Some(message.detail("url").to_string()).filter(|a| !a.is_empty());
         }
         if !self.run.has_begun {
@@ -481,7 +549,7 @@ impl Translator {
         if message.is(2) {
             match message.number(3) {
                 command::STOP => self.tell(News::Stop).await?,
-                command::MUTE if self.before_mute.is_none() => {
+                command::MUTE if self.volume > 0 => {
                     self.before_mute = Some(self.volume);
                     self.tell(News::Volume(0)).await?;
                 }
@@ -511,7 +579,13 @@ impl Translator {
     }
 
     async fn fetch(&mut self, addresses: &[&str], asks: bool, is_awaited: bool) -> Result<()> {
-        self.finish(true).await?; // whatever was there before
+        // This comes instead of whatever was there before.
+        let was_awaited = self.reply.take().is_some_and(|reply| reply.is_awaited);
+        if was_awaited && !is_awaited {
+            self.writer
+                .send(kind::FINISHED, &proto::finished(true))
+                .await?;
+        }
         let addresses = addresses.iter().filter(|a| !a.is_empty());
         let addresses: Vec<String> = addresses.map(ToString::to_string).collect();
         let (to, pieces) = mpsc::channel(4);
@@ -524,6 +598,7 @@ impl Translator {
             asks,
             is_awaited,
         });
+        self.which += 1;
         self.tell(News::Coming).await?;
         self.show_player().await
     }
@@ -572,7 +647,7 @@ impl Translator {
     }
 
     async fn show_player(&mut self) -> Result<()> {
-        let muted = self.before_mute.is_some();
+        let muted = self.volume == 0 && self.before_mute.is_some();
         let state = proto::player_state(self.reply.is_some(), self.volume, muted);
         self.writer.send(kind::PLAYER_STATE, &state).await
     }

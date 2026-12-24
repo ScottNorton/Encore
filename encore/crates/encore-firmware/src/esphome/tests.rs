@@ -117,6 +117,10 @@ impl Client {
     /// Does what it is asked for.
     async fn begins(&mut self, wake_word: bool) {
         self.is_asked(wake_word).await;
+        self.has_begun(wake_word).await;
+    }
+
+    async fn has_begun(&mut self, wake_word: bool) {
         self.send(kind::RUN_ANSWER, &[]).await;
         self.event(event::RUN_START, &[]).await;
         if wake_word {
@@ -383,11 +387,99 @@ async fn announcements_and_questions_from_home_assistant() {
 }
 
 #[tokio::test]
+async fn an_announcement_comes_instead_of_an_answer() {
+    let speaker = speaker("instead");
+    let _heard = play(&speaker.sound);
+    let files = vec![("/answer", wav(400, false)), ("/news", wav(200, false))];
+    let (port, mut asked) = serve(files).await;
+    let at = |path: &str| format!("http://home.example:{port}{path}");
+    let mut client = armed(&speaker).await;
+    client.event(event::WAKE_WORD_END, &[]).await;
+    client
+        .event(event::TTS_END, &[("url", &at("/answer"))])
+        .await;
+    client.event(event::RUN_END, &[]).await;
+    speaker.shines(Light::Speaking).await;
+    let news = message(&[Part::Text(1, &at("/news"))]);
+    client.send(kind::ANNOUNCE, &news).await;
+    // "It is over" comes once, when the announcement has been heard, and not for the answer.
+    for path in ["/answer", "/news"] {
+        assert!(asked.recv().await.unwrap().contains(path));
+    }
+    speaker.shines(Light::Speaking).await;
+    assert!(client.finished().await);
+    client.begins(true).await;
+    speaker.shines(Light::Armed).await;
+    client.has_read_all().await;
+
+    // If an order about the last one is still on its way, it isn't about this one.
+    for _ in 0..5 {
+        client.event(event::RUN_END, &[]).await;
+        client.send(kind::ANNOUNCE, &news).await;
+        speaker.shines(Light::Speaking).await;
+        client.send(kind::ANNOUNCE, &news).await;
+        speaker.top.tap();
+        // If the touch comes first, it ends the first one, and the second one plays.
+        let mut finished = 0;
+        while let Some((kind, _)) = client.next().await.filter(|(kind, _)| *kind != kind::RUN) {
+            finished += usize::from(kind == kind::FINISHED);
+        }
+        assert!((1..=2).contains(&finished), "{finished}");
+        client.has_begun(true).await;
+        speaker.shines(Light::Armed).await;
+    }
+}
+
+#[tokio::test]
+async fn an_older_home_assistant_without_a_wake_word_says_nothing() {
+    let speaker = speaker("older");
+    let mut client = arrive(&speaker).await;
+    client.is_asked(true).await;
+    client.send(kind::RUN_ANSWER, &[]).await;
+    eventually("ready", || speaker.shown() == "Ready").await;
+    // The button still works on the same connection.
+    speaker.top.press();
+    client.begins(false).await;
+    speaker.shines(Light::Listening).await;
+    speaker.speak(5_000);
+    assert_eq!(client.hears().await, 5_000);
+}
+
+#[tokio::test]
+async fn the_player_also_works_without_voice() {
+    let speaker = speaker("no-voice");
+    let ends = connect(knock(&speaker).await, &key(&speaker)).await;
+    let ((reader, writer), _) = ends.unwrap();
+    let mut client = Client { reader, writer };
+    client.send(kind::SUBSCRIBE_STATES, &[]).await;
+    client.expect(kind::PLAYER_STATE).await;
+    eventually("ready", || speaker.shown() == "Ready").await;
+    speaker.top.press();
+    speaker.shines(Light::Failed).await;
+    assert!(!speaker.microphone.is_needed());
+
+    // Somebody switches voice on there, and off again.
+    let voice = |on| message(&[Part::Number(1, on)]);
+    eventually("dark", || speaker.light() == Light::Dark).await;
+    client.send(kind::SUBSCRIBE_VOICE, &voice(1)).await;
+    client.begins(true).await;
+    speaker.shines(Light::Armed).await;
+    client.send(kind::SUBSCRIBE_VOICE, &voice(0)).await;
+    speaker.shines(Light::Dark).await;
+    eventually("off", || !speaker.microphone.is_needed()).await;
+    client.has_read_all().await;
+}
+
+#[tokio::test]
 async fn the_player_only_sets_the_volume_and_announces() {
     let speaker = speaker("player");
     let _heard = play(&speaker.sound);
     let (port, mut asked) = serve(vec![("/news", wav(100, false))]).await;
     let mut client = armed(&speaker).await;
+    // This is the last thing that Home Assistant subscribes to.
+    client.has_read_all().await;
+    client.send(kind::SUBSCRIBE_STATES, &[]).await;
+    assert_eq!(client.next().await.unwrap().0, kind::PLAYER_STATE);
     let command = |parts: &[Part]| {
         let mut all = vec![Part::Bits(1, PLAYER)];
         all.extend(parts.iter().cloned());

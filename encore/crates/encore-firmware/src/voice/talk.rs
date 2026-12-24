@@ -55,7 +55,9 @@ pub enum State {
 pub enum Event {
     Connected,
     Gone,
-    /// Home Assistant waits for the wake word now.
+    /// Home Assistant could do now what it couldn't before.
+    Ready,
+    /// It waits for the wake word.
     Armed,
     /// It has heard the wake word.
     Woken,
@@ -252,8 +254,17 @@ impl Talk {
             Event::Coming => {
                 self.armed = false;
                 self.asked = false;
-                if matches!(state, Arming | Armed | Resting | Listening | Failed) {
-                    self.go(Thinking, Some(at + THINKING));
+                self.asks = false;
+                self.received = false;
+                self.rings |= state == Ringing;
+                // Whatever is still playing is over: this comes instead.
+                let silence = matches!(state, Speaking | Ringing).then_some(Do::Silence);
+                self.go(Thinking, Some(at + THINKING));
+                return silence.into_iter().collect();
+            }
+            Event::Ready => {
+                if state == Resting {
+                    self.until = Some(at);
                 }
             }
             Event::Reply => {
@@ -532,6 +543,9 @@ mod tests {
         t.on(none, State::Resting, &[]);
         t.after(RETRY, State::Resting, &[Do::Arm]);
         t.on(none, State::Resting, &[]);
+        t.on(Ready, State::Resting, &[]);
+        assert_eq!(t.talk.look(t.now), [Do::Arm]);
+        t.on(none, State::Resting, &[]);
         assert_eq!(t.talk.light(), Light::Dark, "that isn't worth a warning");
         t.now += RETRY - Duration::from_secs(1);
         assert_eq!(t.talk.look(t.now), [Do::Arm]);
@@ -547,13 +561,20 @@ mod tests {
         t.on(Armed, State::Thinking, &[]);
         assert!(!t.talk.is_open() && t.talk.wants_quiet());
         t.on(Reply, State::Speaking, &[Do::Silence]);
-        t.on(Coming, State::Speaking, &[]);
+        // Another one comes instead, so nobody has heard the end of this one.
+        t.on(Received { asks: true }, State::Speaking, &[]);
+        t.on(Coming, State::Thinking, &[Do::Silence]);
+        t.on(PLAYED, State::Thinking, &[]);
+        t.on(Reply, State::Speaking, &[Do::Silence]);
         t.on(Received { asks: false }, State::Speaking, &[]);
         t.on(PLAYED, State::Arming, &[Do::TellHeard, Do::Arm]);
+        t.on(Timer(true), State::Ringing, &[]);
+        t.on(Coming, State::Thinking, &[Do::Silence]);
+        t.on(Ended, State::Ringing, &[]);
+        t.on(Timer(false), State::Arming, &[Do::Silence, Do::Arm]);
         t.on(Coming, State::Thinking, &[]);
         t.on(Tap, State::Dismissed, &[Do::Cancel]);
-        t.on(Coming, State::Dismissed, &[]);
-        t.on(Ended, State::Arming, &[Do::Arm]);
+        t.on(Coming, State::Thinking, &[]);
         t.on(Coming, State::Thinking, &[]);
         t.after(THINKING, State::Thinking, &[Do::HangUp]);
     }

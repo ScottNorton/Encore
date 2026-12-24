@@ -14,17 +14,21 @@ use anyhow::{bail, ensure, Context, Result};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::{Response, StatusCode, Uri};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{sleep_until, timeout, Instant};
 
 const CONNECT: Duration = Duration::from_secs(5);
 /// An answer may have to be spoken first. The core gives up after 60 seconds.
 const ANSWER: Duration = Duration::from_secs(50);
-/// The core takes an answer for complete if nothing comes for 10 seconds.
-const STALLED: Duration = Duration::from_secs(9);
+/// Whoever is still thinking about the rest of an answer may take a while.
+const STALLED: Duration = Duration::from_secs(30);
+/// How often to say that more is coming.
+const SIGN_OF_LIFE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 3_000 });
 /// How far ahead of the ear it reads.
 const AHEAD: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// Where the sound begins at the latest.
@@ -38,23 +42,36 @@ pub enum Piece {
     Sound(Vec<u8>),
 }
 
-/// Plays one after the other. All but the last may be missing: Home Assistant sends a chime before an
-/// announcement, sometimes as an MP3, and the announcement matters more.
+/// Plays the last one, and the others before it. Those may be missing: Home Assistant sends a chime
+/// before an announcement, sometimes as an MP3, and the announcement matters more. Nothing plays
+/// before all of them are there, or there would be a gap after the chime.
 pub async fn fetch(addresses: Vec<String>, home: IpAddr, to: mpsc::Sender<Piece>) -> Result<()> {
+    let mut all = JoinSet::new();
+    let last = addresses.len().checked_sub(1);
+    let last = last.context("there is no address")?;
+    for (i, address) in addresses.into_iter().enumerate() {
+        all.spawn(async move { (i, open(&address, home).await) });
+    }
+    let mut files = BTreeMap::new();
+    while let Some(opened) = all.join_next().await {
+        match opened? {
+            (i, Ok(file)) => {
+                files.insert(i, file);
+            }
+            (i, Err(why)) if i == last => return Err(why),
+            _ => {}
+        }
+    }
     let mut out = Out {
         to,
         format: None,
         began: Instant::now(),
         sent: 0,
     };
-    let last = addresses.len().saturating_sub(1);
-    for (i, address) in addresses.iter().enumerate() {
-        let done = play(address, home, &mut out).await;
-        if i == last {
-            return done;
-        }
+    for (_, file) in files {
+        file.play(&mut out).await?;
     }
-    bail!("there is no address")
+    Ok(())
 }
 
 /// Where the sound goes, and how much of it there was.
@@ -96,7 +113,16 @@ impl Out {
     }
 }
 
-async fn play(address: &str, home: IpAddr, out: &mut Out) -> Result<()> {
+/// A WAV file on its way, of which the beginning is here.
+struct File {
+    body: Incoming,
+    format: Format,
+    data: Vec<u8>,
+    /// How much sound there still is.
+    left: u64,
+}
+
+async fn open(address: &str, home: IpAddr) -> Result<File> {
     let place = Place::of(address, home)?;
     let answer = timeout(ANSWER, place.ask()).await;
     let answer = answer.context("no answer in time")??;
@@ -107,44 +133,60 @@ async fn play(address: &str, home: IpAddr, out: &mut Out) -> Result<()> {
     );
     let mut body = answer.into_body();
     let mut start = Vec::new();
-    let (format, at, length) = loop {
-        let Some(data) = next(&mut body).await? else {
-            bail!("no sound in it");
-        };
-        start.extend(data);
-        if let Some(found) = header(&start)? {
-            break found;
+    loop {
+        let data = timeout(ANSWER, next(&mut body)).await;
+        let data = data.context("the sound doesn't begin")??;
+        start.extend(data.context("no sound in it")?);
+        if let Some((format, at, left)) = header(&start)? {
+            return Ok(File {
+                body,
+                format,
+                data: start.split_off(at),
+                left,
+            });
         }
         ensure!(start.len() < MOST_BEFORE, "no sound in it");
-    };
-    out.begin(format).await?;
-    // What comes after the sound, such as a title, isn't sound.
-    let mut left = length;
-    let mut data = start.split_off(at);
-    loop {
-        let take = data.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        out.sound(&data[..take]).await?;
-        left -= take as u64;
-        if left == 0 {
-            return Ok(());
+    }
+}
+
+impl File {
+    async fn play(mut self, out: &mut Out) -> Result<()> {
+        out.begin(self.format).await?;
+        loop {
+            // What comes after the sound, such as a title, isn't sound.
+            let most = usize::try_from(self.left).unwrap_or(usize::MAX);
+            let take = self.data.len().min(most);
+            out.sound(&self.data[..take]).await?;
+            self.left -= take as u64;
+            if self.left == 0 {
+                return Ok(());
+            }
+            let more = next(&mut self.body);
+            tokio::pin!(more);
+            let began = Instant::now();
+            self.data = loop {
+                match timeout(SIGN_OF_LIFE, &mut more).await {
+                    Ok(data) => match data? {
+                        Some(data) => break data,
+                        None => return Ok(()),
+                    },
+                    Err(_) => {
+                        ensure!(began.elapsed() < STALLED, "the sound stalled");
+                        out.to.send(Piece::Sound(vec![])).await?;
+                    }
+                }
+            };
         }
-        data = match next(&mut body).await? {
-            Some(more) => more,
-            None => return Ok(()),
-        };
     }
 }
 
 async fn next(body: &mut Incoming) -> Result<Option<Vec<u8>>> {
-    loop {
-        let frame = timeout(STALLED, body.frame()).await;
-        let Some(frame) = frame.context("the sound stalled")? else {
-            return Ok(None);
-        };
+    while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.context("the sound broke off")?.into_data() {
             return Ok(Some(data.into()));
         }
     }
+    Ok(None)
 }
 
 /// Where to go for an address.
@@ -352,6 +394,34 @@ pub mod tests {
         let ms = bytes / 96;
         assert!((1_000..2_500).contains(&ms), "{ms} ms in half a second");
         work.abort();
+    }
+
+    #[tokio::test]
+    async fn an_answer_may_pause() {
+        let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = door.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = door.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            stream.write_all(&wav(100, true)).await.unwrap();
+            tokio::time::sleep(SIGN_OF_LIFE * 5).await;
+            stream.write_all(&[7; 9_600]).await.unwrap();
+        });
+        let (to, mut from) = mpsc::channel(16);
+        tokio::spawn(fetch(vec![format!("http://x:{port}/")], HERE, to));
+        let (mut bytes, mut signs) = (0, 0);
+        while let Some(piece) = from.recv().await {
+            if let Piece::Sound(sound) = piece {
+                bytes += sound.len();
+                signs += usize::from(sound.is_empty());
+            }
+        }
+        assert_eq!(bytes, 2 * 9_600);
+        assert!((2..=6).contains(&signs), "{signs}");
     }
 
     #[test]

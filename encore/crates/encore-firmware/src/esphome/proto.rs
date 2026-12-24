@@ -20,6 +20,7 @@ pub mod kind {
     pub const DEVICE_INFO_ANSWER: u16 = 10;
     pub const LIST_ENTITIES: u16 = 11;
     pub const LIST_ENTITIES_DONE: u16 = 19;
+    pub const SUBSCRIBE_STATES: u16 = 20;
     pub const PLAYER_ENTITY: u16 = 63;
     pub const PLAYER_STATE: u16 = 64;
     pub const PLAYER_COMMAND: u16 = 65;

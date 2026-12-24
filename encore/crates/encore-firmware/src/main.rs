@@ -605,19 +605,17 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Voice assistant ──
         let (top, touches) = voice::Top::new();
-        let mac = home::mac_address().unwrap_or_else(|| {
-            warn!("Voice: the Wi-Fi has no address yet, so ESPHome can't tell two speakers apart");
-            "02:00:00:00:00:01".into()
-        });
         let parts = voice::Parts {
             microphone: microphone.clone(),
             muted: is_mic_muted,
             ring: voice_ring,
             touches,
             esphome: voice::Way {
-                assistant: Arc::new(esphome::Esphome { mac: mac.clone() }),
-                announce: announcer(&network_cmd_tx, esphome::ANNOUNCED_AS, move |name| {
-                    esphome::details(name, &mac)
+                assistant: Arc::new(esphome::Esphome {
+                    mac: home::mac_address,
+                }),
+                announce: announcer(&network_cmd_tx, esphome::ANNOUNCED_AS, |name| {
+                    esphome::details(name, home::mac_address())
                 }),
             },
             wyoming: voice::Way {

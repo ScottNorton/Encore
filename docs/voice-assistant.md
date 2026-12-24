@@ -56,7 +56,8 @@ open: it shows the key only this once.
 Home Assistant then asks for the key.
 
 Better still, also enter the IP address of your Home Assistant on the speaker. Then nothing else can
-connect, even with the key, and no other device can get in the way by trying. Give Home Assistant a fixed address in your router in that case, because
+connect, even with the key, and no other device can get in the way by trying. The speaker talks to one
+Home Assistant at a time, so don't give the key to two of them: they would keep throwing each other out. Give Home Assistant a fixed address in your router in that case, because
 this stops working if it changes.
 
 The card on the speaker's Services page then says **Ready for the wake word**.

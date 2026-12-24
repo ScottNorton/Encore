@@ -58,12 +58,15 @@ use tracing::{info, warn};
 /// What Home Assistant says, whatever protocol it speaks.
 #[derive(Debug)]
 pub enum News {
+    /// It could do now what it couldn't before.
+    Ready,
     /// It waits for the wake word now.
     Armed,
     Woken,
     /// It has heard enough.
     Understood,
-    /// An answer or an announcement is on its way. Its sound may take a while.
+    /// An answer or an announcement is on its way, instead of whatever else there is. Its sound may take
+    /// a while. See [`Which`].
     Coming,
     /// It begins. Its sound follows.
     Reply(Format),
@@ -124,6 +127,10 @@ impl Timers {
     }
 }
 
+/// How many times [`News::Coming`] was said on this connection. The next answer may already be on its
+/// way when an order about the last one arrives.
+pub type Which = u32;
+
 /// What Home Assistant should do or know.
 #[derive(Debug, Clone)]
 pub enum Order {
@@ -134,12 +141,12 @@ pub enum Order {
     Sound(Speech),
     /// Nobody has anything more to say.
     StopListening,
-    /// Forget about it.
-    Cancel,
+    /// Forget about it, and about the answer.
+    Cancel(Which),
     /// The answer isn't playing any more.
-    Heard,
+    Heard(Which),
     /// Nobody listens to the rest of it. Whoever can't stop it has to take it anyway.
-    Enough,
+    Enough(Which),
     /// Somebody has changed the volume.
     Volume(u8),
 }
@@ -208,7 +215,8 @@ const HERE: Ipv4Addr = if cfg!(test) {
 const TICK: Duration = Duration::from_millis(20);
 /// How much sound goes out at once, in bytes: 40 ms.
 const PIECE: usize = 16_000 * 2 * 40 / 1000;
-/// If an answer stops coming for this long, there is no more.
+/// If an answer stops coming for this long, there is no more. A connection that knows better sends sound
+/// with nothing in it.
 const BROKEN_OFF: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Home Assistant decides how much there is to tell.
 pub static LOG: Quota = Quota::of("Voice", 60);
@@ -554,6 +562,7 @@ struct Core<'a> {
     /// and whether it still may. What goes out next gets a new one of these.
     open: Option<Arc<AtomicBool>>,
     reply: Option<Reply>,
+    which: Which,
     /// When the last sound of it came.
     last_sound: Instant,
     told: Option<Told>,
@@ -580,6 +589,7 @@ impl Core<'_> {
             piece: Vec::with_capacity(PIECE * 2),
             open: None,
             reply: None,
+            which: 0,
             last_sound: Instant::now(),
             told: None,
             prompt: String::new(),
@@ -684,6 +694,7 @@ impl Core<'_> {
             task: tokio::spawn(work).abort_handle(),
             _ticket: ticket,
         });
+        self.which = 0;
         if LOG.take() {
             info!("Voice: Home Assistant is connected");
         }
@@ -739,7 +750,11 @@ impl Core<'_> {
             Some(News::Woken) => Event::Woken,
             Some(News::Understood) => Event::Understood,
             Some(News::Asks) => Event::Asks,
-            Some(News::Coming) => Event::Coming,
+            Some(News::Coming) => {
+                self.which += 1;
+                Event::Coming
+            }
+            Some(News::Ready) => Event::Ready,
             Some(News::Stop) => Event::Tap,
             Some(News::Volume(level)) => return self.me.plug.volume.set(level),
             Some(News::Ended) => Event::Ended,
@@ -759,9 +774,9 @@ impl Core<'_> {
                 Do::Arm => self.tell(Order::Arm),
                 Do::Listen => self.tell(Order::Listen),
                 Do::StopListening => self.tell(Order::StopListening),
-                Do::Cancel => self.tell(Order::Cancel),
-                Do::TellHeard => self.tell(Order::Heard),
-                Do::Enough => self.tell(Order::Enough),
+                Do::Cancel => self.tell(Order::Cancel(self.which)),
+                Do::TellHeard => self.tell(Order::Heard(self.which)),
+                Do::Enough => self.tell(Order::Enough(self.which)),
                 Do::Silence => {
                     self.reply = None;
                     self.me.plug.sound.clear();

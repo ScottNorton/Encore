@@ -335,11 +335,7 @@ impl GroupSubsystem {
                 peer_id: id.clone(),
                 name: p.name.clone(),
                 address: p.address.to_string(),
-                channel: match p.channel {
-                    ChannelAssignment::Stereo => "stereo".into(),
-                    ChannelAssignment::Left => "left".into(),
-                    ChannelAssignment::Right => "right".into(),
-                },
+                channel: p.channel.name().into(),
                 role: match p.role {
                     GroupRole::Standalone => "standalone".into(),
                     GroupRole::Leader => "leader".into(),
@@ -371,11 +367,7 @@ impl GroupSubsystem {
                 GroupRole::Follower => "follower".into(),
             },
             peers: peer_infos,
-            channel: match self.channel {
-                ChannelAssignment::Stereo => "stereo".into(),
-                ChannelAssignment::Left => "left".into(),
-                ChannelAssignment::Right => "right".into(),
-            },
+            channel: self.channel.name().into(),
             party_mode: self.party_mode,
             volume: *self.volume.level.borrow(),
             coordinator_id,
@@ -1331,6 +1323,7 @@ impl Subsystem for GroupSubsystem {
                         }
                         GroupCmd::SetChannel(ch) => {
                             self.channel = ch;
+                            let _ = self.settings.change(|c| c.group.channel = ch.name().into());
                             jitter_buffer.set_channel(ch);
                             // Inform peers
                             let info_pkt = GroupPacket::PeerInfo {
@@ -1341,6 +1334,12 @@ impl Subsystem for GroupSubsystem {
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetGroupName(name) => {
+                            // It also has to fit into the announcement on the network.
+                            let name: String = name.trim().chars().take(32).collect();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let _ = self.settings.change(|c| c.group.group_name = name.clone());
                             self.group_name = name;
                             self.broadcast_status(role, &peers);
                             self.update_zone(&peers);

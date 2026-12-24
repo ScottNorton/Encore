@@ -82,7 +82,6 @@ enabled = false
 [network]
 # wifi_ssid = "MyNetwork"
 # wifi_password = "secret"
-ap_keep_alive = true
 # ap_ssid = "Invoke-XXXX"     # override auto-generated AP SSID
 # ap_password = "ridiculous"   # override default AP password
 
@@ -102,13 +101,8 @@ group_name = "Home"
 channel = "stereo"
 # peer_id is auto-generated on first boot
 
-[debug]
-default_mode = "production"
-# overrides = { audio = "hold", network = "trace" }
-
 [sense]
 enabled = false
-channels = "left"
 activity_db = 12.0
 attack_frames = 6
 quiet_timeout_s = 30
@@ -313,14 +307,12 @@ WiFi client and access point configuration.
 |-----------------|----------------|---------|-------------|
 | `wifi_ssid`     | string or null | *unset* | WiFi network name to connect to. |
 | `wifi_password` | string or null | *unset* | WiFi network password (WPA2). |
-| `ap_keep_alive` | bool           | `true`  | Has no effect at the moment, see below. Alias: `ap_fallback`. |
 | `ap_ssid`       | string or null | *auto*  | Override the AP SSID. Defaults to `Invoke-XXXX` (last 4 hex of WiFi MAC). |
 | `ap_password`   | string or null | `"ridiculous"` | Override the AP password. |
 
 When `wifi_ssid` is unset, the device stays in AP mode (SSID `Invoke-XXXX` where XXXX
 is derived from the WiFi MAC, password `ridiculous`). When WiFi credentials are set, the device connects to WiFi on boot. Once
 connected, it switches its own AP off and brings it back if the WiFi connection is lost.
-`ap_keep_alive` is saved, but the firmware doesn't act on it.
 
 Some network changes currently require a reboot.
 
@@ -360,34 +352,7 @@ synchronized audio playback.
 | `party_mode` | bool           | `false`     | Accept audio streams from any group name, not just the configured one. |
 
 Changes in this file take effect after a reboot. On the dashboard's Groups page, group mode,
-party mode, the name, and the channel change at once. A new name or
-channel can be lost at the next restart, so set them in this file to keep them.
-
----
-
-### `[debug]`
-
-Crash capture behavior.
-
-> These settings are saved, but the firmware doesn't act on them at the moment. To hold a crashed
-> subsystem, use **Settings > Network > Developer** in the dashboard. That choice lasts until the
-> next restart.
-
-| Field          | Type                 | Default        | Description |
-|----------------|----------------------|----------------|-------------|
-| `default_mode` | string               | `"production"` | Default crash capture mode. Values: `"production"` (restart after a crash), `"hold"` (stay stopped after a crash), `"trace"` (no function yet). |
-| `overrides`    | map of string:string | `{}`           | Per-subsystem mode overrides. Keys are subsystem names (e.g. `"audio"`, `"network"`), values are mode strings. |
-
-Example:
-
-```toml
-[debug]
-default_mode = "production"
-
-[debug.overrides]
-audio = "hold"
-network = "trace"
-```
+party mode, the name, and the channel change at once and are saved.
 
 ---
 
@@ -399,7 +364,6 @@ Home Assistant over MQTT, so `[homeassistant]` must be set up too. Only the leve
 | Field              | Type   | Default  | Description |
 |--------------------|--------|----------|-------------|
 | `enabled`          | bool   | `false`  | Turn the feature on. |
-| `channels`         | string | `"left"` | Reserved. The left channel is always used. |
 | `activity_db`      | f32    | `12.0`   | How far above the background noise counts as activity, in dB. |
 | `attack_frames`    | u32    | `6`      | How many loud readings in a row it takes. |
 | `quiet_timeout_s`  | u32    | `30`     | Seconds of quiet before the room counts as quiet again. |

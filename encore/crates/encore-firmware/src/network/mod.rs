@@ -79,10 +79,6 @@ const MONITOR_INTERVAL: Duration = Duration::from_secs(5);
 /// Cached AP frequency in MHz (set by start_ap_on_band, read by to_protocol_state).
 static AP_FREQ_MHZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const CONFIG_PATH: &str = "/lsync/encore/config.toml";
-/// Lazily cached AP SSID (derived from MAC on first call).
-fn ap_ssid() -> String {
-    ap::default_ap_ssid()
-}
 /// How many monitor ticks to wait before retrying WiFi connection.
 /// At 5s interval, 12 ticks = 60 seconds between retries.
 const WIFI_RETRY_TICKS: u16 = 12;
@@ -261,11 +257,15 @@ impl NetworkSubsystem {
 
     /// Convert internal state to protocol NetworkState.
     fn to_protocol_state(&self, state: &NetState) -> NetworkState {
+        let config = self.settings.read().network;
+        let (ap_ssid, ap_password) = ap::credentials(&config);
+        let ap_has_own_password = ap_password != ap::USUAL_PASSWORD;
         match state {
             NetState::ApOnly => NetworkState::ApMode {
-                ssid: ap_ssid(),
+                ssid: ap_ssid,
                 clients: ap::client_count(),
                 ap_frequency_mhz: AP_FREQ_MHZ.load(Ordering::Relaxed),
+                ap_has_own_password,
             },
             NetState::ApConnecting { ssid } => NetworkState::Connecting { ssid: ssid.clone() },
             NetState::ApConnected {
@@ -280,9 +280,10 @@ impl NetworkSubsystem {
                 signal: *signal,
                 hostname: self.hostname.clone(),
                 frequency_mhz: *sta_freq,
-                ap_ssid: ap_ssid(),
+                ap_ssid,
                 ap_clients: ap::client_count(),
                 ap_frequency_mhz: *ap_freq,
+                ap_has_own_password,
             },
             NetState::WifiOnly {
                 ssid,
@@ -319,7 +320,7 @@ impl Subsystem for NetworkSubsystem {
         // STA is usable it is up for setup/fallback; once the STA is connected it
         // is up only when something explicitly needs it (group host, manual).
         // Raised/lowered via NetworkCmd::SetApRequested. Replaces the old static
-        // `ap_keep_alive` policy (the single radio decides at runtime).
+        // policy (the single radio decides at runtime).
         let explicit_ap_demand = Arc::new(AtomicBool::new(false));
 
         let has_wifi = cfg

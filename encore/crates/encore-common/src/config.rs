@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EncoreConfigFile {
     #[serde(default)]
     pub device: DeviceConfig,
@@ -31,8 +31,6 @@ pub struct EncoreConfigFile {
     pub vpn: VpnConfig,
     #[serde(default)]
     pub group: GroupConfig,
-    #[serde(default)]
-    pub debug: DebugConfig,
     #[serde(default)]
     pub sense: SenseConfig,
 }
@@ -385,8 +383,6 @@ pub fn parse_client_ip(text: &str) -> Option<Ipv4Addr> {
 pub struct NetworkConfig {
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
-    #[serde(default = "default_true", alias = "ap_fallback")]
-    pub ap_keep_alive: bool,
     /// Custom AP SSID override. If unset, defaults to `Invoke-XXXX` (MAC-based).
     pub ap_ssid: Option<String>,
     /// Custom AP password override. If unset, defaults to `ridiculous`.
@@ -464,19 +460,10 @@ impl Default for GroupConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct DebugConfig {
-    #[serde(default = "default_debug_mode")]
-    pub default_mode: String,
-    #[serde(default)]
-    pub overrides: std::collections::HashMap<String, String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SenseConfig {
     pub enabled: bool,
-    pub channels: String,      // "left" | "both"
     pub activity_db: f32,      // dB over noise floor to call "activity"
     pub attack_frames: u32,    // consecutive over-threshold frames before Activity
     pub quiet_timeout_s: u32,  // sub-threshold seconds -> decay to Quiet
@@ -488,7 +475,6 @@ impl Default for SenseConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            channels: "left".into(),
             activity_db: 12.0,
             attack_frames: 6,
             quiet_timeout_s: 30,
@@ -521,35 +507,6 @@ fn default_true() -> bool {
 }
 pub(crate) fn default_loudness() -> String {
     "auto".into()
-}
-fn default_debug_mode() -> String {
-    "production".into()
-}
-
-impl Default for EncoreConfigFile {
-    fn default() -> Self {
-        Self {
-            device: DeviceConfig::default(),
-            audio: AudioConfig::default(),
-            eq: EqConfig::default(),
-            drc: DrcConfig::default(),
-            spotify: SpotifyConfig::default(),
-            bluetooth: BluetoothConfig::default(),
-            homeassistant: HomeAssistantConfig::default(),
-            wyoming: WyomingConfig::default(),
-            network: NetworkConfig {
-                ap_keep_alive: true,
-                ..Default::default()
-            },
-            vpn: VpnConfig::default(),
-            group: GroupConfig::default(),
-            debug: DebugConfig {
-                default_mode: "production".into(),
-                ..Default::default()
-            },
-            sense: SenseConfig::default(),
-        }
-    }
 }
 
 impl EncoreConfigFile {
@@ -655,7 +612,6 @@ mod tests {
             "network",
             "vpn",
             "group",
-            "debug",
             "sense",
         ] {
             let parsed = toml::from_str::<EncoreConfigFile>(&format!("[{section}]\n"));
@@ -760,10 +716,8 @@ mod tests {
         assert!(cfg.bluetooth.enabled);
         assert!(!cfg.homeassistant.enabled);
         assert!(!cfg.wyoming.enabled);
-        assert!(cfg.network.ap_keep_alive);
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
-        assert_eq!(cfg.debug.default_mode, "production");
     }
 
     #[test]
@@ -849,15 +803,10 @@ mqtt_port = 1883
             network: NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
                 wifi_password: Some("secret".into()),
-                ap_keep_alive: false,
                 ..Default::default()
             },
             vpn: VpnConfig::default(),
             group: GroupConfig::default(),
-            debug: DebugConfig {
-                default_mode: "trace".into(),
-                overrides: [("audio".to_string(), "hold".to_string())].into(),
-            },
             sense: SenseConfig::default(),
         };
 
@@ -877,12 +826,6 @@ mqtt_port = 1883
         assert_eq!(parsed.wyoming.server_port, Some(10300));
         assert_eq!(parsed.wyoming.allowed_ip.as_deref(), Some("192.168.1.10"));
         assert_eq!(parsed.network.wifi_ssid.as_deref(), Some("MyWifi"));
-        assert!(!parsed.network.ap_keep_alive);
-        assert_eq!(parsed.debug.default_mode, "trace");
-        assert_eq!(
-            parsed.debug.overrides.get("audio").map(|s| s.as_str()),
-            Some("hold")
-        );
     }
 
     #[test]
@@ -1085,35 +1028,25 @@ loudness = "deafening"
     }
 
     #[test]
-    fn ap_fallback_alias_maps_to_ap_keep_alive() {
-        // The legacy field name `ap_fallback` is a serde alias for `ap_keep_alive`.
-        let toml_str = r#"
+    fn settings_that_are_gone_do_no_harm() {
+        let text = r#"
 [network]
+wifi_ssid = "Home"
 ap_fallback = false
-"#;
-        let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
-        assert!(!cfg.network.ap_keep_alive);
-    }
-
-    #[test]
-    fn ap_fallback_alias_true_value() {
-        let toml_str = r#"
-[network]
-ap_fallback = true
-"#;
-        let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
-        assert!(cfg.network.ap_keep_alive);
-    }
-
-    #[test]
-    fn ap_keep_alive_canonical_name_still_parses() {
-        // The canonical field name continues to work alongside the alias.
-        let toml_str = r#"
-[network]
 ap_keep_alive = false
+
+[debug]
+default_mode = "hold"
+[debug.overrides]
+audio = "hold"
+
+[sense]
+enabled = true
+channels = "both"
 "#;
-        let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
-        assert!(!cfg.network.ap_keep_alive);
+        let cfg: EncoreConfigFile = toml::from_str(text).unwrap();
+        assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("Home"));
+        assert!(cfg.sense.enabled);
     }
 
     #[test]
@@ -1210,7 +1143,6 @@ ap_keep_alive = false
         assert_eq!(cfg.sense.quiet_timeout_s, 30); // omitted -> default
         let def = SenseConfig::default();
         assert!(!def.enabled);
-        assert_eq!(def.channels, "left");
     }
 
     #[test]

@@ -74,6 +74,12 @@ pub trait Subsystem: Send {
         std::future::pending().await
     }
 
+    /// Whether [`Subsystem::run`] can start over at any time. If it can, there is a button for it in
+    /// the dashboard.
+    fn can_restart(&self) -> bool {
+        false
+    }
+
     /// Whether this subsystem is vital (never give up restarting)
     fn is_vital(&self) -> bool {
         encore_common::status::is_vital(self.name())

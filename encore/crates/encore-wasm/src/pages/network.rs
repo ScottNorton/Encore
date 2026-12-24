@@ -71,25 +71,6 @@ pub fn render(container: &web_sys::Element) {
     dom::set_style(&pass_input, "margin-bottom", "16px");
     dom::append(&cfg_card, &pass_input);
 
-    // AP keep-alive toggle
-    let ap_row = dom::create_div();
-    dom::set_class(&ap_row, "flex justify-between items-center");
-    dom::set_style(&ap_row, "margin-bottom", "4px");
-    let ap_label = dom::el("span", "stat-label", Some("Keep AP running"));
-    dom::append(&ap_row, &ap_label);
-    let ap_toggle = dom::create_el("input");
-    ap_toggle.set_id("net-cfg-ap-keep");
-    dom::set_attr(&ap_toggle, "type", "checkbox");
-    dom::append(&ap_row, &ap_toggle);
-    dom::append(&cfg_card, &ap_row);
-    let ap_hint = dom::el(
-        "div",
-        "text-muted text-sm",
-        Some("AP stays active alongside WiFi for recovery access. Disable to free the radio."),
-    );
-    dom::set_style(&ap_hint, "margin-bottom", "16px");
-    dom::append(&cfg_card, &ap_hint);
-
     // Save button
     let save_btn = dom::el("button", "btn", Some("Save & Reboot"));
     save_btn.set_id("net-cfg-save");
@@ -326,6 +307,15 @@ async fn fetch_json(url: &str) -> Result<String, String> {
     text_val.as_string().ok_or_else(|| "not a string".into())
 }
 
+/// What to say about the password of the speaker's own WiFi.
+fn ap_password(is_own: bool) -> &'static str {
+    if is_own {
+        "The one from config.toml"
+    } else {
+        "ridiculous"
+    }
+}
+
 fn save_network_config() {
     use wasm_bindgen::JsCast;
 
@@ -337,16 +327,10 @@ fn save_network_config() {
         .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
         .map(|i| i.value())
         .unwrap_or_default();
-    let ap_keep = dom::get_el("net-cfg-ap-keep")
-        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|i| i.checked())
-        .unwrap_or(true);
-
     let some = |text: &str| Some(text.to_string()).filter(|t| !t.is_empty());
     let saved = crate::saving::change(|cfg| {
         cfg.wifi_ssid = some(&ssid_val);
         cfg.wifi_password = some(&pass_val);
-        cfg.ap_keep_alive = ap_keep;
     });
     if !saved {
         return;
@@ -496,6 +480,7 @@ pub fn update() {
                     hostname,
                     ap_ssid,
                     ap_clients,
+                    ap_has_own_password,
                     ..
                 }) => {
                     stat_row(&el, "Status", "Connected + AP");
@@ -507,7 +492,7 @@ pub fn update() {
                     dom::set_style(&sep, "padding-top", "8px");
                     dom::append(&el, &sep);
                     stat_row(&el, "AP SSID", ap_ssid);
-                    stat_row(&el, "AP Password", "ridiculous");
+                    stat_row(&el, "AP Password", ap_password(*ap_has_own_password));
                     stat_row(&el, "AP Clients", &ap_clients.to_string());
                 }
                 Some(NetworkState::Connecting { ssid }) => {
@@ -524,10 +509,15 @@ pub fn update() {
                 Some(NetworkState::Disconnected) => {
                     stat_row(&el, "Status", "Disconnected");
                 }
-                Some(NetworkState::ApMode { ssid, clients, .. }) => {
+                Some(NetworkState::ApMode {
+                    ssid,
+                    clients,
+                    ap_has_own_password,
+                    ..
+                }) => {
                     stat_row(&el, "Mode", "Access Point");
                     stat_row(&el, "SSID", ssid);
-                    stat_row(&el, "Password", "ridiculous");
+                    stat_row(&el, "Password", ap_password(*ap_has_own_password));
                     stat_row(&el, "Clients", &clients.to_string());
                 }
                 None => {
@@ -682,7 +672,6 @@ pub fn update() {
                 "net-cfg-password",
                 cfg.wifi_password.as_deref().unwrap_or(""),
             );
-            set_checkbox_from_config("net-cfg-ap-keep", cfg.ap_keep_alive);
         }
     });
 }
@@ -695,19 +684,6 @@ fn populate_config_field(id: &str, value: &str) {
             // Only populate if the field hasn't been touched by the user
             if input.get_attribute("data-populated").is_none() {
                 input.set_value(value);
-                dom::set_attr(&el, "data-populated", "1");
-            }
-        }
-    }
-}
-
-/// Set a checkbox from config (only on first load).
-fn set_checkbox_from_config(id: &str, checked: bool) {
-    use wasm_bindgen::JsCast;
-    if let Some(el) = dom::get_el(id) {
-        if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
-            if input.get_attribute("data-populated").is_none() {
-                input.set_checked(checked);
                 dom::set_attr(&el, "data-populated", "1");
             }
         }

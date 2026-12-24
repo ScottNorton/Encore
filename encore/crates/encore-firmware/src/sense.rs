@@ -152,12 +152,12 @@ impl Subsystem for SenseSubsystem {
     fn name(&self) -> &'static str {
         "sense"
     }
+
+    fn can_restart(&self) -> bool {
+        true
+    }
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
         ctx.health.set_state(SubsystemState::Running);
-        let mut rx = match self.mic.take() {
-            Some(c) => c.rx,
-            None => return Ok(()),
-        };
         let dcfg = DetectorCfg {
             activity_db: self.cfg.activity_db,
             attack_frames: self.cfg.attack_frames,
@@ -170,7 +170,12 @@ impl Subsystem for SenseSubsystem {
         let mut last_play = std::time::Instant::now();
         loop {
             tokio::select! {
-                maybe = rx.recv() => {
+                maybe = async {
+                    match &mut self.mic {
+                        Some(mic) => mic.rx.recv().await,
+                        None => None,
+                    }
+                } => {
                     let Some(chunk) = maybe else { break };
                     if self.playback_active.load(Ordering::Relaxed) {
                         last_play = std::time::Instant::now();

@@ -103,7 +103,11 @@ fn render_health_into(el: &web_sys::Element) {
                 dom::append(&info, &detail);
                 dom::append(&row, &info);
 
-                // Restart button
+                // Those without the button can only start again together with the speaker.
+                if !snap.can_restart {
+                    dom::append(el, &row);
+                    continue;
+                }
                 let subsystem_name = snap.name.clone();
                 let restart_btn = dom::el("button", "btn", Some("Restart"));
                 dom::set_style(&restart_btn, "flex-shrink", "0");

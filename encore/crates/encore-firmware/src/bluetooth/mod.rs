@@ -205,9 +205,19 @@ pub struct BluetoothSubsystem {
     leaving: Vec<(Address, Instant)>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
-    /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
+    /// What the listening threads say. They last as long as Encore does, even if this part has to
+    /// start over: nobody else can listen on their ports.
     #[cfg(target_os = "linux")]
-    avrcp_handles: Option<avrcp::AvrcpHandles>,
+    avdtp: (
+        mpsc::Sender<avdtp::AvdtpEvent>,
+        mpsc::Receiver<avdtp::AvdtpEvent>,
+    ),
+    #[cfg(target_os = "linux")]
+    news_rx: mpsc::Receiver<avrcp::News>,
+    #[cfg(target_os = "linux")]
+    avrcp_handles: avrcp::AvrcpHandles,
+    #[cfg(target_os = "linux")]
+    is_listening: bool,
     /// This source has already been asked for an AVRCP connection.
     #[cfg(target_os = "linux")]
     reached_out: bool,
@@ -259,6 +269,18 @@ impl BluetoothSubsystem {
         mesh_rx: mpsc::Receiver<crate::group::BtMeshSignal>,
         ws_tx: tokio::sync::broadcast::Sender<String>,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        let (news_tx, news_rx) = mpsc::channel(16);
+        // The remote control of a phone sets the volume here, and hears of it.
+        #[cfg(target_os = "linux")]
+        let avrcp_handles = avrcp::AvrcpHandles {
+            news: news_tx,
+            volume: plug.volume.level.clone(),
+            last_remote_vol: Arc::new(u8::MAX.into()),
+            session_fd: Arc::default(),
+            vol_label: Arc::default(),
+            vol_registered: Arc::default(),
+        };
         Self {
             plug,
             settings,
@@ -287,7 +309,13 @@ impl BluetoothSubsystem {
             leaving: Vec::new(),
             latency_target_ms: transport::resolve_latency_target_ms(0),
             #[cfg(target_os = "linux")]
-            avrcp_handles: None,
+            avdtp: mpsc::channel(8),
+            #[cfg(target_os = "linux")]
+            news_rx,
+            #[cfg(target_os = "linux")]
+            avrcp_handles,
+            #[cfg(target_os = "linux")]
+            is_listening: false,
             #[cfg(target_os = "linux")]
             reached_out: false,
         }
@@ -544,6 +572,10 @@ impl Subsystem for BluetoothSubsystem {
         "bluetooth"
     }
 
+    fn can_restart(&self) -> bool {
+        true
+    }
+
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
         ctx.health.set_state(SubsystemState::Running);
         // Nothing is left of what was before a crash.
@@ -589,11 +621,18 @@ impl Subsystem for BluetoothSubsystem {
                         "Bluetooth: adapter ready ({})",
                         l2cap::bdaddr_to_string(&bdaddr)
                     );
-                    self.state = BtState::Discoverable;
-                    self.arriving.clear();
-                    self.leaving.clear();
+                    let before = std::mem::replace(&mut self.state, BtState::Discoverable);
+                    let mut left_over: Vec<_> = self.arriving.drain(..).map(|(a, _)| a).collect();
+                    if let BtState::Connected { address, .. } = before {
+                        left_over.extend(l2cap::string_to_bdaddr(&address));
+                    }
                     self.refresh_paired(&mgmt);
                     self.apply_door(&mgmt).await;
+                    // After starting over, whoever is still connected has to do that again, too.
+                    // Otherwise nobody would know what is going on there.
+                    for addr in left_over {
+                        self.send_away(&mgmt, addr);
+                    }
                 }
                 Err(e) => {
                     return Err(e).context("adapter setup failed");
@@ -601,80 +640,13 @@ impl Subsystem for BluetoothSubsystem {
             }
         }
 
-        // Shared owning handle to the active AVCTP socket, for subsystem-driven
-        // AVRCP transport keys / volume notifications. An Arc<OwnedFd> (not a raw
-        // int) so a writer holding a clone keeps the fd alive across its write —
-        // the session can't close it mid-write (SEQPACKET keeps writes atomic).
+        // ── Phase 3: Open SDP, AVDTP and AVCTP sockets ──
         #[cfg(target_os = "linux")]
-        let avrcp_fd = std::sync::Arc::new(std::sync::Mutex::new(
-            None::<std::sync::Arc<std::os::fd::OwnedFd>>,
-        ));
-        // Volume-changed notification registration (controller -> us): the label
-        // it registered on, and whether a notification is currently armed.
+        if !self.is_listening {
+            self.listen()?;
+        }
         #[cfg(target_os = "linux")]
-        let avrcp_vol_label = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
-        #[cfg(target_os = "linux")]
-        let avrcp_vol_registered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(target_os = "linux")]
-        let avrcp_last_remote_vol = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(u8::MAX));
-
-        // ── Phase 3: Open SDP and AVDTP sockets ──
-        #[cfg(target_os = "linux")]
-        let (avdtp_tx, mut avdtp_rx, mut news_rx) = {
-            // SDP server on L2CAP PSM 1
-            let sdp_fd = l2cap::l2cap_socket().context("SDP: socket")?;
-            l2cap::l2cap_bind(sdp_fd.as_raw_fd(), 1).context("SDP: bind PSM 1")?;
-            l2cap::l2cap_listen(sdp_fd.as_raw_fd(), 1).context("SDP: listen")?;
-            sdp::spawn_sdp_server(sdp_fd);
-            info!("Bluetooth: SDP server started on PSM 1");
-
-            // AVDTP on L2CAP PSM 25
-            let avdtp_fd = l2cap::l2cap_socket().context("AVDTP: socket")?;
-            // Require auth + encryption for A2DP
-            l2cap::l2cap_set_link_mode(
-                avdtp_fd.as_raw_fd(),
-                l2cap::L2CAP_LM_AUTH | l2cap::L2CAP_LM_ENCRYPT,
-            )
-            .context("AVDTP: set link mode")?;
-            l2cap::l2cap_bind(avdtp_fd.as_raw_fd(), 25).context("AVDTP: bind PSM 25")?;
-            l2cap::l2cap_listen(avdtp_fd.as_raw_fd(), 2).context("AVDTP: listen")?;
-
-            let (avdtp_tx, rx) = avdtp::spawn_avdtp(
-                avdtp_fd,
-                self.door.clone(),
-                self.plug.sound.clone(),
-                self.latency_target_ms,
-            );
-            info!("Bluetooth: AVDTP listening on PSM 25");
-
-            // AVCTP (AVRCP control) on L2CAP PSM 23, only for paired devices as well.
-            let avctp_fd = l2cap::l2cap_socket().context("AVCTP: socket")?;
-            l2cap::l2cap_set_link_mode(
-                avctp_fd.as_raw_fd(),
-                l2cap::L2CAP_LM_AUTH | l2cap::L2CAP_LM_ENCRYPT,
-            )
-            .context("AVCTP: set link mode")?;
-            l2cap::l2cap_bind(avctp_fd.as_raw_fd(), avrcp::PSM_AVCTP).context("AVCTP: bind")?;
-            l2cap::l2cap_listen(avctp_fd.as_raw_fd(), 2).context("AVCTP: listen")?;
-            // AVRCP target: absolute volume -> master volume.
-            let (news_tx, news_rx) = mpsc::channel(16);
-            let handles = avrcp::AvrcpHandles {
-                news: news_tx,
-                volume: self.plug.volume.level.clone(),
-                last_remote_vol: avrcp_last_remote_vol.clone(),
-                session_fd: avrcp_fd.clone(),
-                vol_label: avrcp_vol_label.clone(),
-                vol_registered: avrcp_vol_registered.clone(),
-            };
-            self.avrcp_handles = Some(handles.clone());
-            avrcp::spawn_avctp(avctp_fd, self.door.clone(), avdtp_tx.clone(), handles);
-            info!(
-                "Bluetooth: AVCTP target listening on PSM {}",
-                avrcp::PSM_AVCTP
-            );
-
-            (avdtp_tx, rx, news_rx)
-        };
+        let avrcp = self.avrcp_handles.clone();
 
         // ── Phase 4: Event loop ──
         #[cfg(target_os = "linux")]
@@ -716,7 +688,7 @@ impl Subsystem for BluetoothSubsystem {
                     // AVDTP events (start/pause/resume/stop/disconnect).
                     // The AVDTP loop owns the reader thread; these events only
                     // drive mixer-slot and UI state.
-                    Some(event) = avdtp_rx.recv() => {
+                    Some(event) = self.avdtp.1.recv() => {
                         match event {
                             avdtp::AvdtpEvent::Connected { addr } => {
                                 // It may have been refused in the meantime.
@@ -829,7 +801,7 @@ impl Subsystem for BluetoothSubsystem {
                                     avdtp::spawn_initiator(
                                         bdaddr,
                                         self.plug.sound.clone(),
-                                        avdtp_tx.clone(),
+                                        self.avdtp.0.clone(),
                                         self.latency_target_ms,
                                     );
                                 } else {
@@ -856,7 +828,7 @@ impl Subsystem for BluetoothSubsystem {
                     Some(order) = self.plug.orders.recv() => {
                         // Clone the owning fd handle; holding the Arc keeps
                         // the socket alive for the duration of the write.
-                        let session = avrcp_fd.lock().unwrap().clone();
+                        let session = avrcp.session_fd.lock().unwrap().clone();
                         match (avrcp::passthrough_op(order), session) {
                             (Some(op), Some(fd)) => {
                                 info!("Bluetooth: AVRCP {order:?}");
@@ -870,7 +842,7 @@ impl Subsystem for BluetoothSubsystem {
                     }
 
                     // What the source has to say over AVRCP
-                    Some(news) = news_rx.recv() => {
+                    Some(news) = self.news_rx.recv() => {
                         self.take_news(news);
                     }
 
@@ -904,16 +876,16 @@ impl Subsystem for BluetoothSubsystem {
                     Ok(()) = self.plug.volume.level.changed() => {
                         let level = *self.plug.volume.level.borrow_and_update();
                         use std::sync::atomic::Ordering;
-                        if avrcp_last_remote_vol.swap(u8::MAX, Ordering::Relaxed) == level {
+                        if avrcp.last_remote_vol.swap(u8::MAX, Ordering::Relaxed) == level {
                             // Echo of SetAbsoluteVolume from controller; do not
                             // consume the armed EVENT_VOLUME_CHANGED notification.
                             continue;
                         }
-                        if avrcp_vol_registered.swap(false, Ordering::Relaxed) {
+                        if avrcp.vol_registered.swap(false, Ordering::Relaxed) {
                             // Clone the owning fd handle so it stays
                             // alive across the write (no use-after-close).
-                            if let Some(fd) = avrcp_fd.lock().unwrap().clone() {
-                                let label = avrcp_vol_label.load(Ordering::Relaxed);
+                            if let Some(fd) = avrcp.session_fd.lock().unwrap().clone() {
+                                let label = avrcp.vol_label.load(Ordering::Relaxed);
                                 let told = l2cap::raw_write(
                                     fd.as_raw_fd(),
                                     &avrcp::build_volume_changed(label, level),
@@ -1010,9 +982,7 @@ impl BluetoothSubsystem {
     /// titles work. The speaker only does that once it streams, and never to a device that isn't
     /// paired: anyone nearby can connect.
     fn reach_out(&mut self) {
-        let (BtState::Connected { address, .. }, Some(handles)) =
-            (&self.state, &self.avrcp_handles)
-        else {
+        let BtState::Connected { address, .. } = &self.state else {
             return;
         };
         let is_paired = self.paired.iter().any(|p| p.addr == *address);
@@ -1021,7 +991,8 @@ impl BluetoothSubsystem {
         };
         if !std::mem::replace(&mut self.reached_out, true) {
             // It gets this long to do it itself.
-            avrcp::spawn_avctp_initiator(address, Duration::from_millis(1500), handles.clone());
+            let handles = self.avrcp_handles.clone();
+            avrcp::spawn_avctp_initiator(address, Duration::from_millis(1500), handles);
         }
     }
 
@@ -1124,6 +1095,38 @@ impl BluetoothSubsystem {
             addr: addr_str,
         });
         self.report();
+    }
+
+    /// Opens the three ports, and starts the threads that wait there. All or none, so that this can
+    /// be tried again.
+    fn listen(&mut self) -> Result<()> {
+        let open = |name: &str, psm: u16, is_for_paired: bool, waiting: i32| {
+            let fd = l2cap::l2cap_socket().with_context(|| format!("{name}: socket"))?;
+            if is_for_paired {
+                let mode = l2cap::L2CAP_LM_AUTH | l2cap::L2CAP_LM_ENCRYPT;
+                l2cap::l2cap_set_link_mode(fd.as_raw_fd(), mode)
+                    .with_context(|| format!("{name}: set link mode"))?;
+            }
+            l2cap::l2cap_bind(fd.as_raw_fd(), psm)
+                .with_context(|| format!("{name}: bind PSM {psm}"))?;
+            l2cap::l2cap_listen(fd.as_raw_fd(), waiting)
+                .with_context(|| format!("{name}: listen"))?;
+            anyhow::Ok(fd)
+        };
+        // What this speaker can do is for everybody, the rest only for paired devices.
+        let sdp_fd = open("SDP", 1, false, 1)?;
+        let avdtp_fd = open("AVDTP", 25, true, 2)?;
+        let avctp_fd = open("AVCTP", avrcp::PSM_AVCTP, true, 2)?;
+        self.is_listening = true;
+
+        sdp::spawn_sdp_server(sdp_fd);
+        let (door, events) = (self.door.clone(), self.avdtp.0.clone());
+        let sound = self.plug.sound.clone();
+        avdtp::spawn_avdtp(avdtp_fd, door, sound, self.latency_target_ms, events);
+        let (door, events) = (self.door.clone(), self.avdtp.0.clone());
+        avrcp::spawn_avctp(avctp_fd, door, events, self.avrcp_handles.clone());
+        info!("Bluetooth: listening for sound and remote control");
+        Ok(())
     }
 
     /// Process a management event.

@@ -391,6 +391,9 @@ pub enum NetworkState {
         clients: u8,
         #[serde(default)]
         ap_frequency_mhz: u32,
+        /// The password isn't the usual one. It is a secret, so the pages don't get it.
+        #[serde(default)]
+        ap_has_own_password: bool,
     },
     ConnectedWithAp {
         ssid: String,
@@ -403,6 +406,9 @@ pub enum NetworkState {
         ap_clients: u8,
         #[serde(default)]
         ap_frequency_mhz: u32,
+        /// The password isn't the usual one. It is a secret, so the pages don't get it.
+        #[serde(default)]
+        ap_has_own_password: bool,
     },
 }
 
@@ -690,7 +696,6 @@ pub struct EncoreConfig {
     pub wyoming_allowed_ip: Option<String>,
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
-    pub ap_keep_alive: bool,
     pub ap_ssid: Option<String>,
     pub ap_password: Option<String>,
     pub vpn_enabled: bool,
@@ -701,12 +706,8 @@ pub struct EncoreConfig {
     pub vpn_peer_endpoint: Option<String>,
     pub vpn_peer_allowed_ips: Option<String>,
     pub vpn_persistent_keepalive: u16,
-    pub group_enabled: bool,
-    pub group_name: String,
-    pub group_channel: String,
     #[serde(default)]
     pub group_peers: Vec<String>,
-    pub debug_mode: String,
 }
 
 impl Default for EncoreConfig {
@@ -719,7 +720,7 @@ impl Default for EncoreConfig {
 impl EncoreConfig {
     /// Goes up whenever a field is removed or a new one has no default. An app from before
     /// that can't read the settings any more, and it doesn't say so.
-    pub const FORMAT: u8 = 2;
+    pub const FORMAT: u8 = 3;
 
     /// Whether these settings come from a page or app that could read the speaker's own.
     ///
@@ -756,7 +757,6 @@ impl EncoreConfig {
             wyoming_allowed_ip: cfg.wyoming.allowed_ip.clone(),
             wifi_ssid: cfg.network.wifi_ssid.clone(),
             wifi_password: cfg.network.wifi_password.clone(),
-            ap_keep_alive: cfg.network.ap_keep_alive,
             ap_ssid: cfg.network.ap_ssid.clone(),
             ap_password: cfg.network.ap_password.clone(),
             vpn_enabled: cfg.vpn.enabled,
@@ -767,11 +767,7 @@ impl EncoreConfig {
             vpn_peer_endpoint: cfg.vpn.peer_endpoint.clone(),
             vpn_peer_allowed_ips: cfg.vpn.peer_allowed_ips.clone(),
             vpn_persistent_keepalive: cfg.vpn.persistent_keepalive,
-            group_enabled: cfg.group.enabled,
-            group_name: cfg.group.group_name.clone(),
-            group_channel: cfg.group.channel.clone(),
             group_peers: cfg.group.peers.clone(),
-            debug_mode: cfg.debug.default_mode.clone(),
         }
     }
 
@@ -791,13 +787,13 @@ impl EncoreConfig {
 
     /// Convert protocol EncoreConfig back to EncoreConfigFile for saving.
     /// Merges onto an existing file config to preserve fields not exposed
-    /// in the protocol (e.g. group.peer_id, debug.overrides).
+    /// in the protocol (e.g. group.peer_id).
     pub fn to_file(&self) -> EncoreConfigFile {
         self.to_file_merge(&crate::config::EncoreConfigFile::default())
     }
 
     /// Merge protocol config onto an existing EncoreConfigFile, preserving
-    /// fields that the dashboard doesn't edit (peer_id, overrides).
+    /// fields that the dashboard doesn't edit (peer_id).
     pub fn to_file_merge(&self, existing: &EncoreConfigFile) -> EncoreConfigFile {
         use crate::config::*;
         EncoreConfigFile {
@@ -859,7 +855,6 @@ impl EncoreConfig {
                     .wifi_password
                     .clone()
                     .or_else(|| existing.network.wifi_password.clone()),
-                ap_keep_alive: self.ap_keep_alive,
                 ap_ssid: self.ap_ssid.clone(),
                 // Preserve on None, same reason as wifi_password/mqtt_password.
                 ap_password: self
@@ -884,17 +879,10 @@ impl EncoreConfig {
                 peer_allowed_ips: self.vpn_peer_allowed_ips.clone(),
                 persistent_keepalive: self.vpn_persistent_keepalive,
             },
+            // The rest is changed one by one on the Groups page.
             group: GroupConfig {
-                enabled: self.group_enabled,
-                group_name: self.group_name.clone(),
-                channel: self.group_channel.clone(),
-                peer_id: existing.group.peer_id.clone(),
                 peers: self.group_peers.clone(),
-                party_mode: existing.group.party_mode,
-            },
-            debug: DebugConfig {
-                default_mode: self.debug_mode.clone(),
-                overrides: existing.debug.overrides.clone(),
+                ..existing.group.clone()
             },
             // Sense is not dashboard-editable; preserve whatever is on disk.
             sense: existing.sense.clone(),
@@ -920,6 +908,9 @@ pub struct SubsystemSnapshot {
     pub debug_mode: DebugMode,
     pub restart_count: u8,
     pub msg_count: u64,
+    /// Whether [`ClientMsg::RestartSubsystem`] works for it.
+    #[serde(default)]
+    pub can_restart: bool,
     pub uptime_secs: u64,
 }
 
@@ -1126,6 +1117,7 @@ mod tests {
                 ssid: "HK-Invoke".into(),
                 clients: 2,
                 ap_frequency_mhz: 2437,
+                ap_has_own_password: true,
             },
             NetworkState::ConnectedWithAp {
                 ssid: "MyWifi".into(),
@@ -1136,6 +1128,7 @@ mod tests {
                 ap_ssid: "HK-Invoke".into(),
                 ap_clients: 1,
                 ap_frequency_mhz: 2437,
+                ap_has_own_password: true,
             },
         ];
         for state in &states {
@@ -1200,6 +1193,7 @@ mod tests {
                 debug_mode: DebugMode::Production,
                 restart_count: 0,
                 msg_count: 10,
+                can_restart: true,
                 uptime_secs: 500,
             }),
             ServerMsg::CrashReport(CrashSummary {
@@ -1382,6 +1376,7 @@ mod tests {
             debug_mode: DebugMode::Production,
             restart_count: 0,
             msg_count: 42,
+            can_restart: true,
             uptime_secs: 1200,
         };
         let rt: SubsystemSnapshot = rkyv_rt!(&snap, SubsystemSnapshot);
@@ -1402,8 +1397,6 @@ mod tests {
         // EncoreConfig::default() must match from_file() for consistency
         assert_eq!(cfg.device_name, from_file.device_name);
         assert_eq!(cfg.device_name, "Encore");
-        assert!(cfg.ap_keep_alive);
-        assert_eq!(cfg.debug_mode, "production");
         // Round-trip through rkyv and JSON
         let rt: EncoreConfig = rkyv_rt!(&cfg, EncoreConfig);
         assert_eq!(rt.device_name, "Encore");
@@ -1454,16 +1447,11 @@ mod tests {
             network: crate::config::NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
                 wifi_password: Some("secret".into()),
-                ap_keep_alive: false,
                 ..Default::default()
             },
             vpn: crate::config::VpnConfig::default(),
             group: crate::config::GroupConfig {
                 peers: vec!["192.168.1.50".into(), "192.168.1.51".into()],
-                ..Default::default()
-            },
-            debug: crate::config::DebugConfig {
-                default_mode: "trace".into(),
                 ..Default::default()
             },
             sense: crate::config::SenseConfig::default(),
@@ -1474,7 +1462,6 @@ mod tests {
         assert_eq!(proto.tts_duck_percent, 40);
         assert_eq!(proto.mqtt_host.as_deref(), Some("mqtt.local"));
         assert_eq!(proto.wyoming_port, Some(10300));
-        assert!(!proto.ap_keep_alive);
         assert_eq!(proto.group_peers, vec!["192.168.1.50", "192.168.1.51"]);
 
         let back = proto.to_file();
@@ -1483,8 +1470,6 @@ mod tests {
         assert!(back.spotify.enabled);
         assert_eq!(back.homeassistant.mqtt_host.as_deref(), Some("mqtt.local"));
         assert_eq!(back.wyoming.server_port, Some(10300));
-        assert!(!back.network.ap_keep_alive);
-        assert_eq!(back.debug.default_mode, "trace");
         assert_eq!(back.group.peers, vec!["192.168.1.50", "192.168.1.51"]);
     }
 
@@ -1952,7 +1937,6 @@ mod tests {
                 wifi_password: Some("wifisecret".into()),
                 ap_ssid: Some("MyAP".into()),
                 ap_password: Some("apsecret".into()),
-                ..Default::default()
             },
             homeassistant: crate::config::HomeAssistantConfig {
                 mqtt_host: Some("broker".into()),
@@ -2020,10 +2004,9 @@ mod tests {
             group: GroupConfig {
                 peer_id: Some("uuid-abc-123".into()),
                 party_mode: true,
-                ..Default::default()
-            },
-            debug: DebugConfig {
-                overrides: [("audio".to_string(), "trace".to_string())].into(),
+                enabled: true,
+                group_name: "Upstairs".into(),
+                channel: "left".into(),
                 ..Default::default()
             },
             homeassistant: HomeAssistantConfig {
@@ -2042,14 +2025,12 @@ mod tests {
         assert!(merged.audio.dsp_power_gate);
         // Group peer_id and party_mode are preserved from existing.
         assert_eq!(merged.group.peer_id.as_deref(), Some("uuid-abc-123"));
-        assert!(merged.group.party_mode);
+        assert!(merged.group.party_mode && merged.group.enabled);
+        // A page that hasn't heard of a new name must not bring the old one back.
+        assert_eq!(merged.group.group_name, "Upstairs");
+        assert_eq!(merged.group.channel, "left");
         // Losing the speaker ID would rename every entity in Home Assistant.
         assert_eq!(merged.homeassistant.speaker_id.as_deref(), Some("kitchen"));
-        // Debug overrides are preserved from existing.
-        assert_eq!(
-            merged.debug.overrides.get("audio").map(|s| s.as_str()),
-            Some("trace")
-        );
     }
 
     #[test]
@@ -2134,7 +2115,6 @@ mod tests {
             wyoming_allowed_ip: Some("192.168.1.10".into()),
             wifi_ssid: Some("wifi-ssid".into()),
             wifi_password: Some("wifi-pass".into()),
-            ap_keep_alive: false,
             ap_ssid: Some("ap-ssid".into()),
             ap_password: Some("ap-pass".into()),
             vpn_enabled: true,
@@ -2145,11 +2125,7 @@ mod tests {
             vpn_peer_endpoint: Some("vpn.host:51820".into()),
             vpn_peer_allowed_ips: Some("0.0.0.0/0".into()),
             vpn_persistent_keepalive: 31,
-            group_enabled: true,
-            group_name: "Party".into(),
-            group_channel: "left".into(),
             group_peers: vec!["peer-a".into(), "peer-b".into()],
-            debug_mode: "trace".into(),
         };
         let file = proto.to_file_merge(&crate::config::EncoreConfigFile::default());
         let proto2 = EncoreConfig::from_file(&file);

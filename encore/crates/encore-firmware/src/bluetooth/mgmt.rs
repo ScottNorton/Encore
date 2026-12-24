@@ -18,7 +18,6 @@ pub const MGMT_OP_SET_DISCOVERABLE: u16 = 0x0006;
 const MGMT_OP_SET_CONNECTABLE: u16 = 0x0007;
 pub const MGMT_OP_SET_PAIRABLE: u16 = 0x0009;
 const MGMT_OP_SET_SSP: u16 = 0x000B;
-const MGMT_OP_SET_DEV_CLASS: u16 = 0x000D;
 pub const MGMT_OP_SET_LOCAL_NAME: u16 = 0x000F;
 const MGMT_OP_LOAD_LINK_KEYS: u16 = 0x0012;
 const MGMT_OP_DISCONNECT: u16 = 0x0014;
@@ -190,15 +189,8 @@ impl MgmtSocket {
             ),
         }
 
-        // 5. SET_DEV_CLASS — Audio (0x04), Loudspeaker (0x14)
-        // Non-fatal: device class is cosmetic (affects phone icon) not functional.
-        match self
-            .send_and_wait(MGMT_OP_SET_DEV_CLASS, 0, &[0x14, 0x04])
-            .await
-        {
-            Ok(_) => info!("Bluetooth mgmt: device class set (Audio/Loudspeaker)"),
-            Err(e) => warn!("Bluetooth mgmt: SET_DEV_CLASS: {} (continuing)", e),
-        }
+        // 5. The device class is set over HCI. The command for it here would drop the part that says
+        // "audio", because it only takes the rest.
 
         // 6. SET_LOCAL_NAME — device name (249 bytes max, zero-padded)
         let mut name_buf = [0u8; 260]; // 249 name + 11 short_name

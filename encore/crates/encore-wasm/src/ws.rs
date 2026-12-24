@@ -378,18 +378,7 @@ fn dispatch(msg: ServerMsg) {
             crate::state::with_mut(|s| s.audio_waveform = Some(samples));
         }
         ServerMsg::GroupStatus(status) => {
-            crate::state::with_mut(|s| {
-                // Keep the cached config in sync with live group state. SaveConfig
-                // builds its payload from s.config, so without this a stale
-                // group_enabled/name/channel would clobber a runtime toggle (e.g.
-                // silently re-enable a group the user turned off).
-                if let Some(cfg) = s.config.as_mut() {
-                    cfg.group_enabled = status.enabled;
-                    cfg.group_name = status.group_name.clone();
-                    cfg.group_channel = status.channel.clone();
-                }
-                s.group_status = Some(status);
-            });
+            crate::state::with_mut(|s| s.group_status = Some(status));
         }
         ServerMsg::BootMode {
             safe_mode,

@@ -18,7 +18,7 @@ use crate::audio::mixer::MixerSlot;
 #[cfg(target_os = "linux")]
 use crate::audio::resample::resample_linear;
 #[cfg(target_os = "linux")]
-use crate::subsystem::{Subsystem, SubsystemContext};
+use crate::subsystem::{Subsystem, SubsystemContext, SubsystemHealth};
 #[cfg(target_os = "linux")]
 use crate::wakeword::VoiceCmd;
 #[cfg(target_os = "linux")]
@@ -177,6 +177,10 @@ impl Subsystem for WyomingSubsystem {
         "wyoming"
     }
 
+    fn can_restart(&self) -> bool {
+        true
+    }
+
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
         let mut refused_logged: Option<Instant> = None;
 
@@ -242,12 +246,14 @@ impl Subsystem for WyomingSubsystem {
                             let (read_half, write_half) = stream.into_split();
                             let mut reader = BufReader::new(read_half);
 
+                            let mut is_over = false;
                             let mut session = Session::new(
                                 &self.name, self.slot.clone(),
                                 self.voice_cmd_tx.clone(), self.led_tx.clone(),
                             );
                             tokio::select! {
                                 biased;
+                                _ = ctx.shutdown.recv() => is_over = true,
                                 // Voice was switched off or its address changed: hang
                                 // up now. The outer loop then applies the new setting.
                                 Ok(()) = self.access_rx.changed() => {
@@ -256,7 +262,7 @@ impl Subsystem for WyomingSubsystem {
                                 }
                                 result = session.run(
                                     &mut reader, write_half,
-                                    &mut self.mic_rx, &mut self.trigger_rx, &ctx,
+                                    &mut self.mic_rx, &mut self.trigger_rx, &ctx.health,
                                 ) => match result {
                                     Ok(()) => info!("Wyoming: session ended normally"),
                                     Err(e) => warn!("Wyoming: session error: {:#}", e),
@@ -266,6 +272,10 @@ impl Subsystem for WyomingSubsystem {
                                 session.cleanup();
                             }
                             ctx.health.inc_msg();
+                            if is_over {
+                                info!("Wyoming: shutdown");
+                                break;
+                            }
                         }
                         Err(e) => {
                             warn!("Wyoming: accept error: {}", e);
@@ -327,7 +337,7 @@ impl Session {
         mut writer: OwnedWriteHalf,
         mic_rx: &mut CaptureConsumer,
         trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
-        ctx: &SubsystemContext,
+        health: &SubsystemHealth,
     ) -> Result<()> {
         // Phase 1: Handshake
         let handshake = self.handshake(reader, &mut writer);
@@ -340,7 +350,7 @@ impl Session {
 
         // Phase 2: Streaming loop
         let result = self
-            .streaming_loop(reader, &mut writer, mic_rx, trigger_rx, ctx)
+            .streaming_loop(reader, &mut writer, mic_rx, trigger_rx, health)
             .await;
 
         // Phase 3: Cleanup — always runs, even if the streaming loop errored, so the
@@ -432,7 +442,7 @@ impl Session {
         writer: &mut OwnedWriteHalf,
         mic_rx: &mut CaptureConsumer,
         trigger_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>,
-        ctx: &SubsystemContext,
+        health: &SubsystemHealth,
     ) -> Result<()> {
         self.streaming = true;
 
@@ -474,7 +484,7 @@ impl Session {
                 event = read_event(reader) => {
                     match event {
                         Ok(Some(ev)) => {
-                            if let Err(e) = self.handle_event(ev, writer, ctx).await {
+                            if let Err(e) = self.handle_event(ev, writer, health).await {
                                 warn!("Wyoming: handle_event error: {}, disconnecting", e);
                                 break;
                             }
@@ -517,7 +527,7 @@ impl Session {
         &mut self,
         event: WyomingEvent,
         writer: &mut OwnedWriteHalf,
-        ctx: &SubsystemContext,
+        health: &SubsystemHealth,
     ) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -538,8 +548,8 @@ impl Session {
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
                 info!("Wyoming: wake word '{}' detected", name);
-                ctx.health.beat(now);
-                ctx.health.inc_msg();
+                health.beat(now);
+                health.inc_msg();
                 self.send_voice_cmd(VoiceCmd::PipelineStarted);
                 self.send_led(crate::led::LedCmd::PlayBin {
                     name: "L_101_c_listening".into(),

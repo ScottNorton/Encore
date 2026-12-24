@@ -531,11 +531,7 @@ async fn main() -> anyhow::Result<()> {
         {
             let cfg = settings.read();
 
-            let channel = match cfg.group.channel.as_str() {
-                "left" => group::wire::ChannelAssignment::Left,
-                "right" => group::wire::ChannelAssignment::Right,
-                _ => group::wire::ChannelAssignment::Stereo,
-            };
+            let channel = group::wire::ChannelAssignment::from_name(&cfg.group.channel);
 
             let mut group_sub = group::GroupSubsystem::new(
                 settings.clone(),
@@ -798,16 +794,24 @@ async fn main() -> anyhow::Result<()> {
             let ws_tx_route = ws_tx.clone();
             let group_tx = group_cmd_tx.clone();
             let debug_modes = mgr.debug_modes();
+            let restarts = mgr.restarts();
             tokio::spawn(async move {
+                use encore_common::config::EncoreConfigFile;
                 use encore_common::protocol::{ClientMsg, EncoreConfig, ServerMsg};
+                use tokio::sync::broadcast;
 
                 // Helper: load config and broadcast ConfigLoaded
-                let broadcast_config = |tx: &tokio::sync::broadcast::Sender<String>| {
-                    let msg = EncoreConfig::for_pages(&settings.read());
-                    if let Ok(json) = serde_json::to_string(&msg) {
+                let send_config = |config: &EncoreConfigFile, tx: &broadcast::Sender<String>| {
+                    if let Ok(json) = serde_json::to_string(&EncoreConfig::for_pages(config)) {
                         let _ = tx.send(json);
                     }
                 };
+                let broadcast_config =
+                    |tx: &broadcast::Sender<String>| send_config(&settings.read(), tx);
+                // The pages save all settings at once. Without the latest ones, they would undo what
+                // was changed elsewhere.
+                let ws_tx_saved = ws_tx_route.clone();
+                settings.on_change(move |config| send_config(config, &ws_tx_saved));
 
                 while let Some(msg) = client_rx.recv().await {
                     match msg {
@@ -835,7 +839,6 @@ async fn main() -> anyhow::Result<()> {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
                                 info!("ClientMsg: config saved");
-                                broadcast_config(&ws_tx_route);
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));
                                 }
@@ -855,10 +858,10 @@ async fn main() -> anyhow::Result<()> {
                             let _ = bt_cmd_tx.try_send(action);
                         }
                         ClientMsg::RestartSubsystem(name) => {
-                            warn!(
-                                "ClientMsg: RestartSubsystem({}) — requires subsystem restart API",
-                                name
-                            );
+                            info!("ClientMsg: RestartSubsystem({name})");
+                            if !restarts.ask(&name) {
+                                warn!("{name} can't be restarted by itself");
+                            }
                         }
                         ClientMsg::SetWifi(creds) => {
                             info!("ClientMsg: SetWifi(ssid={})", creds.ssid);
@@ -1065,11 +1068,7 @@ async fn main() -> anyhow::Result<()> {
                             let _ = group_tx.try_send(group::GroupCmd::SetEnabled(enabled));
                         }
                         ClientMsg::SetGroupChannel(ch) => {
-                            let channel = match ch.as_str() {
-                                "left" => group::wire::ChannelAssignment::Left,
-                                "right" => group::wire::ChannelAssignment::Right,
-                                _ => group::wire::ChannelAssignment::Stereo,
-                            };
+                            let channel = group::wire::ChannelAssignment::from_name(&ch);
                             let _ = group_tx.try_send(group::GroupCmd::SetChannel(channel));
                         }
                         ClientMsg::SetGroupName(name) => {

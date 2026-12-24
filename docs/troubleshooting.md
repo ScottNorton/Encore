@@ -147,7 +147,8 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 > **Do not `kill` the Encore process.** A dirty kill leaves WiFi, the DSP, Bluetooth, and
 > the watchdog in undefined states and can require a USB reflash to recover. To restart,
 > reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH).
-> The **Restart** buttons on the Health page don't do anything yet.
+> Bluetooth, Spotify, voice, Home Assistant, and the room sensor can also start again by themselves:
+> press **Restart** on the Health page. The other parts only start together with the speaker.
 
 ### LED ring not responding
 
@@ -371,8 +372,8 @@ You can choose per subsystem what happens after a crash:
 | `trace` | Accepted, but has no function yet. |
 
 Set it in the dashboard under **Settings > Network > Developer**, or with the WebSocket command
-`SetDebugMode`. The choice lasts until the next restart. The `[debug]` section in `config.toml`
-is saved, but has no effect at the moment.
+`SetDebugMode`. The choice lasts until the next restart. **Restart** on the Health page starts a held
+subsystem again, if there is that button for it.
 
 ### Hardware Debug API
 

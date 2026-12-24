@@ -65,30 +65,24 @@ pub enum AvdtpEvent {
     Disconnected,
 }
 
-/// Spawn the AVDTP accept loop as a background task.
+/// Spawn the AVDTP accept loop as a background task. It lasts as long as Encore does.
 ///
 /// The listener socket (PSM 25) must already be bound and listening.
-/// Returns the event sender (for [`spawn_initiator`] sessions, which emit the
-/// same events) and the receiver for the main BT event loop.
 pub fn spawn_avdtp(
     listener: OwnedFd,
     door: SharedDoor,
     slot: Arc<MixerSlot>,
     latency_target_ms: u32,
-) -> (mpsc::Sender<AvdtpEvent>, mpsc::Receiver<AvdtpEvent>) {
-    let (tx, rx) = mpsc::channel(8);
-    let loop_tx = tx.clone();
-
+    tx: mpsc::Sender<AvdtpEvent>,
+) {
     std::thread::Builder::new()
         .name("bt-avdtp".into())
         .spawn(move || {
             info!("AVDTP: listening on PSM 25");
-            avdtp_loop(listener, door, slot, loop_tx, latency_target_ms);
+            avdtp_loop(listener, door, slot, tx, latency_target_ms);
             info!("AVDTP: accept loop exited");
         })
         .expect("failed to spawn AVDTP thread");
-
-    (tx, rx)
 }
 
 /// Main AVDTP accept loop. Runs in a dedicated thread.

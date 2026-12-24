@@ -29,7 +29,7 @@ pub async fn setup_handler() -> Json<Value> {
 }
 
 /// POST /api/setup/complete — finalize first-boot setup.
-/// Creates the config file with device name and AP keep-alive preference.
+/// Creates the config file with the device name.
 pub async fn setup_complete_handler(
     State(state): State<Arc<super::AppState>>,
     Json(body): Json<Value>,
@@ -39,20 +39,11 @@ pub async fn setup_complete_handler(
         .and_then(|v| v.as_str())
         .unwrap_or("Encore")
         .to_string();
-    let ap_keep_alive = body
-        .get("ap_keep_alive")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    info!(
-        "Setup: completing (name={}, ap_keep_alive={})",
-        device_name, ap_keep_alive
-    );
+    info!("Setup: completing (name={})", device_name);
 
     // The file may already have WiFi creds from SetWifi during setup.
     let saved = state.services.settings.replace(|cfg| {
         cfg.device.name = device_name;
-        cfg.network.ap_keep_alive = ap_keep_alive;
     });
     match saved {
         Ok(_) => {

@@ -187,6 +187,10 @@ impl<P: Plugin> Subsystem for Runner<P> {
         card.id
     }
 
+    fn can_restart(&self) -> bool {
+        true
+    }
+
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
         let card = self.plugin.card();
         loop {

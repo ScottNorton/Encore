@@ -14,6 +14,7 @@
 //! fallback AP runs as an open network.
 
 use anyhow::Result;
+use encore_common::config::{EncoreConfigFile, NetworkConfig};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tracing::{info, warn};
@@ -506,25 +507,22 @@ pub fn default_ap_ssid() -> String {
     }
 }
 
+/// The password of the speaker's own WiFi, unless there is another one in the settings.
+pub const USUAL_PASSWORD: &str = "ridiculous";
+
 /// Read AP SSID and password from `/lsync/encore/config.toml`, with defaults.
 fn read_ap_credentials() -> (String, String) {
-    let mut ssid = default_ap_ssid();
-    let mut pass = "ridiculous".to_string();
-    if let Ok(cfg) =
-        encore_common::config::EncoreConfigFile::load(std::path::Path::new(super::CONFIG_PATH))
-    {
-        if let Some(s) = &cfg.network.ap_ssid {
-            if !s.is_empty() {
-                ssid = s.clone();
-            }
-        }
-        if let Some(p) = &cfg.network.ap_password {
-            if !p.is_empty() {
-                pass = p.clone();
-            }
-        }
-    }
-    (ssid, pass)
+    let path = std::path::Path::new(super::CONFIG_PATH);
+    credentials(&EncoreConfigFile::load(path).unwrap_or_default().network)
+}
+
+/// The name and password of the speaker's own WiFi.
+pub fn credentials(config: &NetworkConfig) -> (String, String) {
+    let own = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
+    (
+        own(&config.ap_ssid).unwrap_or_else(default_ap_ssid),
+        own(&config.ap_password).unwrap_or_else(|| USUAL_PASSWORD.into()),
+    )
 }
 
 /// Stop AP by killing hostapd and AP's dnsmasq (via pidfile, not killall).

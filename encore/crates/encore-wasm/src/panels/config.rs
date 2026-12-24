@@ -66,7 +66,6 @@ pub fn render(container: &web_sys::Element) {
                 cfg.wifi_password.as_deref().unwrap_or(""),
                 "",
             ),
-            field_toggle("cfg-ap-keep-alive", "Keep AP Alive", cfg.ap_keep_alive),
         ],
     );
 
@@ -119,18 +118,6 @@ pub fn render(container: &web_sys::Element) {
                 "",
             ),
         ],
-    );
-
-    // Debug section
-    section(
-        &form,
-        "Debug",
-        &[TextField::create(
-            "cfg-debug-mode",
-            "Mode",
-            &cfg.debug_mode,
-            "",
-        )],
     );
 
     dom::append(container, &form);
@@ -286,7 +273,6 @@ fn save_config() {
         cfg.max_volume_reg = limit_to_save(limit, cfg.max_volume_reg);
         cfg.wifi_ssid = some("cfg-wifi-ssid");
         cfg.wifi_password = some("cfg-wifi-pass");
-        cfg.ap_keep_alive = get_checkbox("cfg-ap-keep-alive");
         cfg.vpn_enabled = get_checkbox("cfg-vpn-en");
         cfg.vpn_private_key = some("cfg-vpn-key");
         cfg.vpn_address = some("cfg-vpn-addr");
@@ -297,7 +283,6 @@ fn save_config() {
         if let Ok(seconds) = get_input_value("cfg-vpn-keepalive").parse() {
             cfg.vpn_persistent_keepalive = seconds;
         }
-        cfg.debug_mode = get_input_value("cfg-debug-mode");
     });
     if saved {
         crate::components::toast::success("Configuration saved");

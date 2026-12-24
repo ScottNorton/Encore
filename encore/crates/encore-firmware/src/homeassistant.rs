@@ -13,6 +13,7 @@ use encore_common::service::Order;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
@@ -321,7 +322,7 @@ pub struct HomeAssistantSubsystem {
     /// WebSocket broadcast subscriber for caching group status.
     ws_rx: Option<tokio::sync::broadcast::Receiver<String>>,
     /// Optional acoustic-sense update receiver (published under `encore/<slug>/sense/*`).
-    sense_rx: Option<mpsc::Receiver<crate::sense::SenseUpdate>>,
+    sense_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<crate::sense::SenseUpdate>>>>,
     /// Per-device topic slug for sense topics (config device name, sanitized).
     device_slug: String,
     names: Names,
@@ -375,7 +376,7 @@ impl HomeAssistantSubsystem {
         } else {
             slug
         };
-        self.sense_rx = Some(rx);
+        self.sense_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
     }
 
     fn handle_command(&mut self, topic: &str, payload: &[u8]) {
@@ -452,6 +453,10 @@ impl Subsystem for HomeAssistantSubsystem {
         "homeassistant"
     }
 
+    fn can_restart(&self) -> bool {
+        true
+    }
+
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
         ctx.health.set_state(SubsystemState::Running);
 
@@ -486,8 +491,13 @@ impl Subsystem for HomeAssistantSubsystem {
         connection.spawn(keep_connected(eventloop, link_tx, command_tx));
 
         let mut ticker = interval(STATE_INTERVAL);
-        let mut ws_rx = self.ws_rx.take();
-        let mut sense_rx = self.sense_rx.take();
+        // Both are needed again if the bridge has to start over.
+        let next = self.ws_rx.as_ref().map(|rx| rx.resubscribe());
+        let mut ws_rx = std::mem::replace(&mut self.ws_rx, next);
+        let mut sense_rx = match &self.sense_rx {
+            Some(rx) => Some(rx.clone().lock_owned().await),
+            None => None,
+        };
         let sense_base = match self.names.id {
             Some(_) => self.names.topic("sense"),
             None => format!("{}/{}/sense", PREFIX, self.device_slug),

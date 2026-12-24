@@ -57,6 +57,9 @@ jobs:
       - name: Run the Spotify tests that need root
         run: make test-spotify
 
+      - name: Play with Music Assistant's library
+        run: make test-sendspin
+
       - name: Lint (rustfmt + clippy)
         run: make lint
 
@@ -99,6 +102,9 @@ jobs:
 
       - name: Run the Spotify tests on ARM
         run: make test-spotify-arm
+
+      - name: Run the tests about numbers on ARM
+        run: make test-arm
 
   app:
     name: Desktop app

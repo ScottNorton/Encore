@@ -26,6 +26,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{client_async, WebSocketStream};
 
+mod interop;
+
 /// What was heard since the beginning, as levels and when they began.
 type Heard = Arc<Mutex<Vec<(i32, Instant)>>>;
 

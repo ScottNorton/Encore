@@ -196,7 +196,8 @@ make test
 ```
 
 On Linux, `make test-spotify` also tries out the sandbox for Spotify's player, with a stand-in
-for the player. It needs root and asks for it through `sudo`.
+for the player. It needs root and asks for it through `sudo`. `make test-sendspin` plays to two
+pretend speakers with the library that Music Assistant is built on, and checks that they are in time.
 
 ### Verify No Credential Leaks
 

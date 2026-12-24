@@ -48,6 +48,8 @@ enum AvdtpState {
 /// main loop to update mixer-slot/group/UI state, never to stop the reader.
 #[derive(Debug)]
 pub enum AvdtpEvent {
+    /// A device has connected and proven that it is the paired one with this address.
+    Connected { addr: [u8; 6] },
     /// First START after OPEN — a reader thread is now producing audio.
     Streaming { codec: A2dpCodec },
     /// SUSPEND — source paused. The reader stays alive for an instant resume;
@@ -135,6 +137,7 @@ fn avdtp_loop(
             "AVDTP: signaling connection from {}",
             l2cap::bdaddr_to_string(&remote_addr)
         );
+        let _ = tx.blocking_send(AvdtpEvent::Connected { addr: remote_addr });
         sig_fd = Some(accepted_fd);
         state = AvdtpState::Connected;
 
@@ -691,6 +694,7 @@ fn initiator_session(
 ) -> Result<(), String> {
     // Signaling channel. l2cap_connect pages the bonded link itself.
     let sig = l2cap::l2cap_connect(&remote, 25).map_err(|e| format!("signaling connect: {e}"))?;
+    let _ = tx.blocking_send(AvdtpEvent::Connected { addr: remote });
     let sig_fd = sig.as_raw_fd();
     let mut txn: u8 = 0;
     let mut next_txn = || {

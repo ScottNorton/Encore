@@ -21,6 +21,10 @@ pub type Address = [u8; 6];
 /// How long the speaker waits for a new phone.
 pub const WAITING: Duration = Duration::from_secs(120);
 
+/// How long a device stays out that has made a key without being allowed to, unless it is known to
+/// have left before. No connection survives being ended for longer than 41 seconds.
+pub const REFUSED: Duration = Duration::from_secs(45);
+
 /// What to do with a device that has just connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -41,6 +45,8 @@ pub struct Door {
     waiting_until: Option<Instant>,
     /// It made room for a new one.
     sent_away: Option<Address>,
+    /// These have made a key without being allowed to, maybe with the address of a paired phone.
+    refused: Vec<(Address, Instant)>,
 }
 
 impl Door {
@@ -52,6 +58,7 @@ impl Door {
             elsewhere: false,
             waiting_until: None,
             sent_away: None,
+            refused: Vec::new(),
         }
     }
 
@@ -65,6 +72,30 @@ impl Door {
         if elsewhere {
             self.stop_waiting();
         }
+    }
+
+    /// Keeps a device out until it [is gone](Door::is_gone), whatever address it uses.
+    pub fn refuse(&mut self, who: Address, now: Instant) {
+        self.refused.retain(|(refused, _)| *refused != who);
+        self.refused.push((who, now));
+    }
+
+    /// The device has left. Returns whether it was refused.
+    pub fn is_gone(&mut self, who: &Address) -> bool {
+        let before = self.refused.len();
+        self.refused.retain(|(refused, _)| refused != who);
+        self.refused.len() < before
+    }
+
+    /// Forgets those that must have left by now. Returns whether there were any.
+    pub fn forget_refused(&mut self, now: Instant) -> bool {
+        let before = self.refused.len();
+        self.refused.retain(|(_, since)| now < *since + REFUSED);
+        self.refused.len() < before
+    }
+
+    pub fn is_refused(&self, who: &Address) -> bool {
+        self.refused.iter().any(|(refused, _)| refused == who)
     }
 
     pub fn is_paired(&self, who: &Address) -> bool {
@@ -98,7 +129,7 @@ impl Door {
 
     pub fn judge(&self, who: &Address, now: Instant) -> Verdict {
         let made_room = self.sent_away.as_ref() == Some(who) && self.waits_for(now).is_some();
-        if made_room {
+        if made_room || self.is_refused(who) {
             Verdict::SendAway
         } else if self.is_paired(who) {
             Verdict::Welcome
@@ -114,7 +145,7 @@ impl Door {
     /// not even for the address of a paired phone, because anyone can use that address.
     pub fn takes_key(&self, who: &Address, will_be_kept: bool, now: Instant) -> bool {
         let made_room = self.sent_away.as_ref() == Some(who);
-        will_be_kept && self.is_open(now) && !made_room
+        will_be_kept && self.is_open(now) && !made_room && !self.is_refused(who)
     }
 }
 
@@ -204,6 +235,25 @@ mod tests {
         door.wait(None, now);
         assert!(!door.takes_key(&NEW, false, now), "it won't be paired");
         assert!(door.takes_key(&OLD, true, now), "it has forgotten us");
+    }
+
+    #[test]
+    fn a_refused_device_stays_out_until_it_has_left() {
+        let (mut door, now) = door();
+        door.wait(None, now);
+        // It uses the address of a paired phone.
+        door.refuse(OLD, now);
+        assert_eq!(door.judge(&OLD, now), SendAway);
+        assert!(!door.takes_key(&OLD, true, now));
+        assert_eq!(door.judge(&OTHER, now), Welcome);
+        assert!(!door.is_gone(&OTHER) && door.is_gone(&OLD));
+        assert_eq!(door.judge(&OLD, now), Welcome, "the real one is back");
+        // Nobody has said that it left.
+        door.refuse(OLD, now);
+        assert!(!door.forget_refused(now + REFUSED / 2));
+        assert_eq!(door.judge(&OLD, now), SendAway);
+        assert!(door.forget_refused(now + REFUSED) && !door.forget_refused(now + REFUSED));
+        assert_eq!(door.judge(&OLD, now), Welcome);
     }
 
     #[test]

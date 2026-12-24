@@ -46,6 +46,9 @@ pub const BT_KEYS_PATH: &str = "/lsync/encore/bt_keys";
 /// Size of one link key entry: bdaddr(6) + addr_type(1) + key_type(1) + val(16) + pin_len(1).
 const LINK_KEY_SIZE: usize = 25;
 
+/// The kernel takes messages of up to 1028 bytes, and all keys have to fit into one.
+const MOST_KEYS: usize = 40;
+
 /// Events parsed from the management socket.
 #[derive(Debug)]
 pub enum MgmtEvent {
@@ -121,7 +124,8 @@ impl MgmtSocket {
             warn!("Bluetooth mgmt: the list of paired devices can't be read: {e:#}");
         }
         let is_new = stored.as_ref().is_ok_and(Vec::is_empty);
-        let link_keys = stored.unwrap_or_default();
+        let mut link_keys = stored.unwrap_or_default();
+        link_keys.drain(..link_keys.len().saturating_sub(MOST_KEYS));
         info!(
             "Bluetooth mgmt: loaded {} stored link keys",
             link_keys.len()
@@ -351,9 +355,22 @@ impl MgmtSocket {
     }
 
     /// Cuts a device off that has made a key without being allowed to. The kernel took that key, in
-    /// place of the one that belongs to the address, so it gets all the right ones again.
+    /// place of the one that belongs to the address. Once the device has left, it needs
+    /// [the right ones](Self::restore_keys) again.
     pub async fn refuse_key(&self, addr: &[u8; 6]) {
-        self.disconnect(addr).await;
+        // This also ends the connection, and unlike DISCONNECT, works while another one is ending.
+        let mut params = [0u8; 8]; // address, type (BR/EDR), and whether to disconnect
+        params[..6].copy_from_slice(addr);
+        params[7] = 0x01;
+        if let Err(e) = self.send_cmd(MGMT_OP_UNPAIR_DEVICE, 0, &params).await {
+            warn!("Bluetooth mgmt: UNPAIR_DEVICE failed: {}", e);
+        }
+        self.restore_keys().await;
+    }
+
+    /// Gives the kernel all keys again. It throws the one of a refused device away when that has
+    /// left, by its address, which can be that of a paired phone.
+    pub async fn restore_keys(&self) {
         let keys = self.keys_for_kernel();
         if let Err(e) = self.send_cmd(MGMT_OP_LOAD_LINK_KEYS, 0, &keys).await {
             warn!("Bluetooth mgmt: LOAD_LINK_KEYS failed: {}", e);
@@ -412,6 +429,9 @@ impl MgmtSocket {
                 k.key_val = *key_val;
                 k.pin_len = *pin_len;
             } else {
+                if self.link_keys.len() >= MOST_KEYS {
+                    self.link_keys.remove(0); // the oldest
+                }
                 self.link_keys.push(LinkKey {
                     addr: *addr,
                     addr_type: *addr_type,
@@ -597,6 +617,12 @@ fn parse_mgmt_event(buf: &[u8]) -> MgmtEvent {
             opcode: u16::from_le_bytes([params[0], params[1]]),
             status: params[2],
             data: params[3..].to_vec(),
+        },
+        // A command that was refused. There is nothing else in it.
+        MGMT_EV_CMD_STATUS if params.len() >= 3 && params[2] != 0 => MgmtEvent::CmdComplete {
+            opcode: u16::from_le_bytes([params[0], params[1]]),
+            status: params[2],
+            data: Vec::new(),
         },
         MGMT_EV_DEVICE_CONNECTED if params.len() >= 11 => {
             let mut addr = [0u8; 6];

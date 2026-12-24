@@ -43,15 +43,15 @@ async fn eventually(what: &str, is_so: impl Fn() -> bool) {
 impl Speaker {
     fn new(name: &str) -> Speaker {
         Speaker::with(name, |c| {
-            c.voice.enabled = true;
-            c.voice.allowed_ip = "127.0.0.1".into();
+            c.voice_mut().enabled = true;
+            c.voice_mut().allowed_ip = "127.0.0.1".into();
         })
     }
 
     fn with(name: &str, configure: impl FnOnce(&mut EncoreConfigFile)) -> Speaker {
         let room = Room::new(&format!("voice-{name}"));
         let configure = |c: &mut EncoreConfigFile| {
-            c.voice.port = 0; // any that is free
+            c.voice_mut().port = 0; // any that is free
             configure(c);
         };
         room.file.0.change(configure).unwrap();
@@ -269,15 +269,15 @@ fn the_card_is_in_order() {
 async fn nothing_is_open_without_an_address() {
     for address in ["", "home.local", "0.0.0.0", "192.168.1.0/24"] {
         let speaker = Speaker::with("closed", |c| {
-            c.voice.enabled = true;
-            c.voice.allowed_ip = address.into();
+            c.voice_mut().enabled = true;
+            c.voice_mut().allowed_ip = address.into();
         });
         eventually("a hint", || speaker.shown() == "One more step").await;
         assert!(lock(&speaker.port).is_none(), "{address:?}");
         speaker.change("allowed_ip", SettingValue::Choice("127.0.0.1".into()));
         speaker.armed().await;
     }
-    let off = Speaker::with("off", |c| c.voice.allowed_ip = "127.0.0.1".into());
+    let off = Speaker::with("off", |c| c.voice_mut().allowed_ip = "127.0.0.1".into());
     sleep(Duration::from_millis(100)).await;
     assert!(lock(&off.port).is_none() && !off.microphone.is_needed());
     assert_eq!(off.shown(), "Voice assistant is off");
@@ -286,8 +286,8 @@ async fn nothing_is_open_without_an_address() {
 #[tokio::test]
 async fn others_get_no_answer() {
     let speaker = Speaker::with("others", |c| {
-        c.voice.enabled = true;
-        c.voice.allowed_ip = "192.0.2.1".into();
+        c.voice_mut().enabled = true;
+        c.voice_mut().allowed_ip = "192.0.2.1".into();
     });
     let mut client = speaker.connect().await;
     let describe = WyomingEvent::new("describe", json!({}));
@@ -347,12 +347,16 @@ async fn speech_only_leaves_while_the_ring_shows_it() {
     let mut client = speaker.armed().await;
     speaker.draws.store(false, Ordering::Relaxed);
     eventually("dark", || !speaker.ring.is_lit()).await;
-    speaker.speak(5_000);
+    speaker.speak(9_999);
     client.hears_nothing().await;
     speaker.draws.store(true, Ordering::Relaxed);
     eventually("lit", || speaker.ring.is_lit()).await;
     speaker.speak(5_000);
-    assert_eq!(client.hears().await, 5_000);
+    assert_eq!(
+        client.hears().await,
+        5_000,
+        "what was said in the dark is gone"
+    );
 }
 
 #[tokio::test]
@@ -364,11 +368,58 @@ async fn it_is_quiet_while_the_microphones_are_off() {
     eventually("off", || !speaker.microphone.is_needed()).await;
     speaker.shines(Light::Dark).await;
     assert_eq!(speaker.shown(), "The microphones are off");
+    speaker.speak(9_999);
     client.hears_nothing().await;
     speaker.muted.store(false, Ordering::Release);
     speaker.shines(Light::Armed).await;
     speaker.speak(5_000);
     assert_eq!(client.hears().await, 5_000);
+}
+
+#[test]
+fn what_waited_for_too_long_stays_here() {
+    let open = Arc::new(AtomicBool::new(true));
+    let speech = |open: &Arc<AtomicBool>| Speech {
+        bytes: vec![1],
+        open: open.clone(),
+    };
+    let (first, second) = (speech(&open), speech(&open));
+    assert_eq!(first.take(), Some(vec![1]));
+    open.store(false, Ordering::Release);
+    assert_eq!(second.take(), None);
+}
+
+#[tokio::test]
+async fn a_run_that_has_ended_in_secret_begins_anew() {
+    let speaker = Speaker::new("renewed");
+    let mut client = speaker.armed().await;
+    for _ in 0..2 {
+        client.is_asked_to_run("wake").await;
+        assert_eq!(speaker.light(), Light::Armed, "nobody notices");
+        client.send("detect", json!({})).await;
+    }
+    speaker.speak(5_000);
+    assert_eq!(client.hears().await, 5_000);
+    assert_eq!(client.hears().await, 5_000);
+    client.send("detection", json!({})).await;
+    speaker.shines(Light::Listening).await;
+    client.hears_nothing().await;
+    sleep(Duration::from_millis(1_500)).await;
+    client.hears_nothing().await; // not while somebody talks to it
+}
+
+#[tokio::test]
+async fn an_answer_that_breaks_off_isnt_waited_for() {
+    let speaker = Speaker::new("broken-off");
+    let _heard = play(&speaker.sound);
+    let mut client = speaker.armed().await;
+    let format = json!({ "rate": 16_000, "width": 2, "channels": 1 });
+    client.send("audio-start", format).await;
+    let some = WyomingEvent::with_payload("audio-chunk", json!({}), vec![9; 2_048]);
+    write_event(&mut client.write, &some).await.unwrap();
+    speaker.shines(Light::Speaking).await;
+    client.expect("played").await;
+    client.is_asked_to_run("wake").await;
 }
 
 #[tokio::test]
@@ -509,8 +560,8 @@ async fn settings_take_effect_at_once() {
 async fn interop_with_the_library_of_home_assistant() {
     let speaker = Speaker::with("interop", |c| {
         c.device.name = "Kitchen".into();
-        c.voice.enabled = true;
-        c.voice.allowed_ip = "127.0.0.1".into();
+        c.voice_mut().enabled = true;
+        c.voice_mut().allowed_ip = "127.0.0.1".into();
     });
     let _heard = play(&speaker.sound);
     eventually("open", || lock(&speaker.port).is_some()).await;
@@ -523,7 +574,7 @@ async fn interop_with_the_library_of_home_assistant() {
         }
     });
     let python = std::env::var("PYTHON").unwrap_or("python3".into());
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/voice/tests/wyoming.py");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/voice/tests/interop.py");
     let talk = tokio::process::Command::new(python)
         .args([script, &port.to_string()])
         .kill_on_drop(true)

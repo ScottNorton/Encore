@@ -7,26 +7,36 @@
 //!
 //! - A run can't be replaced while it goes on: the new one wouldn't get any sound. So the last one
 //!   is ended first, and gets a moment for that.
-//! - It doesn't say when a run has ended without an answer. The core stops waiting after a while.
+//! - It doesn't say when a run has ended without an answer, for example because somebody has changed
+//!   its settings. So the wait for the wake word begins anew once a minute, and the core stops waiting
+//!   for an answer after a while. Home Assistant could begin the next run itself, but then the button
+//!   couldn't start one any more.
 //! - There is no way to cancel what was already said, except to hang up. It then comes back within
 //!   a few seconds.
 
 pub mod protocol;
 
+use crate::plugin::lock;
 use crate::voice::{Assistant, Connection, Format, Line, News, Order};
 use anyhow::{bail, Context, Result};
 use protocol::{read_event, write_event, WyomingEvent};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tokio::io::BufReader;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::time::{interval, sleep, timeout};
 
 /// How long Home Assistant gets to end a run.
-const ENDING: Duration = Duration::from_millis(200);
+const ENDING: Duration = Duration::from_millis(400);
+/// How often to begin anew to wait for the wake word,
+const RENEW: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// but if possible not while somebody speaks.
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 3_000 });
+const LATEST: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
 /// Home Assistant asks every few seconds whether the speaker is still there. If that stops, it is
 /// gone itself.
 const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
@@ -104,10 +114,11 @@ impl Connection for Satellite {
         } = *self;
         let writer = writer.context("it hasn't said hello")?;
         let (answers, to_send) = mpsc::channel(8);
+        let run = Run::default();
         // Each goes on by itself, because half an event is worth nothing.
         tokio::select! {
-            end = read(reader, &name, line.news, answers) => end,
-            end = write(writer, line.orders, to_send) => end,
+            end = read(reader, &name, line.news, answers, &run) => end,
+            end = write(writer, line.orders, to_send, &run) => end,
         }
     }
 }
@@ -117,6 +128,7 @@ async fn read(
     name: &str,
     news: mpsc::Sender<News>,
     answers: mpsc::Sender<WyomingEvent>,
+    run: &Run,
 ) -> Result<()> {
     let mut timers = HashSet::new();
     let mut has_pinged = false;
@@ -134,6 +146,13 @@ async fn read(
         if let Some(answer) = answer(&event, name) {
             answers.send(answer).await?;
         } else if let Some(translated) = translate(event, &mut timers)? {
+            // From here on, the core says when to wait again.
+            if matches!(
+                translated,
+                News::Woken | News::Reply(_) | News::Ended | News::Failed { .. }
+            ) {
+                run.waits(false);
+            }
             news.send(translated).await?;
         }
     }
@@ -145,7 +164,6 @@ fn translate(event: WyomingEvent, timers: &mut HashSet<String>) -> Result<Option
     Ok(Some(match event.event_type.as_str() {
         "detect" => News::Armed,
         "detection" => News::Woken,
-        "transcribe" => News::Listening,
         "voice-stopped" | "transcript" => News::Understood,
         "audio-start" => News::Reply(Format::new(
             number("rate", 22_050),
@@ -158,6 +176,9 @@ fn translate(event: WyomingEvent, timers: &mut HashSet<String>) -> Result<Option
         "error" => {
             // Only the code, because the text could repeat what was said.
             let code = text("code").unwrap_or("no code");
+            if code == "duplicate_wake_up_detected" {
+                return Ok(Some(News::Ended)); // another speaker was faster
+            }
             News::Failed {
                 no_wake_word: matches!(code, "wake-engine-missing" | "wake-provider-missing"),
                 why: code.to_string(),
@@ -182,38 +203,75 @@ fn translate(event: WyomingEvent, timers: &mut HashSet<String>) -> Result<Option
     }))
 }
 
+/// What this side knows about the run that goes on over there.
+#[derive(Default)]
+struct Run {
+    /// Since when it waits for the wake word, as far as anybody knows here.
+    waits: Mutex<Option<Instant>>,
+}
+
+impl Run {
+    fn waits(&self, waits: bool) {
+        *lock(&self.waits) = waits.then(Instant::now);
+    }
+
+    fn waits_since(&self) -> Option<Instant> {
+        *lock(&self.waits)
+    }
+}
+
 async fn write(
     mut writer: OwnedWriteHalf,
     mut orders: mpsc::Receiver<Order>,
     mut answers: mpsc::Receiver<WyomingEvent>,
+    run: &Run,
 ) -> Result<()> {
     let sound = json!({ "rate": 16_000, "width": 2, "channels": 1 });
     let mut has_run = false;
+    let mut last_sound = Instant::now();
+    let mut look = interval(PAUSE / 2);
     loop {
         let order = tokio::select! {
             Some(answer) = answers.recv() => {
                 write_event(&mut writer, &answer).await?;
                 continue;
             }
-            order = orders.recv() => order,
+            order = orders.recv() => match order {
+                Some(order) => order,
+                None => return Ok(()),
+            },
+            _ = look.tick() => {
+                let Some(waited) = run.waits_since().map(|since| since.elapsed()) else {
+                    continue;
+                };
+                let is_quiet = last_sound.elapsed() >= PAUSE;
+                if waited < RENEW || !is_quiet && waited < LATEST {
+                    continue;
+                }
+                Order::Arm
+            }
         };
-        let Some(order) = order else { return Ok(()) };
         let event = match order {
             Order::Arm | Order::Listen => {
+                let arms = matches!(order, Order::Arm);
+                run.waits(false);
                 if has_run {
                     write_event(&mut writer, &WyomingEvent::new("audio-stop", json!({}))).await?;
                     sleep(ENDING).await;
                 }
                 has_run = true;
-                let start = if order == Order::Arm { "wake" } else { "asr" };
-                // The core asks again itself. Otherwise Home Assistant could begin a run that
-                // nobody here knows about.
-                let run =
+                let start = if arms { "wake" } else { "asr" };
+                let start =
                     json!({ "start_stage": start, "end_stage": "tts", "restart_on_end": false });
-                write_event(&mut writer, &WyomingEvent::new("run-pipeline", run)).await?;
+                write_event(&mut writer, &WyomingEvent::new("run-pipeline", start)).await?;
+                run.waits(arms);
                 WyomingEvent::new("audio-start", sound.clone())
             }
-            Order::Sound(bytes) => WyomingEvent::with_payload("audio-chunk", sound.clone(), bytes),
+            Order::Sound(speech) => {
+                let Some(bytes) = speech.take() else { continue };
+                last_sound = Instant::now();
+                WyomingEvent::with_payload("audio-chunk", sound.clone(), bytes)
+            }
             Order::StopListening => WyomingEvent::new("audio-stop", json!({})),
             Order::Heard => WyomingEvent::new("played", json!({})),
             Order::Cancel => bail!("somebody has interrupted it"),

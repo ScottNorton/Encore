@@ -23,9 +23,10 @@ pub struct EncoreConfigFile {
     pub bluetooth: BluetoothConfig,
     #[serde(default)]
     pub homeassistant: HomeAssistantConfig,
-    #[serde(default)]
-    pub voice: VoiceConfig,
-    /// What `voice` was called before. It is only read, see [`EncoreConfigFile::take_over`].
+    /// See [`EncoreConfigFile::voice`].
+    #[serde(default, rename = "voice", skip_serializing_if = "Option::is_none")]
+    pub voice_section: Option<VoiceConfig>,
+    /// What `voice` was called before. It is only read, see [`EncoreConfigFile::keep_voice`].
     #[serde(default, skip_serializing)]
     pub wyoming: Option<OldVoiceConfig>,
     #[serde(default)]
@@ -383,12 +384,11 @@ impl Default for VoiceConfig {
     }
 }
 
-/// `[wyoming]`, as it was up to 0.2.
+/// The section `[wyoming]`. It also had a port, but nothing ever used that.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct OldVoiceConfig {
     enabled: bool,
-    server_port: Option<u16>,
     allowed_ip: Option<String>,
 }
 
@@ -602,19 +602,36 @@ impl EncoreConfigFile {
         Ok(config)
     }
 
+    /// The voice assistant. The section is only there once somebody has set something.
+    pub fn voice(&self) -> &VoiceConfig {
+        static USUAL: std::sync::LazyLock<VoiceConfig> = std::sync::LazyLock::new(Default::default);
+        self.voice_section.as_ref().unwrap_or(&USUAL)
+    }
+
+    pub fn voice_mut(&mut self) -> &mut VoiceConfig {
+        self.voice_section.get_or_insert_default()
+    }
+
     /// Brings settings from an older version to where they are now. It only ever takes what was
     /// there: nothing is switched on by this.
     pub fn take_over(&mut self) {
-        let Some(old) = self.wyoming.take() else {
+        self.keep_voice(None);
+    }
+
+    /// The same for settings that somebody sends, who may have left out `voice`, or still calls it by
+    /// its old name. What isn't in there stays as it is in `stored`.
+    pub fn keep_voice(&mut self, stored: Option<&VoiceConfig>) {
+        let old = self.wyoming.take();
+        if self.voice_section.is_some() {
             return;
-        };
-        if self.voice == VoiceConfig::default() {
-            self.voice = VoiceConfig {
-                enabled: old.enabled,
-                allowed_ip: old.allowed_ip.unwrap_or_default(),
-                port: (old.server_port.filter(|port| *port > 0)).unwrap_or(VoiceConfig::PORT),
-                ..VoiceConfig::default()
-            };
+        }
+        self.voice_section = stored.cloned();
+        if let Some(old) = old {
+            let voice = self.voice_mut();
+            voice.enabled = old.enabled;
+            if let Some(address) = old.allowed_ip {
+                voice.allowed_ip = address;
+            }
         }
     }
 
@@ -742,7 +759,7 @@ mod tests {
 
         let text = "[homeassistant]\nmqtt_host = \"broker.example\"\n\n[voice]\nport = 10700\n";
         let config: EncoreConfigFile = toml::from_str(text).unwrap();
-        assert!(!config.homeassistant.enabled && !config.voice.enabled);
+        assert!(!config.homeassistant.enabled && !config.voice().enabled);
         assert_eq!(
             config.homeassistant.mqtt_host.as_deref(),
             Some("broker.example")
@@ -836,7 +853,7 @@ mod tests {
         assert_eq!(cfg.spotify.loudness(), "auto");
         assert!(cfg.bluetooth.enabled);
         assert!(!cfg.homeassistant.enabled);
-        assert!(!cfg.voice.enabled);
+        assert!(!cfg.voice().enabled);
         assert!(!cfg.vpn.enabled);
         assert_eq!(cfg.vpn.persistent_keepalive, 25);
         assert!(!cfg.sendspin.enabled);
@@ -919,13 +936,13 @@ mqtt_port = 1883
                 mqtt_password: Some("pass".into()),
                 speaker_id: Some("kitchen".into()),
             },
-            voice: VoiceConfig {
+            voice_section: Some(VoiceConfig {
                 enabled: true,
                 allowed_ip: "192.168.1.10".into(),
                 port: 10701,
                 only_speech: false,
                 classic_ring: true,
-            },
+            }),
             wyoming: None,
             network: NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
@@ -956,7 +973,7 @@ mqtt_port = 1883
             parsed.homeassistant.mqtt_host.as_deref(),
             Some("mqtt.local")
         );
-        assert_eq!(parsed.voice, original.voice);
+        assert_eq!(parsed.voice(), original.voice());
         assert_eq!(parsed.network.wifi_ssid.as_deref(), Some("MyWifi"));
     }
 
@@ -1329,24 +1346,45 @@ channels = "both"
             assert!(cfg.wyoming.is_none());
             // The next time it is saved, only the new section is left.
             assert!(!toml::to_string(&cfg).unwrap().contains("wyoming"));
-            cfg.voice
+            cfg.voice().clone()
         };
         let text =
-            "[wyoming]\nenabled = true\nallowed_ip = \"192.168.1.10\"\nserver_port = 10800\n";
+            "[wyoming]\nenabled = true\nallowed_ip = \"192.168.1.10\"\nserver_port = 10300\n";
         let voice = load(text);
         assert!(voice.enabled && voice.only_speech && !voice.classic_ring);
-        assert_eq!((&*voice.allowed_ip, voice.port), ("192.168.1.10", 10800));
+        // The old port was never used, so Home Assistant doesn't know it.
+        assert_eq!((&*voice.allowed_ip, voice.port), ("192.168.1.10", 10700));
 
-        // Nobody gets it switched on, and what was no address before still isn't.
+        // Nobody gets it switched on.
+        assert_eq!(load(""), VoiceConfig::default());
         assert_eq!(load("[wyoming]\n"), VoiceConfig::default());
         let text = "[wyoming]\nallowed_ip = \"192.168.1.10\"\nserver_host = \"ha.local\"\n";
         assert!(!load(text).enabled);
-        let voice = load("[wyoming]\nenabled = true\nserver_port = 0\n");
-        assert_eq!((&*voice.allowed_ip, voice.port), ("", VoiceConfig::PORT));
-
         // Whoever has both has already chosen.
-        let text = "[wyoming]\nenabled = true\n[voice]\nport = 10701\n";
-        assert!(!load(text).enabled);
+        assert!(!load("[wyoming]\nenabled = true\n[voice]\nenabled = false\n").enabled);
+        assert!(!load("[wyoming]\nenabled = true\n[voice]\n").enabled);
+    }
+
+    #[test]
+    fn who_leaves_out_voice_keeps_it_and_who_doesnt_can_switch_it_off() {
+        let stored = VoiceConfig {
+            enabled: true,
+            allowed_ip: "192.168.1.10".into(),
+            classic_ring: true,
+            ..Default::default()
+        };
+        let sent = |text: &str| {
+            let mut cfg: EncoreConfigFile = toml::from_str(text).unwrap();
+            cfg.keep_voice(Some(&stored));
+            cfg.voice().clone()
+        };
+        assert_eq!(sent(""), stored);
+        assert_eq!(sent("[voice]\nenabled = false\n"), VoiceConfig::default());
+        let off = VoiceConfig {
+            enabled: false,
+            ..stored.clone()
+        };
+        assert_eq!(sent("[wyoming]\nenabled = false\n"), off);
     }
 
     #[test]

@@ -26,6 +26,8 @@ const SPEAKING: Duration = Duration::from_secs(180);
 const RINGING: Duration = Duration::from_secs(60);
 /// How long to show that something went wrong. If it goes on like that, each time is longer.
 const FAILED: Duration = Duration::from_secs(2);
+/// How often to ask for a wake word if there was none.
+const RETRY: Duration = Duration::from_secs(60);
 const LONGEST_FAILED: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -55,10 +57,8 @@ pub enum Event {
     Gone,
     /// Home Assistant waits for the wake word now.
     Armed,
-    /// It has heard the wake word,
+    /// It has heard the wake word.
     Woken,
-    /// or it is ready for what somebody says.
-    Listening,
     /// It has heard enough.
     Understood,
     /// An answer or an announcement begins,
@@ -67,8 +67,10 @@ pub enum Event {
     Received {
         asks: bool,
     },
-    /// and has been played.
-    Played,
+    /// and has been played. `heard` if there was any sound in it.
+    Played {
+        heard: bool,
+    },
     /// It asks something and wants to hear the answer.
     Asks,
     /// It is done, without a word.
@@ -111,7 +113,9 @@ pub struct Talk {
     muted: bool,
     /// Home Assistant has a wake word.
     has_wake_word: bool,
-    /// It waits for it right now, whatever else goes on here.
+    /// It was asked to wait for it,
+    asked: bool,
+    /// and does so right now, whatever else goes on here.
     armed: bool,
     /// A timer is over, but something else comes first.
     rings: bool,
@@ -211,15 +215,18 @@ impl Talk {
             }
             _ if !self.connected => {}
 
+            // Only if it was asked to. Home Assistant can't open the microphones by itself.
             Event::Armed => {
-                self.armed = true;
-                if state == Arming {
-                    self.failures = 0;
-                    self.go(Armed, None);
+                if std::mem::take(&mut self.asked) {
+                    self.armed = true;
+                    self.has_wake_word = true;
+                    if matches!(state, Arming | Resting) {
+                        self.failures = 0;
+                        self.go(Armed, None);
+                    }
                 }
             }
-            // Only what was asked for. Home Assistant can't open the microphones by itself.
-            Event::Woken | Event::Listening if self.armed || state == Listening => {
+            Event::Woken if self.armed => {
                 self.armed = false;
                 if state == Dismissed {
                     return vec![];
@@ -231,9 +238,10 @@ impl Talk {
                 self.go(Listening, Some(at + LISTENING));
                 return silence.into_iter().collect();
             }
-            Event::Woken | Event::Listening => {}
+            Event::Woken => {}
             Event::Understood => {
                 if state == Listening {
+                    self.failures = 0;
                     self.go(Thinking, Some(at + THINKING));
                 }
             }
@@ -241,6 +249,7 @@ impl Talk {
                 self.armed = false;
                 self.asks = false;
                 self.received = false;
+                self.failures = 0;
                 if state != Dismissed {
                     self.rings |= state == Ringing;
                     self.go(Speaking, Some(at + SPEAKING));
@@ -255,8 +264,10 @@ impl Talk {
                     _ => {}
                 }
             }
-            Event::Played => {
+            Event::Played { heard } => {
                 if state == Speaking {
+                    // Without a question, there is nothing to answer.
+                    self.asks &= heard;
                     return self.heard(at);
                 }
             }
@@ -264,16 +275,19 @@ impl Talk {
             Event::Asks => self.asks |= state == Speaking,
             Event::Ended => {
                 self.armed = false;
+                self.asked = false;
                 if matches!(state, Arming | Armed | Listening | Thinking | Dismissed) {
                     return self.go_on(at);
                 }
             }
             Event::Failed { no_wake_word } => {
                 self.armed = false;
+                self.asked = false;
                 self.has_wake_word &= !no_wake_word;
                 match state {
-                    // Whatever comes afterwards tries again.
-                    Speaking | Ringing | Failed => {}
+                    // Whatever comes afterwards tries again. There is no more to come of an answer.
+                    Speaking => self.received = true,
+                    Ringing | Failed | Resting => {}
                     Dismissed => return self.go_on(at),
                     Arming | Armed if no_wake_word => return self.go_on(at),
                     _ => {
@@ -326,6 +340,12 @@ impl Talk {
                 vec![Do::StopListening]
             }
             State::Speaking | State::Ringing => self.stop_playing(at),
+            // There may be a wake word by now, for example because Home Assistant is still starting.
+            State::Resting => {
+                self.until = Some(at + RETRY);
+                self.asked = true;
+                vec![Do::Arm]
+            }
             _ => self.go_on(at),
         }
     }
@@ -364,6 +384,7 @@ impl Talk {
             return self.go_on(at);
         }
         self.armed = false;
+        self.asked = false;
         self.go(State::Listening, Some(at + LISTENING));
         vec![Do::Listen]
     }
@@ -381,9 +402,10 @@ impl Talk {
             self.go(State::Armed, None);
         } else if self.has_wake_word {
             self.go(State::Arming, Some(at + ARMING));
+            self.asked = true;
             return vec![Do::Arm];
         } else {
-            self.go(State::Resting, None);
+            self.go(State::Resting, Some(at + RETRY));
         }
         vec![]
     }
@@ -393,6 +415,8 @@ impl Talk {
 mod tests {
     use super::*;
     use Event::*;
+
+    const PLAYED: Event = Played { heard: true };
 
     /// A conversation, one second after the other.
     struct Test {
@@ -440,13 +464,12 @@ mod tests {
         let mut t = Test::armed();
         assert!(t.talk.is_open() && t.talk.light() == Light::Armed);
         t.on(Woken, State::Listening, &[]);
-        t.on(Listening, State::Listening, &[]);
         assert!(t.talk.is_open() && t.talk.wants_quiet());
         t.on(Understood, State::Thinking, &[]);
         assert!(!t.talk.is_open());
         t.on(Reply, State::Speaking, &[Do::Silence]);
         t.on(Received { asks: false }, State::Speaking, &[]);
-        t.on(Played, State::Arming, &[Do::TellHeard, Do::Arm]);
+        t.on(PLAYED, State::Arming, &[Do::TellHeard, Do::Arm]);
         t.on(Armed, State::Armed, &[]);
         assert!(!t.talk.wants_quiet());
     }
@@ -458,7 +481,7 @@ mod tests {
         t.on(Reply, State::Speaking, &[Do::Silence]);
         t.on(Received { asks: true }, State::Speaking, &[]);
         assert!(!t.talk.is_open(), "it would hear itself");
-        t.on(Played, State::Listening, &[Do::TellHeard, Do::Listen]);
+        t.on(PLAYED, State::Listening, &[Do::TellHeard, Do::Listen]);
         t.on(Understood, State::Thinking, &[]);
         t.on(Ended, State::Arming, &[Do::Arm]);
     }
@@ -467,22 +490,56 @@ mod tests {
     fn nobody_can_open_the_microphones_from_afar() {
         let mut t = Test::armed();
         t.on(Failed { no_wake_word: true }, State::Resting, &[]);
+        let asks = Received { asks: true };
         for event in [
-            Woken,
-            Listening,
-            Understood,
-            Armed,
-            Asks,
-            Received { asks: true },
+            Armed, Woken, Understood, Asks, asks, PLAYED, Armed, Woken, Ended,
         ] {
-            t.on(event, State::Resting, &[]);
-            assert!(!t.talk.is_open(), "{event:?}");
-            t.talk.armed = false;
+            t.talk.on(event, t.now);
+            assert_eq!(t.talk.state(), State::Resting, "{event:?}");
+            assert!(!t.talk.is_open() && !t.talk.needs_microphone(), "{event:?}");
         }
-        assert!(!t.talk.needs_microphone());
+        // A question that nobody could hear isn't one.
+        t.on(Reply, State::Speaking, &[Do::Silence]);
+        t.on(Received { asks: true }, State::Speaking, &[]);
+        t.on(Played { heard: false }, State::Resting, &[Do::TellHeard]);
         // The button does.
         t.on(Press, State::Listening, &[Do::Listen]);
         assert!(t.talk.is_open() && t.talk.needs_microphone());
+        // Nobody can go on listening forever either.
+        for _ in 0..19 {
+            t.on(Woken, State::Listening, &[]);
+        }
+        t.now += Duration::from_secs(1);
+        assert_eq!(t.talk.look(t.now), [Do::StopListening]);
+    }
+
+    #[test]
+    fn a_wake_word_may_come_later() {
+        let mut t = Test::armed();
+        let none = Failed { no_wake_word: true };
+        t.on(none, State::Resting, &[]);
+        t.after(RETRY, State::Resting, &[Do::Arm]);
+        t.on(none, State::Resting, &[]);
+        assert_eq!(t.talk.light(), Light::Dark, "that isn't worth a warning");
+        t.now += RETRY - Duration::from_secs(1);
+        assert_eq!(t.talk.look(t.now), [Do::Arm]);
+        t.on(Armed, State::Armed, &[]);
+        assert!(t.talk.has_wake_word() && t.talk.is_open());
+    }
+
+    #[test]
+    fn an_answer_can_break_off() {
+        let mut t = Test::armed();
+        t.on(Woken, State::Listening, &[]);
+        t.on(Reply, State::Speaking, &[Do::Silence]);
+        t.on(
+            Failed {
+                no_wake_word: false,
+            },
+            State::Speaking,
+            &[],
+        );
+        t.on(PLAYED, State::Arming, &[Do::TellHeard, Do::Arm]);
     }
 
     #[test]
@@ -533,7 +590,7 @@ mod tests {
         t.on(Reply, State::Speaking, &[Do::Silence]);
         t.on(Timer(true), State::Speaking, &[]);
         t.on(Received { asks: false }, State::Speaking, &[]);
-        t.on(Played, State::Ringing, &[Do::TellHeard]);
+        t.on(PLAYED, State::Ringing, &[Do::TellHeard]);
         t.after(RINGING, State::Arming, &[Do::Silence, Do::Arm]);
         t.on(Armed, State::Armed, &[]);
 
@@ -541,7 +598,7 @@ mod tests {
         t.on(Reply, State::Speaking, &[Do::Silence]);
         t.on(Timer(false), State::Speaking, &[]);
         t.on(Received { asks: false }, State::Speaking, &[]);
-        t.on(Played, State::Arming, &[Do::TellHeard, Do::Arm]);
+        t.on(PLAYED, State::Arming, &[Do::TellHeard, Do::Arm]);
     }
 
     #[test]
@@ -575,7 +632,7 @@ mod tests {
         t.after(FAILED, State::Armed, &[]);
         t.on(Reply, State::Speaking, &[Do::Silence]);
         t.on(Received { asks: true }, State::Speaking, &[]);
-        t.on(Played, State::Arming, &[Do::TellHeard, Do::Arm]);
+        t.on(PLAYED, State::Arming, &[Do::TellHeard, Do::Arm]);
         t.on(Armed, State::Armed, &[]);
         t.on(Muted(false), State::Armed, &[]);
         t.on(Press, State::Listening, &[Do::Listen]);
@@ -614,11 +671,10 @@ mod tests {
         let events = [
             Armed,
             Woken,
-            Listening,
             Understood,
             Reply,
             asks,
-            Played,
+            PLAYED,
             Asks,
             Ended,
             failed,

@@ -75,7 +75,7 @@ it isn't recorded here what has been since then.
   missing, `led.rs` draws the same red. It is dimmed to 35 %, because the LEDs seem to warm
   up the touch sensor over time.
 - **4** Voice/HA error plays `L_108_c_error` instead of blanking the ring
-  (`voice/ring.rs`).
+  (`wyoming/mod.rs`).
 - **5 / 9** Per-slot Q16 mixer gain with a click-free ramp; `tts_duck_percent` now
   actually ducks music under the voice/TTS source (`audio/mixer.rs`,
   `audio/subsystem.rs`). Spotify pauses instead, because its music must not be mixed.
@@ -171,7 +171,7 @@ The playback engine is correct: `AnimationCache` (`led.rs:59`) loads every `.bin
 from `/usr/share/lights` at startup, so all stock animations are resident. (The device assets
 this sweep used have 28. Harman's last firmware only has [eight](mcu-reference.md#animation-files).) But only
 **three** are ever triggered: `L_101_c_listening`, `L_104_c_thinking`,
-`L_105_c_cortanaspeaking` (from `voice/ring.rs`). The rest are cached and never requested. The stock
+`L_105_c_cortanaspeaking` (from `wyoming/mod.rs`). The rest are cached and never requested. The stock
 `audio-ui` drives a single state-to-animation map of ~20 UI states
 (`audio-ui.c:2018-2325`), each of which also rebinds the physical buttons. Encore has no
 equivalent state machine and routes each button to one fixed action regardless of
@@ -188,7 +188,7 @@ it covers both the button and the dashboard. Trivial.
 
 **Finding 4: voice/HA error blanks the ring.** Stock maps `voice:error` and
 `agent:error` to `L_108_c_error` (`audio-ui.c:2067,2229`). Encore's only equivalent
-trigger (an error of the voice assistant, `voice/ring.rs`) sends
+trigger (the Wyoming `error` arm, `wyoming/mod.rs:539`) sends
 `LedCmd::Animate(Off)`, blanking the ring instead of showing failure feedback. Swap the
 `Off` for `PlayBin{"L_108_c_error", repeat:false}`. Trivial. (`L_106_c_success` and
 `L_113_c_unabletoreachinternet` are likewise cached-but-unused, but no Encore state maps
@@ -239,7 +239,7 @@ it, but **no code in `encore-firmware/src` ever reads it** (grep returns zero fi
 hits). Stock implements exactly this: it ducks music while voice/notifications play and
 restores on `EvNotificationDone` (`audio-ui.c:90864`). Today setting the value does
 nothing. Moderate, and it depends on finding 9: once a slot gain exists, drop the music
-slots to `(100 - tts_duck_percent)%` while the assistant listens, thinks or speaks.
+slots to `(100 - tts_duck_percent)%` while the Wyoming/voice slot is active.
 
 **Finding 10: no UI earcons.** Stock plays short confirmation sounds on hardware events
 through a dedicated `system` ALSA mixer pin: BT pairing/connected, mic on/off, wifi

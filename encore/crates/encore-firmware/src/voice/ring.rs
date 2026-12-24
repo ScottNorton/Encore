@@ -55,8 +55,9 @@ pub struct Look {
     pub classic: bool,
 }
 
-/// The ring draws 30 times a second. If it hasn't for this long, nobody knows what it shows.
-const FRESH: Duration = Duration::from_millis(500);
+/// Harman's animations are handed over in pieces, up to 528 ms apart. If the ring hasn't drawn for
+/// longer than that, nobody knows what it shows.
+const FRESH: Duration = Duration::from_millis(700);
 
 /// Shared by the assistant, which says what to show, and the ring, which says what it shows.
 #[derive(Clone, Default)]
@@ -94,7 +95,8 @@ impl Ring {
         let inner = lock(&self.0);
         let shown = inner.shown.filter(|(_, at)| at.elapsed() < FRESH);
         let tells = |light| matches!(light, Light::Armed | Light::Listening);
-        shown.is_some_and(|(light, _)| tells(light) && light == inner.look.light)
+        // From one to the other, people see all the time that somebody listens.
+        tells(inner.look.light) && shown.is_some_and(|(light, _)| tells(light))
     }
 }
 
@@ -117,7 +119,10 @@ mod tests {
         ring.drawn(Light::Armed);
         assert!(ring.is_lit());
         show(Light::Listening);
-        assert!(!ring.is_lit(), "the ring still shows the last one");
+        assert!(ring.is_lit(), "it goes on");
+        show(Light::Thinking);
+        assert!(!ring.is_lit());
+        show(Light::Listening);
         ring.drawn(Light::Listening);
         assert!(ring.is_lit());
         std::thread::sleep(FRESH + Duration::from_millis(50));

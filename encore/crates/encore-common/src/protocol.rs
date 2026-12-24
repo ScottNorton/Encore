@@ -868,7 +868,7 @@ impl EncoreConfig {
                 // Config-file-only: no dashboard field, so keep it.
                 speaker_id: existing.homeassistant.speaker_id.clone(),
             },
-            voice: existing.voice.clone(),
+            voice_section: existing.voice_section.clone(),
             wyoming: None,
             network: NetworkConfig {
                 // Preserve existing WiFi credentials if the config panel sends None.
@@ -1470,10 +1470,10 @@ mod tests {
                 mqtt_password: Some("pass".into()),
                 speaker_id: None,
             },
-            voice: crate::config::VoiceConfig {
+            voice_section: Some(crate::config::VoiceConfig {
                 enabled: true,
                 ..Default::default()
-            },
+            }),
             wyoming: None,
             network: crate::config::NetworkConfig {
                 wifi_ssid: Some("MyWifi".into()),
@@ -1501,7 +1501,7 @@ mod tests {
         assert!(back.spotify.enabled);
         assert_eq!(back.homeassistant.mqtt_host.as_deref(), Some("mqtt.local"));
         // Not on that page, so it stays as it is.
-        assert_eq!(proto.to_file_merge(&file_cfg).voice, file_cfg.voice);
+        assert_eq!(proto.to_file_merge(&file_cfg).voice(), file_cfg.voice());
         assert_eq!(back.group.peers, vec!["192.168.1.50", "192.168.1.51"]);
     }
 

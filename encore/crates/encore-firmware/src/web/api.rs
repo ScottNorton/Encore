@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use encore_common::config::{EncoreConfigFile, VoiceConfig};
+use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
 use encore_common::service::Change;
 use serde_json::{json, Value};
@@ -138,10 +138,7 @@ pub async fn config_save_handler(
     let host_names = config.network.allowed_hosts.clone();
     let saved = state.services.settings.replace(|existing| {
         // Leaving it out keeps it, as for the secrets below.
-        config.take_over();
-        if config.voice == VoiceConfig::default() {
-            config.voice = existing.voice.clone();
-        }
+        config.keep_voice(existing.voice_section.as_ref());
         keep_existing_secret(
             &mut config.network.wifi_password,
             &existing.network.wifi_password,

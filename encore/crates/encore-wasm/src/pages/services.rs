@@ -63,7 +63,12 @@ pub fn update() {
             draw(&music, play);
             draw(&assistants, talk);
             for service in list {
-                let status = services::status(s.services.playing(&service.id));
+                let playing = s.services.playing(&service.id);
+                let mut status = services::status(playing);
+                // It isn't on the Stage, so this is the only place that says what to do next.
+                if service.is_assistant && !playing.prompt.text.is_empty() {
+                    status = format!("{status}. {}", playing.prompt.text);
+                }
                 dom::set_text_of(&format!("service-status-{}", service.id), &status);
             }
         }
@@ -328,7 +333,10 @@ fn send(service: &str, key: &str, value: Value) {
         let is_power = key == Change::POWER;
         if !change(&service, Change { key, value }).await {
             // Draw it as it was, because a choice already shows the new value.
-            DRAWN.take();
+            DRAWN.with_borrow_mut(|drawn| {
+                let all = drawn.values_mut().flatten();
+                all.filter(|s| s.id == service).for_each(|s| s.name.clear());
+            });
             update();
         } else if !is_power {
             toast::success("Saved.");

@@ -35,7 +35,7 @@ use crate::plugin::{lock, Plug, Plugin, Stop};
 use crate::tickets::{Ticket, Tickets};
 use anyhow::{Context, Result};
 use encore_common::config::{parse_client_ip, EncoreConfigFile, VoiceConfig};
-use encore_common::service::{tidy, Playing, Press as Button, Prompt};
+use encore_common::service::{tidy, Playing, Prompt};
 pub use reply::Format;
 use reply::Reply;
 use ring::{Look, Ring};
@@ -57,7 +57,6 @@ pub enum News {
     /// It waits for the wake word now.
     Armed,
     Woken,
-    Listening,
     /// It has heard enough.
     Understood,
     /// An answer or an announcement begins. Its sound follows.
@@ -79,20 +78,34 @@ pub enum News {
 }
 
 /// What Home Assistant should do or know.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Order {
     /// Wait for the wake word.
     Arm,
     /// Listen right away.
     Listen,
-    /// From the microphones, mono with 16 bits at 16 kHz.
-    Sound(Vec<u8>),
+    Sound(Speech),
     /// Nobody has anything more to say.
     StopListening,
     /// Forget about it.
     Cancel,
     /// The answer isn't playing any more.
     Heard,
+}
+
+/// From the microphones, mono with 16 bits at 16 kHz.
+#[derive(Debug, Clone)]
+pub struct Speech {
+    bytes: Vec<u8>,
+    open: Arc<AtomicBool>,
+}
+
+impl Speech {
+    /// `None` if it has waited for so long that nobody listens any more. Take it right before it goes
+    /// out: by then, the ring may be dark.
+    pub fn take(self) -> Option<Vec<u8>> {
+        self.open.load(Ordering::Acquire).then_some(self.bytes)
+    }
 }
 
 /// The core, as a connection sees it. The connection ends when one side is dropped.
@@ -130,6 +143,8 @@ const HERE: Ipv4Addr = if cfg!(test) {
 const TICK: Duration = Duration::from_millis(20);
 /// How much sound goes out at once, in bytes: 40 ms.
 const PIECE: usize = 16_000 * 2 * 40 / 1000;
+/// If an answer stops coming for this long, there is no more.
+const BROKEN_OFF: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Home Assistant decides how much there is to tell.
 static LOG: Quota = Quota::of("Voice", 60);
 
@@ -143,8 +158,8 @@ pub static CARD: Card = Card {
     never_spoken: false,
     shared_in_group: false,
     power: Power {
-        get: |c| c.voice.enabled,
-        set: |c, on| c.voice.enabled = on,
+        get: |c| c.voice().enabled,
+        set: |c, on| c.voice_mut().enabled = on,
         at_once: true,
     },
     fields: &[
@@ -153,8 +168,8 @@ pub static CARD: Card = Card {
             name: "Address of Home Assistant",
             hint: "Such as 192.168.1.10. Only this address can connect, and it hears what is said near this speaker.",
             kind: Kind::Address {
-                get: |c| &c.voice.allowed_ip,
-                set: |c, address| c.voice.allowed_ip = address,
+                get: |c| &c.voice().allowed_ip,
+                set: |c, address| c.voice_mut().allowed_ip = address,
             },
         },
         Field {
@@ -162,8 +177,8 @@ pub static CARD: Card = Card {
             name: "Only send speech",
             hint: "While Home Assistant waits for the wake word, it only gets sound when somebody speaks, whatever they say. Switched off, it gets everything all the time.",
             kind: Kind::Switch {
-                get: |c| c.voice.only_speech,
-                set: |c, on| c.voice.only_speech = on,
+                get: |c| c.voice().only_speech,
+                set: |c, on| c.voice_mut().only_speech = on,
             },
         },
         Field {
@@ -172,8 +187,8 @@ pub static CARD: Card = Card {
             hint: "What it looks like while you talk. One dim light means that Home Assistant waits for the wake word.",
             kind: Kind::Choice {
                 options: &[("stock", "Harman's"), ("classic", "Classic")],
-                get: |c| if c.voice.classic_ring { "classic" } else { "stock" },
-                set: |c, ring| c.voice.classic_ring = ring == "classic",
+                get: |c| if c.voice().classic_ring { "classic" } else { "stock" },
+                set: |c, ring| c.voice_mut().classic_ring = ring == "classic",
             },
         },
     ],
@@ -192,7 +207,7 @@ impl Settings {
         tidy(&mut name, 63); // more doesn't fit into an announcement
         Settings {
             name,
-            config: config.voice.clone(),
+            config: config.voice().clone(),
         }
     }
 
@@ -294,9 +309,9 @@ impl Plugin for Voice {
             let (name, allowed, port) = settings.door();
             let Some(allowed) = allowed else {
                 // Nothing is open, whatever stands there instead.
-                let text = "Enter the address of your Home Assistant in the settings. Until then, nothing can connect.";
-                let button = ("Open the settings", Button::OpenPage);
-                self.show(Prompt::new("One more step", text, &[button]));
+                let text =
+                    "Enter the address of your Home Assistant. Until then, nothing can connect.";
+                self.show(Prompt::new("One more step", text, &[]));
                 tokio::select! {
                     () = stop.wait() => return Ok(()),
                     _ = self.settings.changed() => continue,
@@ -383,9 +398,13 @@ struct Core<'a> {
     /// The microphones are on for as long as this is there.
     listening: Option<Listening>,
     speech: LocalVad,
-    /// Sound that is about to go out.
+    /// Sound that is about to go out,
     piece: Vec<u8>,
+    /// and whether it still may. What goes out next gets a new one of these.
+    open: Option<Arc<AtomicBool>>,
     reply: Option<Reply>,
+    /// When the last sound of it came.
+    last_sound: Instant,
     told: Option<Told>,
     prompt: String,
 }
@@ -401,7 +420,9 @@ impl Core<'_> {
             listening: None,
             speech: LocalVad::new(),
             piece: Vec::with_capacity(PIECE * 2),
+            open: None,
             reply: None,
+            last_sound: Instant::now(),
             told: None,
             prompt: String::new(),
         }
@@ -506,12 +527,14 @@ impl Core<'_> {
         let event = match news {
             None => return self.hang_up(),
             Some(News::Sound(bytes)) => {
+                self.last_sound = Instant::now();
                 if let Some(reply) = &mut self.reply {
                     reply.add(&bytes);
                 }
                 return;
             }
             Some(News::Reply(format)) => {
+                self.last_sound = Instant::now();
                 self.happens(Event::Reply);
                 if self.talk.state() == State::Speaking {
                     self.reply = Some(Reply::new(format));
@@ -530,11 +553,13 @@ impl Core<'_> {
                     tidy(&mut why, 60);
                     warn!("Voice: Home Assistant has a problem: {why}");
                 }
+                if let Some(reply) = &mut self.reply {
+                    reply.complete();
+                }
                 Event::Failed { no_wake_word }
             }
             Some(News::Armed) => Event::Armed,
             Some(News::Woken) => Event::Woken,
-            Some(News::Listening) => Event::Listening,
             Some(News::Understood) => Event::Understood,
             Some(News::Asks) => Event::Asks,
             Some(News::Ended) => Event::Ended,
@@ -566,8 +591,6 @@ impl Core<'_> {
     }
 
     fn tell(&mut self, order: Order) {
-        // What still waits belongs to something that is over.
-        self.piece.clear();
         let full = |call: &Call| call.orders.try_send(order).is_err();
         if self.call.as_ref().is_some_and(full) {
             self.hang_up(); // it has stopped reading
@@ -578,6 +601,11 @@ impl Core<'_> {
     fn look(&mut self) {
         let steps = self.talk.look(self.opened.elapsed());
         self.carry_out(steps);
+        let answers = matches!(self.talk.state(), State::Speaking | State::Dismissed);
+        if answers && self.last_sound.elapsed() > BROKEN_OFF {
+            self.last_sound = Instant::now();
+            self.take_note(Some(News::Received { asks: false }));
+        }
         let sound = &self.me.plug.sound;
         match self.talk.state() {
             State::Speaking => {
@@ -586,7 +614,8 @@ impl Core<'_> {
                     self.me.parts.ring.set_level(level);
                 }
                 if reply.is_over(sound) {
-                    self.happens(Event::Played);
+                    let heard = reply.had_sound();
+                    self.happens(Event::Played { heard });
                 }
             }
             State::Ringing if sound.available() < MIXER_RATE as usize / 10 => {
@@ -598,10 +627,13 @@ impl Core<'_> {
 
     /// The only way out for what the microphones hear.
     fn hear(&mut self, Heard { far, .. }: Heard) {
-        // The ring takes a moment, so nothing gets lost until then.
         if !self.talk.is_open() || !self.me.parts.ring.is_lit() {
-            return self.speech.keep(far);
+            return self.close();
         }
+        let open = self
+            .open
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
+        let open = open.clone();
         let waits = self.talk.state() == State::Armed;
         let pieces = if waits && self.settings.config.only_speech {
             self.speech.process(far)
@@ -615,8 +647,18 @@ impl Core<'_> {
             let piece = std::mem::replace(&mut self.piece, Vec::with_capacity(PIECE * 2));
             if let Some(call) = &self.call {
                 // If it can't keep up, some is missing. The connection sees to it if it is stuck.
-                let _ = call.orders.try_send(Order::Sound(piece));
+                let speech = Speech { bytes: piece, open };
+                let _ = call.orders.try_send(Order::Sound(speech));
             }
+        }
+    }
+
+    /// Whatever hasn't gone out yet stays here for good.
+    fn close(&mut self) {
+        if let Some(open) = self.open.take() {
+            open.store(false, Ordering::Release);
+            self.piece.clear();
+            self.speech.reset();
         }
     }
 
@@ -626,8 +668,10 @@ impl Core<'_> {
         if muted != self.talk.is_muted() {
             self.happens(Event::Muted(muted));
         }
+        if !self.talk.is_open() {
+            self.close();
+        }
         if self.talk.needs_microphone() != self.listening.is_some() {
-            self.speech.reset(); // nothing from before may go out
             self.listening = match self.listening.take() {
                 Some(_) => None,
                 None => Some(self.me.parts.microphone.listen(Purpose::Voice)),
@@ -690,6 +734,7 @@ impl Core<'_> {
 impl Drop for Core<'_> {
     /// Also after an error, or if it is stopped halfway.
     fn drop(&mut self) {
+        self.close();
         self.me.parts.ring.show(Look::default());
         self.me.parts.touches.busy.store(false, Ordering::Release);
         self.me.plug.sound.set_duck_requested(false);

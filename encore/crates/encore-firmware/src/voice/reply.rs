@@ -58,6 +58,7 @@ pub struct Reply {
     format: Format,
     waiting: VecDeque<u8>,
     complete: bool,
+    had_sound: bool,
     /// The end has been filled up, because the mixer only takes whole periods.
     padded: bool,
     resampler: AdaptiveResampler,
@@ -69,6 +70,7 @@ impl Reply {
             format,
             waiting: VecDeque::new(),
             complete: false,
+            had_sound: false,
             padded: false,
             resampler: AdaptiveResampler::new(format.rate, MIXER_RATE),
         }
@@ -78,11 +80,16 @@ impl Reply {
     pub fn add(&mut self, bytes: &[u8]) {
         let room = self.format.bytes_in(LONGEST_MS) - self.waiting.len();
         self.waiting.extend(&bytes[..bytes.len().min(room)]);
+        self.had_sound |= !bytes.is_empty();
     }
 
     /// There is no more to come.
     pub fn complete(&mut self) {
         self.complete = true;
+    }
+
+    pub fn had_sound(&self) -> bool {
+        self.had_sound
     }
 
     /// Whether all of it has arrived and been played.

@@ -312,8 +312,9 @@ Home Assistant changes currently require a reboot.
 
 ### `[voice]`
 
-The [voice assistant](voice-assistant.md). Up to 0.2, this section was called `[wyoming]`. Encore still
-reads that one, and writes this one the next time it saves something.
+The [voice assistant](voice-assistant.md). This section used to be called `[wyoming]`. Encore
+still reads that one, and writes this one the next time it saves something. An older version of Encore
+doesn't know the new one, so if you go back, set up voice there again.
 
 | Field          | Type   | Default | Description |
 |----------------|--------|---------|-------------|

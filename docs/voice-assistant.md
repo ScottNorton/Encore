@@ -15,7 +15,7 @@ The speaker can't find the wake word itself, so the sound has to go to your Home
 
 - **It is off** until you switch it on and enter the address of your Home Assistant. Without a valid
   address, nothing can connect.
-- **You can see it.** One dim blue light stays on for as long as Home Assistant waits for the wake
+- **You can see it.** One dim blue light in the middle stays on for as long as Home Assistant waits for the wake
   word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
   that light isn't on, no sound leaves the speaker.
 - **The mute button on the back** switches the microphones off, whatever Home Assistant wants. The
@@ -70,15 +70,13 @@ You can choose between two looks:
 - **Classic.** Blue lights that breathe while it listens, circle while it thinks, and follow the
   voice while it speaks. The Lights page shows them.
 
-However dark you have set the ring, this never gets completely dark.
-
 ## If Something Doesn't Work
 
 | What you see | What to do |
 |---|---|
 | **One more step** | The address of your Home Assistant is missing, or it isn't one. |
 | **Waiting for Home Assistant** | Look in the [log](troubleshooting.md). If it says that only another address may connect, that is the one Home Assistant really has. |
-| **Ready**, but no wake word | Home Assistant has none set up for this assistant. |
+| **Ready**, but no wake word | Home Assistant has none set up for this assistant. Once it has one, it takes up to a minute. |
 | **The ring flashes for a moment** | Something went wrong, or the microphones are off. The log has Home Assistant's code for it, such as `stt-no-text-recognized`: it didn't understand anything. |
 | **It keeps thinking for a minute** | Home Assistant had nothing to say, and doesn't tell the speaker. Touch the top to go on at once. |
 

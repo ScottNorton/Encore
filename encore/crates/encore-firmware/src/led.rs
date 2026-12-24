@@ -159,6 +159,15 @@ struct BinPlayer {
     is_first_batch: bool,
 }
 
+/// What happened in one frame of a .bin animation.
+#[derive(PartialEq)]
+enum Played {
+    Nothing,
+    Some,
+    /// It is over.
+    All,
+}
+
 impl BinPlayer {
     fn new(frames: &[[u8; LED_FRAME_SIZE]], repeat: bool) -> Self {
         Self {
@@ -169,25 +178,25 @@ impl BinPlayer {
         }
     }
 
-    /// Hands the next few frames to the MCU, which plays them by itself. Returns whether that was
-    /// all. Call it in every frame: it only acts every 8 of them (264 ms, stock takes ~280 ms).
-    fn play(&mut self, mcu: &mut Mcu, frame_num: u32) -> Result<bool> {
+    /// Hands the next few frames to the MCU, which plays them by itself. Call it in every frame: it
+    /// only acts every 8 of them (264 ms, stock takes ~280 ms).
+    fn play(&mut self, mcu: &mut Mcu, frame_num: u32) -> Result<Played> {
         if !frame_num.is_multiple_of(8) {
-            return Ok(false);
+            return Ok(Played::Nothing);
         }
         if self.position >= self.frames.len() {
             if !self.repeat {
-                return Ok(true);
+                return Ok(Played::All);
             }
             self.position = 0;
             self.is_first_batch = true;
-            return Ok(false);
+            return Ok(Played::Nothing);
         }
         let end = self.frames.len().min(self.position + 10);
         mcu.set_led_frames(&self.frames[self.position..end], self.is_first_batch)?;
         self.is_first_batch = false;
         self.position = end;
-        Ok(false)
+        Ok(Played::Some)
     }
 }
 
@@ -200,9 +209,6 @@ struct VoiceLayer {
     frame_num: u32,
 }
 
-/// People have to see that somebody listens, however dark they like the ring.
-const DIMMEST: u8 = 20;
-
 impl VoiceLayer {
     fn new(look: Look, cache: &AnimationCache) -> Self {
         let file = look.light.stock().filter(|_| !look.classic);
@@ -214,31 +220,31 @@ impl VoiceLayer {
         }
     }
 
-    fn draw(&mut self, mcu: &mut Mcu, level: u8, brightness: u8, is_first: bool) -> Result<()> {
+    /// Returns whether anything was drawn.
+    fn draw(&mut self, mcu: &mut Mcu, level: u8, brightness: u8, is_first: bool) -> Result<bool> {
         let frame_num = self.frame_num;
         self.frame_num = frame_num.wrapping_add(1);
         if let Some(stock) = &mut self.stock {
-            stock.play(mcu, frame_num)?;
-            return Ok(());
+            return Ok(stock.play(mcu, frame_num)? == Played::Some);
         }
-        let brightness = brightness.max(DIMMEST);
         let frame = match self.look.light.classic(level) {
             Some(animation) => render_frame(&animation, frame_num, brightness),
-            None => render_armed(brightness),
+            None => {
+                let mut frame = [0; LED_FRAME_SIZE];
+                show_armed(&mut frame);
+                frame
+            }
         };
-        mcu.set_led_frames(&[frame], is_first)
+        mcu.set_led_frames(&[frame], is_first)?;
+        Ok(true)
     }
 }
 
-/// One light that stays on for as long as Home Assistant waits for the wake word. It is well below
-/// what warms up the touch sensor, see [`PERSISTENT_BIN_THERMAL_SCALE`].
-fn render_armed(brightness: u8) -> [u8; LED_FRAME_SIZE] {
-    let mut frame = [0u8; LED_FRAME_SIZE];
-    let scale = 0.25 * f32::from(brightness) / 100.0;
-    for (led, color) in frame.iter_mut().zip([0, 160, 255]) {
-        *led = scale_byte(color, scale);
-    }
-    frame
+/// The light in the middle, which stays on for as long as Home Assistant waits for the wake word. The
+/// volume doesn't cover it. It is well below what warms up the touch sensor, see
+/// [`PERSISTENT_BIN_THERMAL_SCALE`].
+fn show_armed(frame: &mut [u8; LED_FRAME_SIZE]) {
+    frame[12 * 3..].copy_from_slice(&[0, 40, 64]);
 }
 
 /// LED controller that runs animations on the 13-LED ring.
@@ -454,8 +460,6 @@ impl Subsystem for LedSubsystem {
                             player.is_first_batch = true;
                             player.position = 0;
                         }
-                        let shown = look.light.classic(level);
-                        self.broadcast_led(shown.as_ref().unwrap_or(&animation));
                     }
 
                     // Volume arc overlay — smooth 30 fps glide, sub-LED fade, and 330 ms fade-out
@@ -464,7 +468,10 @@ impl Subsystem for LedSubsystem {
                         let target = self.volume as f32;
                         display_volume = next_volume_light(display_volume, target, turned_by_hand);
                         let fade = (vol_arc_countdown as f32 / 10.0).min(1.0);
-                        let frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
+                        let mut frame = render_volume_arc_smooth(display_volume, self.brightness, fade);
+                        if matches!(look.light, Light::Armed | Light::Listening) {
+                            show_armed(&mut frame);
+                        }
                         if let Ok(mut mcu) = self.mcu.lock() {
                             match mcu.set_led_frames(&[frame], is_first_frame) {
                                 Ok(_) => self.voice.drawn(look.light),
@@ -479,7 +486,8 @@ impl Subsystem for LedSubsystem {
                     } else if look.light != Light::Dark {
                         if let Ok(mut mcu) = self.mcu.lock() {
                             match voice.draw(&mut mcu, level, self.brightness, is_first_frame) {
-                                Ok(()) => self.voice.drawn(look.light),
+                                Ok(true) => self.voice.drawn(look.light),
+                                Ok(false) => {}
                                 Err(e) => debug!("LED: I2C write failed: {}", e),
                             }
                             is_first_frame = false;
@@ -489,7 +497,7 @@ impl Subsystem for LedSubsystem {
                         let mut bin_done = false;
                         if let Some(ref mut player) = bin_playback {
                             if let Ok(mut mcu) = self.mcu.lock() {
-                                bin_done = player.play(&mut mcu, frame_num).unwrap_or(false);
+                                bin_done = matches!(player.play(&mut mcu, frame_num), Ok(Played::All));
                             }
                         }
                         if bin_done {
@@ -1010,6 +1018,15 @@ fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volume_never_hides_that_somebody_listens() {
+        for level in [0.0, 50.0, 100.0] {
+            let mut frame = render_volume_arc_smooth(level, 100, 0.0);
+            show_armed(&mut frame);
+            assert_eq!(frame[36..], [0, 40, 64]);
+        }
+    }
 
     // ---- scale_byte ----
 

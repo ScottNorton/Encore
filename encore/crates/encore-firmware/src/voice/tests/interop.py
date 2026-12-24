@@ -86,6 +86,11 @@ async def main(port):
         await expect(client, Played)
         await run(client, PipelineStage.WAKE)
 
+        # Somebody changes the settings of the assistant, so the run ends without a word. The speaker
+        # begins a new one by itself.
+        await client.write_event(Detect().event())
+        await run(client, PipelineStage.WAKE)
+
         # An announcement while it waits for the wake word, and a timer.
         await client.write_event(Detect().event())
         await say(client, 0.5)

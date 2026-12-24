@@ -1,6 +1,13 @@
-//! Which addresses belong to a home network.
+//! Which addresses belong to a home network, and what speakers have there.
 
 use std::net::IpAddr;
+
+/// What speakers and other devices at home are managed through: SSH, the dashboard, SSH over the
+/// cable, Music Assistant and the voice assistant. Encore never connects to these.
+pub const SERVICES: [u16; 6] = [22, 80, 443, 2222, 8928, 10700];
+/// Speaker groups: control over TCP, and sound over UDP.
+pub const GROUP: u16 = 48200;
+pub const GROUP_SOUND: u16 = 48201;
 
 /// Whether an address can only be in a private network, never on the internet.
 pub fn is_private(address: IpAddr) -> bool {

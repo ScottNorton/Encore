@@ -320,7 +320,8 @@ pub fn hand_over(file: &fs::File) -> io::Result<()> {
     fchown(file, Some(UID), Some(UID))
 }
 
-/// Watches Soloist for as long as its room exists. Connections to other parts of this speaker
+/// Watches Soloist for as long as its room exists. The firewall keeps it away from other devices at
+/// home (see `network/firewall.rs`). Connections to other parts of this speaker
 /// can't be prevented, and without an SSH password of its own it may still accept the old one, which
 /// everyone knows. But they can be noticed and cut off before they are of any use. This has a thread
 /// of its own, so that nothing can hold it up.
@@ -362,16 +363,20 @@ impl Drop for Guard {
 impl Watch {
     fn keep(&self) {
         let (mut ours, mut round, mut blind) = (Vec::new(), 0, 0);
+        let reserved = fs::read_to_string(crate::network::firewall::RESERVED).unwrap_or_default();
+        let reserved = system::reserved_ports(&reserved);
         while !self.over.load(Ordering::Acquire) {
             // They change with the network, which is seldom.
             if round % 10 == 0 {
                 ours = own_addresses().unwrap_or(ours);
             }
             round += 1;
-            let breach = match tcp_tables() {
-                Ok(tables) => {
+            let breach = match tcp_tables().and_then(|tcp| Ok((tcp, udp_tables()?))) {
+                Ok((tcp, udp)) => {
                     blind = 0;
-                    system::trespasses(&tables, UID, |address| is_own(address, &ours))
+                    system::trespasses(&tcp, UID, &ours)
+                        || system::poses(&tcp, UID, &reserved)
+                        || system::poses(&udp, UID, &reserved)
                 }
                 // It mustn't stay out of sight for long.
                 Err(_) => {
@@ -385,7 +390,9 @@ impl Watch {
                 let stopped = signal_all(libc::SIGKILL);
                 if first {
                     let how = if stopped.is_ok() { "stopped" } else { "found" };
-                    tracing::warn!("Spotify: {how} Soloist reaching for the rest of the speaker");
+                    tracing::warn!(
+                        "Spotify: {how} Soloist reaching for what it has no business with"
+                    );
                 }
             }
             std::thread::park_timeout(GLANCE);
@@ -398,7 +405,7 @@ impl Watch {
 /// from this speaker has to belong to a program that isn't Soloist, beyond doubt.
 pub fn is_welcome(peer: SocketAddr) -> bool {
     match own_addresses() {
-        Ok(ours) if !is_own(peer.ip(), &ours) => true,
+        Ok(ours) if !system::is_own(peer.ip(), &ours) => true,
         Ok(_) => tcp_tables().is_ok_and(|all| system::made_by_another(&all, peer, UID)),
         Err(_) => false,
     }
@@ -406,21 +413,23 @@ pub fn is_welcome(peer: SocketAddr) -> bool {
 
 /// Whether this is an address of this speaker. If nobody knows, it is.
 pub fn is_here(address: IpAddr) -> bool {
-    own_addresses().map_or(true, |ours| is_own(address, &ours))
-}
-
-fn is_own(address: IpAddr, ours: &[IpAddr]) -> bool {
-    let address = address.to_canonical();
-    address.is_loopback() || address.is_unspecified() || ours.contains(&address)
+    own_addresses().map_or(true, |ours| system::is_own(address, &ours))
 }
 
 /// The kernel's lists of connections, for IPv4 and IPv6. The second is empty without IPv6.
 pub fn tcp_tables() -> io::Result<[String; 2]> {
-    let read = |list| match fs::read_to_string(list) {
+    Ok([read_table("tcp")?, read_table("tcp6")?])
+}
+
+fn udp_tables() -> io::Result<[String; 2]> {
+    Ok([read_table("udp")?, read_table("udp6")?])
+}
+
+fn read_table(name: &str) -> io::Result<String> {
+    match fs::read_to_string(Path::new("/proc/net").join(name)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         read => read,
-    };
-    Ok([read("/proc/net/tcp")?, read("/proc/net/tcp6")?])
+    }
 }
 
 /// The addresses of this speaker, by network interface.

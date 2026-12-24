@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{info, trace, warn};
@@ -35,9 +35,9 @@ fn is_welcome(_: SocketAddr) -> bool {
 }
 
 /// TCP listen port for group mesh control connections.
-pub const GROUP_PORT: u16 = 48200;
+pub const GROUP_PORT: u16 = crate::home::GROUP;
 /// UDP port for group audio streaming (fire-and-forget, no backpressure).
-pub const GROUP_AUDIO_PORT: u16 = 48201;
+pub const GROUP_AUDIO_PORT: u16 = crate::home::GROUP_SOUND;
 /// Tests stay on this computer.
 pub const HERE: Ipv4Addr = if cfg!(test) {
     Ipv4Addr::LOCALHOST
@@ -183,22 +183,14 @@ impl PeerManager {
     }
 
     /// Lets other speakers in. Soloist runs on this speaker, too, and has no business here.
-    pub fn listen(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    pub fn listen(
+        &self,
+        mut ports: Ports,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let (us, event_tx) = (self.us.clone(), self.event_tx.clone());
         let failures = self.failures.clone();
         async move {
-            let mut has_failed = false;
-            let listener = loop {
-                match TcpListener::bind((HERE, GROUP_PORT)).await {
-                    Ok(listener) => break listener,
-                    Err(e) if !has_failed => {
-                        warn!("Group: port {GROUP_PORT} isn't free, trying again: {e}");
-                        has_failed = true;
-                    }
-                    Err(_) => {}
-                }
-                sleep(Duration::from_secs(5)).await;
-            };
+            let listener = ports.control().await;
             info!("Group: listening on port {}", GROUP_PORT);
             serve(listener, is_welcome, us, event_tx, failures).await
         }
@@ -244,7 +236,7 @@ impl PeerManager {
         let failures = self.failures.clone();
         tokio::spawn(async move {
             let calling = async {
-                let mut stream = TcpStream::connect((address, GROUP_PORT)).await?;
+                let mut stream = connect((address, GROUP_PORT).into()).await?;
                 let them = introduce(&mut stream, &us).await?;
                 // It has heard who we are, and calls back.
                 ensure!(us.id < them.id, "the other speaker has to make it");
@@ -307,6 +299,112 @@ impl PeerManager {
     pub fn connected_peer_ids(&self) -> Vec<String> {
         self.writers.keys().cloned().collect()
     }
+}
+
+/// Connects from a port that only root can use. The firewall lets no others through to the group
+/// port of another speaker, because Soloist could pose as this one there.
+async fn connect(to: SocketAddr) -> io::Result<TcpStream> {
+    const PORTS: std::ops::Range<u16> = 600..1024;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in PORTS {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) + u64::from(std::process::id());
+        let port = PORTS.start + (n % PORTS.len() as u64) as u16;
+        let socket = match to {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        let from = match to {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+            SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+        };
+        match socket.bind(from) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(_) => break, // not root, on a developer's computer
+        }
+        match socket.connect(to).await {
+            // The last connection from there has only just ended.
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => continue,
+            done => return done,
+        }
+    }
+    TcpStream::connect(to).await
+}
+
+/// Keeps the ports while groups are off. Otherwise, another program on this speaker could take
+/// them, and other speakers would mistake it for this one.
+#[derive(Default)]
+pub struct Ports {
+    tcp: Option<TcpListener>,
+    udp: Option<UdpSocket>,
+}
+
+impl Ports {
+    pub async fn hold() -> Ports {
+        let warn = |e: &io::Error| warn!("Group: could not hold a port: {e}");
+        Ports {
+            tcp: None, // see `hang_up`
+            udp: patiently(sound_port).await.inspect_err(warn).ok(),
+        }
+    }
+
+    /// Hangs up on everyone, for as long as this is awaited. A port can only be kept from others by
+    /// really listening there.
+    pub async fn hang_up(&mut self) {
+        if self.tcp.is_none() {
+            self.tcp = Some(self.control().await);
+        }
+        while let Some(listener) = &self.tcp {
+            if listener.accept().await.is_err() {
+                sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+
+    /// The one for sound, which has to be this one: the others send there, and the firewall lets
+    /// nothing else through.
+    pub async fn sound(&mut self) -> io::Result<UdpSocket> {
+        match self.udp.take() {
+            Some(held) => Ok(held),
+            None => patiently(sound_port).await,
+        }
+    }
+
+    async fn control(&mut self) -> TcpListener {
+        if let Some(held) = self.tcp.take() {
+            return held;
+        }
+        let mut has_failed = false;
+        loop {
+            match TcpListener::bind((HERE, GROUP_PORT)).await {
+                Ok(listener) => return listener,
+                Err(e) if !has_failed => {
+                    warn!("Group: port {GROUP_PORT} isn't free, trying again: {e}");
+                    has_failed = true;
+                }
+                Err(_) => {}
+            }
+            sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+fn sound_port() -> io::Result<UdpSocket> {
+    let socket = std::net::UdpSocket::bind((HERE, GROUP_AUDIO_PORT))?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket)
+}
+
+/// Right after a restart, a port may not be free yet.
+async fn patiently<T>(bind: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..20 {
+        match bind() {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            done => return done,
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    bind()
 }
 
 async fn serve(
@@ -602,6 +700,26 @@ mod tests {
         assert!(
             matches!(gone, Some(PeerEvent::Disconnected { connection: c, .. }) if c == connection)
         );
+    }
+
+    #[tokio::test]
+    async fn calls_come_from_ports_that_only_root_can_use() {
+        let mut port = port(|_| true).await;
+        // More than one at the same time, too.
+        for _ in 0..3 {
+            let mut stream = connect(port.address).await.unwrap();
+            let is_root = !cfg!(unix) || is_root();
+            assert_eq!(stream.local_addr().unwrap().port() < 1024, is_root);
+            introduce(&mut stream, &speaker("z")).await.unwrap();
+            assert!(port.events.recv().await.is_some());
+        }
+    }
+
+    fn is_root() -> bool {
+        #[cfg(unix)]
+        return unsafe { libc::geteuid() == 0 };
+        #[cfg(not(unix))]
+        true
     }
 
     #[cfg(target_os = "linux")]

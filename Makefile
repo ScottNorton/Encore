@@ -47,7 +47,7 @@ help:
 	@echo "  make tls              Create the TLS fallback pair in build/tls/"
 	@echo "  make wasm             Build WASM web dashboard only"
 	@echo "  make test             Run Rust tests"
-	@echo "  make test-spotify     Run the Spotify tests that need root (Linux)"
+	@echo "  make test-spotify     Run the Spotify and firewall tests that need root (Linux)"
 	@echo "  make test-spotify-arm Run them on emulated 32-bit ARM (Linux)"
 	@echo "  make test-arm         Run the tests about numbers on emulated 32-bit ARM (Linux)"
 	@echo "  make test-sendspin    Play to two speakers with Music Assistant's library"
@@ -75,7 +75,7 @@ test:
 # so these tests are separate. They use a stand-in for the player. Linux only.
 test-spotify:
 	cd encore && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo \
-		cargo test -p encore-firmware spotify:: -- --ignored --test-threads=1
+		cargo test -p encore-firmware -- --ignored --test-threads=1 spotify:: network::firewall::
 
 # The same on 32-bit ARM, with the libraries that become part of Encore. Needs QEMU registered for
 # ARM programs (Debian and Ubuntu: qemu-user, qemu-user-binfmt, gcc-arm-linux-gnueabihf).

@@ -101,14 +101,41 @@ everything else on the speaker runs as root. So Encore trusts it with as little 
 - Its processes, open files and folders have limits. Encore ends it when the speaker gets short of
   memory, and if the memory runs out all at once, it is the first to go.
 - It can't use the dashboard's API, which trusts everyone on the home network.
-- Nothing can keep it from connecting to other services on the speaker, such as SSH, and a speaker
+- It can't get to what other devices at home are managed through: SSH (port 22), web pages (80 and
+  443), and the ports of other speakers for SSH over the cable (2222), Music Assistant (8928), the
+  voice assistant (10700) and groups (48200 and 48201). The firewall blocks these for every program
+  on the speaker, because the speaker's kernel can't tell programs apart. Encore itself only needs
+  the group ports, and gets through because it uses ports of its own that only root can.
+- Nothing can keep it from connecting to other services on the same speaker, such as SSH, and a speaker
   without a password of its own may still accept the old one, which is public. But a guard looks for
   such connections ten times a second for as long as the player's folder exists, and ends the player
-  at once.
+  at once. It does the same if the player is connected to one of the TCP ports above on another
+  device, or uses a port that belongs to Encore. The dashboard is left out, because it turns the
+  player away itself, and ad blockers for the whole home can lead the player there by mistake.
 - Ending it ends every process of its user at the same moment, whatever they do to hide.
 - Its own messages only reach the log when they are about a problem, without anything in quotes,
   and not more than a dozen in five minutes. Once someone has signed in, only known technical words
   are taken from them, because any other could be the name of a song.
+
+What this doesn't cover:
+
+- **Public or shared addresses at home.** The firewall only knows the usual private ones, such as
+  `192.168.x.x`.
+- **Other ports at home,** for example of a printer, a media server or an MQTT broker. The player can
+  connect to those like any other device in the network.
+- **A speaker whose voice assistant or dashboard uses another port** than usual.
+
+If your router sends all web traffic through a proxy at home, or your DNS server says that Spotify is
+at a private address, the player can't get there.
+
+An MQTT broker for Home Assistant can't be on one of these ports, because Encore couldn't reach it
+either. Its usual port, 1883, is fine.
+
+At its start, the log says whether the firewall blocks these ports, and when Spotify starts, whether
+that has been tried and works. If the firewall doesn't work, only the guard is left. Then it also
+ends an honest player that is connected to a web page at home, which an ad blocker could cause.
+
+IPv6 is switched off on the speaker. Its kernel can't filter that, and nothing here needs it.
 
 These walls have a weak spot: the speaker's kernel is from 2013, and nobody fixes its holes any
 more. They make it much harder to get from Spotify's player to the rest of the speaker, but not
@@ -156,7 +183,8 @@ key. Everything else works as for [all services](plugins.md#what-the-dashboard-a
 
 `make test` covers most of it. Two more need Linux:
 
-- `make test-spotify` locks a stand-in for Soloist in as root and takes it through a whole life:
+- `make test-spotify` tries the firewall in a network of its own. It also locks a stand-in for
+  Soloist in as root and takes it through a whole life:
   setup, music, calls in between, crashes, wrong keys, restarts.
 - `make test-spotify-arm` does the same on emulated 32-bit ARM with the libraries from Debian.
 

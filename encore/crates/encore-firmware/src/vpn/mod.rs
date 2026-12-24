@@ -121,6 +121,7 @@ fn configure_tun(address: &str, allowed_ips: &str) -> Result<()> {
     // Without this, packets keep their LAN source IP which the server rejects.
     let vpn_ip = address.split('/').next().unwrap_or(address);
     let status = std::process::Command::new("/sbin/iptables")
+        .args(["-w", "5"])
         .args([
             "-t",
             "nat",
@@ -145,6 +146,7 @@ fn configure_tun(address: &str, allowed_ips: &str) -> Result<()> {
 /// Remove the TUN interface and NAT rules (best-effort cleanup).
 fn cleanup_tun() {
     let _ = std::process::Command::new("/sbin/iptables")
+        .args(["-w", "5"])
         .args(["-t", "nat", "-F", "POSTROUTING"])
         .status();
     let _ = std::process::Command::new("/sbin/ip")

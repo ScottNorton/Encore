@@ -110,7 +110,7 @@ Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at start
 ## Firewall
 
 The firewall (`S01firewall` + Encore's `network/firewall.rs`) implements:
-- **Outbound**: ALLOW ALL — needed for Spotify CDN, MQTT broker, NTP
+- **Outbound**: ACCEPT — needed for Spotify CDN, MQTT broker, NTP. Only new connections to other devices at home on ports 22, 80, 443, 2222, 8928 and 10700 are rejected, and to the group ports 48200 and 48201 unless they come from Encore's own ports. That keeps [Spotify's player](spotify.md#locked-in) away from other speakers. It counts for every program, so `ssh` or `wget` on the speaker can't reach other devices at home on these ports either, and an MQTT broker can't be on one of them
 - **Inbound**: DROP by default, ACCEPT from LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x, 169.254.x.x) and for replies to connections the speaker opened
 - **DHCP and mDNS**: Always allowed (Spotify Connect discovery)
 

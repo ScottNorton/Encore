@@ -312,6 +312,7 @@ impl Subsystem for NetworkSubsystem {
         ctx.health.set_state(SubsystemState::Running);
 
         // Apply firewall immediately
+        firewall::switch_ipv6_off();
         firewall::apply().unwrap_or_else(|e| warn!("Firewall setup failed: {}", e));
 
         // Load config to determine initial state
@@ -476,9 +477,14 @@ impl Subsystem for NetworkSubsystem {
         // Cooldown ticks after AP TX-error reset — skip TX checks to let
         // the interface stabilize (counters reset, beacons start flowing).
         let mut tx_reset_cooldown: u8 = 6; // skip first 30s (boot settling)
+        let mut firewall_check = interval(std::time::Duration::from_secs(30));
 
         loop {
             tokio::select! {
+                _ = firewall_check.tick() => {
+                    // This can wait for others, so nothing here waits for it.
+                    tokio::task::spawn_blocking(firewall::look_after);
+                }
                 _ = ticker.tick() => {
                     // Heartbeat
                     let now = std::time::SystemTime::now()

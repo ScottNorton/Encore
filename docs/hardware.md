@@ -405,7 +405,7 @@ the device.
 | 3 | rootfs | 44.2MB (stock), expandable to 84.8MB | SquashFS filesystem (this is what we replace) |
 | 4 | factory_setting | 8MB | Factory calibration (yaffs2, mounted at /factory_setting). Contains `MAC_ADDR`, `WIFI_MAC_ADDR`, SSL certs, U-Boot env vars |
 | 5-10 | various | | Recovery, logs, etc. |
-| 11 | lsync | ~32MB | Persistent user data (yaffs2, mounted at /lsync) |
+| 11 | lsync | 123 MB | Persistent user data (yaffs2, mounted at /lsync) |
 
 NAND timing registers: `ndtr0=84840A12`, `ndtr1=00208662`. 3 bad blocks observed in scan.
 The NAND controller uses a DMA engine called "NFC" in dmesg (`NFC DMA engine init`). This is the

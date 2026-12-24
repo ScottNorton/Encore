@@ -506,7 +506,7 @@ From vendor source and U-Boot environment:
 | 3 | — | ~6.6 MB | CPIO | — | Recovery kernel (EBE480) |
 | 4 | — | varies | YAFFS2 | `/factory_setting` | Factory data (MAC, certs) |
 | 5-10 | — | varies | — | — | Unknown / reserved |
-| 11 | — | ~4 MB | YAFFS2 | `/lsync` | Writable config/data |
+| 11 | — | 123 MB | YAFFS2 | `/lsync` | Writable config/data |
 | 12+ | — | ~78 MB | SquashFS | `/` (rootfs) | Stock rootfs (121E680) |
 
 ---

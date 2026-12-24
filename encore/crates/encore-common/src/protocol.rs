@@ -365,6 +365,12 @@ pub struct BtStatus {
     /// How many more seconds the speaker waits for a new phone. 0 if it doesn't.
     #[serde(default)]
     pub waits_for: u16,
+    /// Another speaker of the group takes new phones.
+    #[serde(default)]
+    pub pairs_elsewhere: bool,
+    /// What went wrong when somebody last paired or forgot a phone. May be empty.
+    #[serde(default)]
+    pub problem: String,
 }
 
 /// Network state

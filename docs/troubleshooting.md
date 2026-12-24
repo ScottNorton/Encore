@@ -160,7 +160,8 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 
 New phones can only see the speaker for two minutes after somebody has pressed its Bluetooth button,
 or **Pair a new phone** on the Bluetooth page. The light at the button blinks slowly meanwhile. Only a
-speaker that no phone has ever been paired with is always visible.
+speaker that no phone has ever been paired with is always visible. After you forget the last phone,
+it takes the button, too.
 
 - **The phone was paired before, but has forgotten the speaker.** Then it counts as a new one. Press
   the button and pair it again.
@@ -168,10 +169,15 @@ speaker that no phone has ever been paired with is always visible.
   the phone's list, press the button, and pair it again.
 - **Another phone is connected.** Pressing the button sends it away for these two minutes.
 - **The speaker is part of a group that shows up as one device.** Only one speaker of it takes new
-  phones. It blinks, whichever button you have pressed.
+  phones. It blinks, whichever button you have pressed. The Bluetooth page says which one it is, and
+  Bluetooth has to be on there.
 
 This is on purpose. A speaker has no screen to compare a number on, so without the button, anyone in
 range could pair and play.
+
+**Look through your paired devices once.** Before this rule, anyone in range could pair at any time,
+and whoever did still can connect. The list is on the Bluetooth page. **Forget** every device that you
+don't know.
 
 ### Spotify Connect not appearing
 

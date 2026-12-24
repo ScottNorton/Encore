@@ -1,7 +1,9 @@
 //! Bluetooth page — connection status, paired devices, scanner.
 
 use crate::dom;
-use encore_common::protocol::{BtAction, BtConnectedDevice, BtEvent, BtStatus, ClientMsg};
+use encore_common::protocol::{
+    BtAction, BtConnectedDevice, BtEvent, BtStatus, ClientMsg, PeerInfo,
+};
 use wasm_bindgen::JsCast;
 
 /// Friendly label for a group role string.
@@ -192,7 +194,24 @@ fn update_name() {
 const PAIR: &str = "Pair a new phone";
 
 /// What the button says, and what the line below it does.
-fn pairing_text(status: &BtStatus) -> (String, String) {
+///
+/// `takes_phones` is the speaker of the group that takes new ones, if it isn't this one.
+fn pairing_text(status: &BtStatus, takes_phones: Option<&str>) -> (String, String) {
+    let (button, hint) = pairing_state(status, takes_phones);
+    let problem = &status.problem;
+    let hint = [problem.as_str(), hint.as_str()].join(" ");
+    (button, hint.trim_start().into())
+}
+
+fn pairing_state(status: &BtStatus, takes_phones: Option<&str>) -> (String, String) {
+    if status.pairs_elsewhere {
+        let other = takes_phones.unwrap_or("another speaker");
+        let hint = format!(
+            "This group shows up as one device, and new phones pair with {other}. This button makes \
+             it wait for one. Bluetooth has to be on there."
+        );
+        return (PAIR.into(), hint);
+    }
     let name = &status.name;
     let find = format!("Choose \u{201c}{name}\u{201d} in the Bluetooth settings of the phone now.");
     if status.waits_for > 0 {
@@ -215,7 +234,11 @@ pub fn update() {
     update_name();
     crate::state::with(|s| {
         if let Some(status) = &s.bt_status {
-            let (button, hint) = pairing_text(status);
+            let coordinator = s.group_status.as_ref().and_then(|g| {
+                let is_it = |p: &&PeerInfo| p.peer_id == g.coordinator_id && !p.name.is_empty();
+                g.peers.iter().find(is_it).map(|p| p.name.as_str())
+            });
+            let (button, hint) = pairing_text(status, coordinator);
             for (id, text) in [("bt-pair", button), ("bt-pair-hint", hint)] {
                 if let Some(el) = dom::get_el(id) {
                     dom::set_text(&el, &text);
@@ -552,12 +575,23 @@ mod tests {
             latency_ms: 0,
             is_open,
             waits_for,
+            pairs_elsewhere: false,
+            problem: String::new(),
         };
-        let (button, hint) = pairing_text(&status(false, 0));
+        let (button, hint) = pairing_text(&status(false, 0), None);
         assert!(button == PAIR && hint.contains("forgotten"));
-        let (button, hint) = pairing_text(&status(true, 90));
+        let (button, hint) = pairing_text(&status(true, 90), None);
         assert!(button.contains("90") && hint.contains("Kitchen"));
-        let (button, hint) = pairing_text(&status(true, 0));
+        let (button, hint) = pairing_text(&status(true, 0), None);
         assert!(button == PAIR && hint.contains("any phone nearby"));
+        let mut member = status(false, 0);
+        member.pairs_elsewhere = true;
+        let (button, hint) = pairing_text(&member, Some("Kitchen"));
+        assert!(button == PAIR && hint.contains("pair with Kitchen"));
+        assert!(pairing_text(&member, None).1.contains("another speaker"));
+        let mut full = status(false, 0);
+        full.problem = "It is full.".into();
+        let (_, hint) = pairing_text(&full, None);
+        assert!(hint.starts_with("It is full. New phones"));
     }
 }

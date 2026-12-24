@@ -1035,6 +1035,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "boringtun",
+ "bytes",
  "cc",
  "encore-audio-link",
  "encore-common",

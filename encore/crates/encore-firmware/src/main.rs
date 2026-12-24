@@ -673,6 +673,7 @@ async fn main() -> anyhow::Result<()> {
                 let mut ha_sub =
                     homeassistant::HomeAssistantSubsystem::new(host, port, user, pass, Some(ha_tx));
                 ha_sub.set_ws_rx(ws_tx.subscribe());
+                ha_sub.set_speaker_id(load_ha_speaker_id().as_deref());
                 if let Some(sense_rx) = sense_rx_for_ha {
                     ha_sub.set_sense_rx(sense_rx, &sense_device_name);
                 }
@@ -803,6 +804,14 @@ async fn main() -> anyhow::Result<()> {
                             if let Some(ref tx) = led_tx_clone {
                                 let _ = tx.try_send(led::LedCmd::Animate(anim));
                             }
+                        }
+                        // keep: see `can_be_saved`. An older app would reset the settings.
+                        ClientMsg::SaveConfig(config) if !config.can_be_saved() => {
+                            warn!(
+                                "ClientMsg: settings refused, the app or page is from another \
+                                 version. Nothing has changed."
+                            );
+                            broadcast_config(&ws_tx_route);
                         }
                         ClientMsg::SaveConfig(config) => {
                             let vol_step = config.volume_ring_step;
@@ -1135,6 +1144,14 @@ fn mic_compute_levels(samples: &[i16]) -> (f32, f32) {
 fn load_ha_config() -> Option<(String, Option<u16>, Option<String>, Option<String>)> {
     let content = std::fs::read_to_string("/lsync/encore/config.toml").ok()?;
     parse_ha_config(&content)
+}
+
+/// The speaker's own name on the MQTT broker, if one is set.
+#[cfg(target_os = "linux")]
+fn load_ha_speaker_id() -> Option<String> {
+    let path = std::path::Path::new("/lsync/encore/config.toml");
+    let config = encore_common::config::EncoreConfigFile::load(path).ok()?;
+    config.homeassistant.speaker_id
 }
 
 #[cfg(any(target_os = "linux", test))]

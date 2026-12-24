@@ -20,7 +20,8 @@ The speaker can't find the wake word itself, so the sound has to go to your Home
   word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
   that light isn't on, no sound leaves the speaker.
 - **The mute button on the back** switches the microphones off, whatever Home Assistant wants. The
-  ring is red then.
+  ring is red then. Everyone who can open the dashboard can switch them on again, and then the red light
+  goes out.
 - **Only speech is sent**, by default. While the room is quiet, nothing goes out. That saves network
   traffic, but it isn't a filter: whatever anybody says is sent, and so is a television.
 - **Nobody can start it from afar.** The dashboard has no button to talk, because it has no login:
@@ -40,8 +41,20 @@ does the same one after you have made a key or reset the speaker. But an address
 another device in your network can pretend to have it. And nothing is encrypted. So only use that in a
 network that you trust.
 
-**What this can't stop:** somebody in your network can still install a program of their own on the speaker,
-because updates don't need a login either. The mute button on the back works in any case.
+If you go back to ESPHome, make a new key. Otherwise the address stays confirmed, and everyone who can open
+the dashboard can switch back to Wyoming with it.
+
+**What this can't stop,** because the dashboard has no login:
+
+- Somebody in your network can install a program of their own on the speaker as an update. It could do
+  anything, also without a light on the ring.
+- They can also move the speaker to a Wi-Fi network of their own, where any device can have the address
+  that you have confirmed. The key of ESPHome protects you from that.
+- Until you [set a password for SSH](troubleshooting.md#ssh-access), the old one that every speaker had
+  still works, and whoever has it can change everything.
+
+So only let people into your network whom you trust. If you want to be sure that nobody listens, unplug the
+speaker.
 
 ## Setting It Up
 

@@ -381,7 +381,10 @@ impl Desk {
             return;
         }
         let mut now = self.now();
-        let busy = now.busy();
+        // Whoever has just been stopped doesn't count, even if it takes a moment to obey. So the
+        // next press starts it again.
+        let mut busy = now.busy();
+        busy.retain(|i| !now.turns.is_unwanted(*i));
         for i in &busy {
             self.give(&mut now, *i, Order::Pause, from);
         }

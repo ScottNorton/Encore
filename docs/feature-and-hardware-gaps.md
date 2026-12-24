@@ -14,67 +14,89 @@ Encore source (`encore/crates/`); the file:line citations are the evidence and t
 grep results that confirmed the gap is real.
 
 These are reference findings, not a commitment to build. Effort and confidence are the
-author's estimate. Anything touching `/sys` paths should be re-checked on hardware,
-since the live device may run the 6.1 kexec kernel rather than the stock 3.8.13 one.
+author's estimate.
+
+Most of the gaps are closed by now. **The table says how each one stands in version 0.2**, checked
+against the code in December 2026. The sections further down are the findings as they were written
+in June 2026. They describe Encore as it was then, and so do their file and line numbers.
 
 ---
 
-## Priority summary
+## Summary
 
-| # | Gap | Type | Effort | Confidence |
-|---|-----|------|--------|-----------|
-| 1 | Dashboard temperature reads a sysfs path that does not exist on this kernel | hardware-compat bug | trivial | high |
-| 2 | No overheat-protection reboot (stock reboots at 90/95 C) | safety feature | trivial-moderate | high |
-| 3 | Mic-mute has no LED indicator | feature | trivial | high |
-| 4 | Voice/HA error blanks the LED ring instead of showing an error animation | feature | trivial | high |
-| 5 | `tts_duck_percent` is a dead dashboard knob (never applied) | feature | moderate | high |
-| 6 | DSP event-drain loop is dead code; unmute is not gated on DSP_BOOTUP | feature | moderate | high |
-| 7 | Network lifecycle (wifi-setup / AP) has no LED feedback | feature | moderate | high |
-| 8 | ~~Bluetooth AVRCP not advertised~~ — implemented since (see Implementation status) | feature | moderate | high |
-| 9 | No per-source mixer gain (no ducking, no per-stream volume) | feature | significant | high |
-| 10 | No UI earcons / prompt sounds for hardware events | feature | moderate | medium |
-| 11 | No factory-reset capability | feature | moderate | high |
-| 12 | No alarm/timer alert state (animation + any-button-cancel) | feature | significant | high |
-| 13 | MCU [BT+MIC] combo gesture is undecoded and dropped | dev feature | trivial | high |
-| 14 | Apple WAC iOS WiFi setup + MFi coprocessor unused | hardware-compat (license-gated) | infeasible | high |
+| # | Gap in June 2026 | Version 0.2 |
+|---|-----|------------|
+| 1 | Dashboard temperature reads a sysfs path that does not exist on this kernel | Closed |
+| 2 | No overheat protection (stock reboots at 90/95 C) | Closed. The amp is muted at 95 C and comes back at 85 C |
+| 3 | Mic-mute has no LED indicator | Closed. The ring is red |
+| 4 | Voice/HA error blanks the LED ring instead of showing an error animation | Closed |
+| 5 | `tts_duck_percent` is never applied | Closed |
+| 6 | DSP events are never read, and the unmute doesn't wait for DSP_BOOTUP | Events can be written to the log with `ENCORE_DSP_EVENTS=1`. The unmute still doesn't wait |
+| 7 | WiFi setup has no LED feedback | Closed for setup: the ring plays an animation. The front light shows the connection |
+| 8 | Bluetooth AVRCP not advertised | Closed |
+| 9 | No per-source mixer gain | Closed for the assistant: music gets quieter while it speaks. There is one volume for everything that plays |
+| 10 | No UI earcons / prompt sounds for hardware events | Open |
+| 11 | No factory reset | Closed. It is in the dashboard, not on the reset button |
+| 12 | No alarm/timer alert state (animation + any-button-cancel) | Open |
+| 13 | MCU [BT+MIC] combo gesture is undecoded and dropped | Decoded and written to the log. Nothing uses it |
+| 14 | Apple WAC iOS WiFi setup + MFi coprocessor unused | Not possible without a license from Apple |
+
+These weren't in the sweep, and are closed as well:
+
+- **The front light and the light at the Bluetooth button.** One MCU command, `0x09`, sets both. See the
+  [MCU reference](mcu-reference.md#command-0x09--front-light-and-bluetooth-light).
+- **The Bluetooth button.** It lets a new phone pair for two minutes.
+- **The Restart buttons on the Health page.** They only wrote a line to the log before.
+- **Bluetooth at 48 kHz, and stuttering after a dropout**
+  ([issue 29](https://github.com/ScottNorton/Encore/issues/29)). So far, this has only been tested in
+  simulations, not with a phone.
+
+This one is new:
+
+- **No light while the assistant listens, thinks or speaks.** Encore asks for the stock animations, but
+  Harman's last firmware, which Encore's images are built from, no longer has these files. Encore only
+  draws the red one for the muted microphone itself.
 
 ---
 
-## Implementation status (2026-06-17)
+## How the gaps were closed
 
-Implemented on this branch. All changes compile clean for armv7 (verified with
-`cargo zigbuild`); they have NOT been device-tested yet, so anything touching `/sys`
-paths or hardware timing should be confirmed on the speaker.
+When this list was first written, nothing on it had been tried on a speaker. Except for Bluetooth (8),
+it isn't recorded here what has been since then.
 
 - **1** Temperature read now uses the hwmon `tsen_temp` path with a `thermal_zone0`
   fallback (`web/api.rs`), so the dashboard gauge works on the stock kernel.
-- **2** A thermal-protection task mutes the amp on sustained >= 95 C and unmutes on
-  cooldown, held by a throttle flag the audio loop re-asserts each tick
+- **2** A thermal-protection task looks at the temperature every 30 seconds, mutes the amp
+  at 95 C and unmutes it at 85 C, held by a throttle flag the audio loop re-asserts each tick
   (`main.rs`, `audio/subsystem.rs`). Deliberately gentler than stock's reboot, so a
   bad sensor read cannot cause a boot loop.
 - **3** Mic-mute holds `L_301_d_micoff` on the ring, cleared on unmute
-  (`audio/subsystem.rs`, covers both the button and the dashboard toggle).
+  (`audio/subsystem.rs`, covers both the button and the dashboard toggle). If the file is
+  missing, `led.rs` draws the same red. It is dimmed to 35 %, because the LEDs seem to warm
+  up the touch sensor over time.
 - **4** Voice/HA error plays `L_108_c_error` instead of blanking the ring
   (`wyoming/mod.rs`).
 - **5 / 9** Per-slot Q16 mixer gain with a click-free ramp; `tts_duck_percent` now
   actually ducks music under the voice/TTS source (`audio/mixer.rs`,
-  `audio/subsystem.rs`). Unity gain stays exact, so non-ducked audio is unchanged.
+  `audio/subsystem.rs`). Spotify pauses instead, because its music must not be mixed.
+  Unity gain stays exact, so non-ducked audio is unchanged.
 - **6** DSP event draining is wired but opt-in behind `ENCORE_DSP_EVENTS=1`
   (`audio/subsystem.rs`): enabling it exports the DSP flow-control GPIOs and changes
   the SPI handshake, which needs on-device validation. Bootup-gated unmute is NOT
   changed (the working unconditional unmute is left intact).
 - **7** Entering AP/setup mode lights `L_302_d_wifisetup` (`network/mod.rs`), and the
-  animation is cleared once provisioning connects. The connected / no-internet
-  animations are still a small follow-up.
+  animation is cleared once provisioning connects. The front light shows the rest
+  (`lights.rs`). The stock animations for connected and no internet aren't used.
 - **11** Factory reset is exposed as `POST /api/factory-reset` (`web/api.rs`) and as a
-  confirm-guarded button in the Settings > System > Reboot panel: it forgets WiFi and
-  resets Encore settings to defaults, then reboots. This is a settings reset, not the
-  stock `/data` wipe, and is deliberately not wired to the physical reset button.
+  confirm-guarded button in the Settings > System > Reboot panel: it forgets
+  WiFi, the settings, the Spotify login, paired phones and the key for Music Assistant, then
+  reboots. This is not the stock `/data` wipe, and is deliberately not wired to the physical
+  reset button.
 - **13** The `[BT+MIC]` long-press combo (key `0x0A`) now decodes to
   `McuEvent::BtMicCombo` and is logged (`mcu/mod.rs`, `led.rs`).
 - **8** AVRCP Target (and Controller) is fully implemented and device-verified, built in
-  a later pass than this sweep: SDP now advertises both A2DP Sink and AVRCP Target
-  (0x110C/0x110E) records (`encore_common::sdp`), and the AVCTP/AV-C codec
+  a later pass than this sweep: SDP now advertises A2DP Sink, AVRCP Target and AVRCP
+  Controller records (`encore_common::sdp`), and the AVCTP/AV-C codec
   (`encore_common::avrcp`, socket layer in `bluetooth/avrcp.rs`) answers the Unit/Subunit
   handshake, absolute-volume set/notify (both directions), `GetElementAttributes`
   (title/artist/album), `GetPlayStatus`/position notifications, and passthrough
@@ -83,8 +105,9 @@ paths or hardware timing should be confirmed on the speaker.
 
 Not implemented here, with reason:
 
-- **10 earcons** — needs a small WAV player feeding a dedicated mixer slot, and it is
-  also a product call (the device may intentionally favour silent, LED-only feedback).
+- **10 earcons** — needs a small WAV player feeding a dedicated mixer slot, and sounds: the
+  build removes the stock ones (`/usr/share/sounds`). It is also a product call (the device
+  may intentionally favour silent, LED-only feedback).
   Pairs with the ducking work above once that call is made.
 - **12 alarm/timer** — there is no trigger source: no Home Assistant or voice alarm
   event reaches Encore today, so the animation + any-button-cancel state would be dead
@@ -93,6 +116,8 @@ Not implemented here, with reason:
   clean-room reimplementation cannot be distributed. Documentation note only.
 
 ---
+
+## The findings, as of June 2026
 
 ## Thermal: the SoC temperature sensor (findings 1 and 2)
 
@@ -143,7 +168,8 @@ driver-backed).
 ## LED ring: visual states (findings 3, 4, 7, 12)
 
 The playback engine is correct: `AnimationCache` (`led.rs:59`) loads every `.bin` file
-from `/usr/share/lights` at startup, so all ~25 stock animations are resident. But only
+from `/usr/share/lights` at startup, so all stock animations are resident. (The device assets
+this sweep used have 28. Harman's last firmware only has [eight](mcu-reference.md#animation-files).) But only
 **three** are ever triggered: `L_101_c_listening`, `L_104_c_thinking`,
 `L_105_c_cortanaspeaking` (from `main.rs:650`, `wakeword/mod.rs:106`,
 `wyoming/mod.rs:430/442/483`). The rest are cached and never requested. The stock
@@ -275,16 +301,16 @@ context.)* At sweep time Encore explicitly skipped AVRCP: SDP advertised only A2
 nothing, no track title or artist showed, and BT volume was decoupled from the phone.
 
 **Current state:** AVRCP Target *and* Controller are both implemented and were verified
-live on real hardware. SDP now carries two records — A2DP Sink (0x110B) and AVRCP Target
-(0x110C/0x110E), `encore_common::sdp`. The AVCTP/AV-C wire codec
+live on real hardware. SDP now carries three records — A2DP Sink (0x110B), AVRCP Target
+(0x110C) and AVRCP Controller (0x110E/0x110F), `encore_common::sdp`. The AVCTP/AV-C wire codec
 (`encore_common::avrcp`, socket/session layer in `encore/crates/encore-firmware/src/bluetooth/avrcp.rs`)
 answers the Unit/Subunit Info handshake, `GetCapabilities`, absolute-volume
 `SetAbsoluteVolume`/`RegisterNotification` in both directions (phone slider moves the
 speaker, and the speaker's own volume changes notify a registered phone), and — as
 Controller — queries `GetElementAttributes` (title/artist/album), `GetPlayStatus` and
 live position notifications, and sends passthrough play/pause/next/prev. The dashboard
-shows it in the player on the Stage. All the pure wire-codec logic is host-tested (25 unit tests:
-17 in `encore_common::avrcp`, 8 in `encore_common::sdp`).
+shows it in the player on the Stage. All the pure wire-codec logic is host-tested
+(`encore_common::avrcp` and `encore_common::sdp`).
 
 ---
 

@@ -488,9 +488,13 @@ impl Subsystem for LedSubsystem {
                     }
 
                     let is_free = vol_arc_countdown == 0 && look.light == Light::Dark;
-                    let is_red = is_free && bin_playback.is_none() && self.muted.load(Ordering::Acquire);
+                    let is_red = is_free && self.muted.load(Ordering::Acquire);
                     if is_red != red.is_some() {
                         red = is_red.then(|| BinPlayer::new(mic_off, true));
+                        if let Some(player) = &mut bin_playback {
+                            player.is_first_batch = true;
+                            player.position = 0;
+                        }
                         is_first_frame = true;
                     }
 
@@ -525,7 +529,7 @@ impl Subsystem for LedSubsystem {
                     } else {
                         // .bin file playback takes priority over programmatic animations
                         let mut bin_done = false;
-                        if let Some(ref mut player) = bin_playback {
+                        if let Some(player) = bin_playback.as_mut().filter(|_| red.is_none()) {
                             if let Ok(mut mcu) = self.mcu.lock() {
                                 bin_done = matches!(player.play(&mut mcu, frame_num), Ok(Played::All));
                             }

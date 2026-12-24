@@ -516,7 +516,7 @@ The purpose of the `L_2` files is taken from their names.
 | TouchLongPress | Voice trigger (push-to-talk) |
 | BluetoothShort | Wait for a new phone for two minutes, or stop waiting |
 | BluetoothLong | Confirm a change of the [SSH password](troubleshooting.md#ssh-access), if one is waiting. Otherwise nothing |
-| MicShort | Switch the microphones off or on. Within ten seconds of the start, and after the debug tools were used, it only switches them off: something else could have made it look like a press |
+| MicShort | Switch the microphones off or on. Within ten seconds of the start, and after the debug tools were used until the next restart, it only switches them off: something else could have made it look like a press |
 | MicLong | Enter WiFi setup / AP mode |
 | BtMicCombo (Bluetooth + mic held) | Logged only |
 | ResetShort / ResetLong | Nothing (the reset itself is handled in hardware) |

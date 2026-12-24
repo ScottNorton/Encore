@@ -20,8 +20,9 @@ The speaker can't find the wake word itself, so the sound has to go to your Home
   word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
   that light isn't on, no sound leaves the speaker.
 - **The mute button on the back** switches the microphones off, whatever Home Assistant wants. The
-  ring is red then. Only the same button switches them on again, also after a restart. If they were muted
-  in the dashboard, that works from there, too.
+  ring is red then, except while it shows something else for a moment, such as the volume. Only the same
+  button switches them on again, or a factory reset, after which nobody may listen any more. A restart
+  doesn't. If they were muted in the dashboard, they can also be switched on there.
 - **Only speech is sent**, by default. While the room is quiet, nothing goes out. That saves network
   traffic, but it isn't a filter: whatever anybody says is sent, and so is a television.
 - **Nobody can start it from afar.** The dashboard has no button to talk, because it has no login:

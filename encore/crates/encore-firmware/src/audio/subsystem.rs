@@ -538,6 +538,14 @@ impl AudioSubsystem {
         }
     }
 
+    /// The microphones go through the DSP, and its own mute can be lifted with a raw message. So nobody
+    /// gets to look into it while they are off.
+    fn may_look_into_dsp(&self) -> Result<()> {
+        let is_muted = *self.mic_mute.follow().borrow() != Mute::Off;
+        anyhow::ensure!(!is_muted, "the microphones are muted");
+        Ok(())
+    }
+
     /// Broadcast current DSP info to dashboard.
     fn broadcast_dsp(&self) {
         let mute = *self.mic_mute.follow().borrow();
@@ -918,17 +926,17 @@ impl Subsystem for AudioSubsystem {
                             }
                         }
                         Some(AudioCmd::DspSpiSend { msg_type, data, reply }) => {
-                            let result = dsp.send_raw(msg_type, &data);
+                            let result = self.may_look_into_dsp().and_then(|()| dsp.send_raw(msg_type, &data));
                             let _ = reply.send(result);
                         }
                         Some(AudioCmd::DspMemoryDump { start_page, num_pages, reply }) => {
                             info!("Audio: DSP memory dump pages 0x{:04X}..+{}", start_page, num_pages);
-                            let result = dsp.dump_memory_range(start_page, num_pages);
+                            let result = self.may_look_into_dsp().and_then(|()| dsp.dump_memory_range(start_page, num_pages));
                             let _ = reply.send(result);
                         }
                         Some(AudioCmd::DspDumpToFile { path, reply }) => {
                             info!("Audio: DSP full memory dump to {}", path);
-                            let result = dsp.dump_all_to_file(&path);
+                            let result = self.may_look_into_dsp().and_then(|()| dsp.dump_all_to_file(&path));
                             let _ = reply.send(result);
                         }
                         Some(AudioCmd::DspPollEvents { reply }) => {

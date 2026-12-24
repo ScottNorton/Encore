@@ -1110,7 +1110,7 @@ fn render_dsp(container: &web_sys::Element) {
     dom::set_class(&mic_toggle, "toggle-wrap mb-12");
     dom::append(&card, &mic_toggle);
     let why =
-        "They were muted at the speaker. Press the button on its back to switch them on again.";
+        "The microphones were muted at the speaker. Only the button on its back switches them on. If that does nothing, restart the speaker first.";
     let at_the_speaker = dom::el("p", "text-muted text-sm mb-12", Some(why));
     at_the_speaker.set_id("mic-mute-why");
     dom::set_attr(&at_the_speaker, "role", "status");

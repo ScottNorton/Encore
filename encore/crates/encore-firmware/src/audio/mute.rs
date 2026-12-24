@@ -5,7 +5,7 @@
 //! afar can be undone from everywhere.
 
 use crate::plugin::lock;
-use encore_common::config::{remove_private, write_private};
+use encore_common::config::{has_private, remove_private, write_private};
 use std::io::Result;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +35,9 @@ struct Inner {
 
 impl MicMute {
     pub fn open(file: PathBuf) -> MicMute {
-        // If nobody can tell, they stay off.
-        let was_pressed = file.try_exists().unwrap_or(true);
+        // If nobody can tell, they stay off. The folder is only missing if the storage is.
+        let has_storage = file.parent().is_some_and(|folder| folder.is_dir());
+        let was_pressed = !has_storage || has_private(&file).unwrap_or(true);
         let now = if was_pressed {
             info!("Microphones: still muted at the speaker");
             Mute::AtTheSpeaker
@@ -88,7 +89,7 @@ impl MicMute {
         let now = self.change(|now| match now {
             Mute::Off => Mute::AtTheSpeaker,
             _ if is_certain => Mute::Off,
-            muted => muted,
+            _ => Mute::AtTheSpeaker,
         });
         info!("Button: microphones {now:?}, certain: {is_certain}");
         let me = self.clone();
@@ -125,6 +126,7 @@ mod tests {
         let folder = format!("encore-mute-{name}-{}", std::process::id());
         let folder = std::env::temp_dir().join(folder);
         std::fs::remove_dir_all(&folder).ok();
+        std::fs::create_dir_all(&folder).unwrap();
         MicMute::open(folder.join("muted"))
     }
 
@@ -196,6 +198,24 @@ mod tests {
         saved(&mute, Mute::AtTheSpeaker).await;
         mute.press(true);
         assert_eq!(now(&mute), Mute::Off);
+        // Somebody at the speaker wants it, too.
+        mute.ask(true);
+        mute.press(false);
+        assert_eq!(now(&mute), Mute::AtTheSpeaker);
+    }
+
+    #[tokio::test]
+    async fn if_nobody_can_tell_they_stay_off() {
+        let mute = mute("unclear");
+        assert_eq!(after_restart(&mute), Mute::Off);
+        // The power was cut while it was saved.
+        std::fs::write(mute.0.file.with_extension("tmp"), "").unwrap();
+        assert_eq!(after_restart(&mute), Mute::AtTheSpeaker);
+        mute.forget().unwrap();
+        assert_eq!(after_restart(&mute), Mute::Off);
+        // The storage is missing.
+        std::fs::remove_dir_all(mute.0.file.parent().unwrap()).unwrap();
+        assert_eq!(after_restart(&mute), Mute::AtTheSpeaker);
     }
 
     #[tokio::test]
@@ -215,9 +235,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("encore-mute-full-{}", std::process::id()));
         std::fs::write(&file, "").unwrap();
         let mute = MicMute::open(file.join("muted"));
-        if now(&mute) == Mute::Off {
-            mute.press(true);
-        }
+        assert_eq!(now(&mute), Mute::AtTheSpeaker);
         assert!(mute.save().is_err());
         mute.ask(false);
         assert_eq!(now(&mute), Mute::AtTheSpeaker);

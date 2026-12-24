@@ -171,8 +171,7 @@ The playback engine is correct: `AnimationCache` (`led.rs:59`) loads every `.bin
 from `/usr/share/lights` at startup, so all stock animations are resident. (The device assets
 this sweep used have 28. Harman's last firmware only has [eight](mcu-reference.md#animation-files).) But only
 **three** are ever triggered: `L_101_c_listening`, `L_104_c_thinking`,
-`L_105_c_cortanaspeaking` (from `main.rs:650`, `wakeword/mod.rs:106`,
-`wyoming/mod.rs:430/442/483`). The rest are cached and never requested. The stock
+`L_105_c_cortanaspeaking` (from `wyoming/mod.rs`). The rest are cached and never requested. The stock
 `audio-ui` drives a single state-to-animation map of ~20 UI states
 (`audio-ui.c:2018-2325`), each of which also rebinds the physical buttons. Encore has no
 equivalent state machine and routes each button to one fixed action regardless of

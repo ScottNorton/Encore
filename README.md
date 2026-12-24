@@ -44,7 +44,7 @@ the device works and pick up where the current work stops.
 | Music Assistant | Implemented. Tested with the library that Music Assistant is built on, **not yet with a real Music Assistant** |
 | Home Assistant (MQTT) | Proof of concept: an earlier version was tested against a live Home Assistant instance with a single speaker, the current one only against a stand-in for the broker. Group entities untested |
 | Wyoming voice satellite | Implemented, **not yet validated end-to-end against a live instance** |
-| Wake word detection | Framework only. The built-in detector is a stub that never triggers; it needs a real engine |
+| Wake word detection | Up to Home Assistant. Encore has no detector of its own |
 | Linux 6.1 kernel via kexec | Research in progress, documented in [docs/kernel-porting.md](docs/kernel-porting.md) |
 
 Bug reports from other hardware are among the most useful contributions this project can get.
@@ -219,7 +219,6 @@ on top of that while Spotify is set up.
 | VPN | WireGuard tunnel via boringtun | |
 | LED | Ring animations at 30 fps, the two other lights, buttons and volume ring | |
 | Group | Multi-speaker synchronized playback | |
-| Wake Word | Detection framework (stub detector, needs an engine) | |
 | Sense | Optional: reports to Home Assistant whether the room is quiet, active, or loud | |
 
 Every subsystem is started again after a crash. Those marked here always are, the others up to three
@@ -393,7 +392,7 @@ Contributions are welcome: code, documentation, testing on other hardware revisi
 hardware discoveries. See [CONTRIBUTING.md](CONTRIBUTING.md). Areas where help matters most:
 
 - **Audio sources**: AirPlay, DLNA, Chromecast Audio
-- **Wake word**: the detection framework needs a real engine (openWakeWord or similar)
+- **Wake word**: a detector that runs on the speaker itself (openWakeWord or similar)
 - **DSP**: custom audio processing on the ADSP-21489 (the toolchain for it is in this repo)
 - **Testing**: Home Assistant and Wyoming end-to-end validation, other hardware revisions
 

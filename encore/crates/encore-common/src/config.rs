@@ -347,6 +347,10 @@ pub struct HomeAssistantConfig {
     pub mqtt_port: Option<u16>,
     pub mqtt_user: Option<String>,
     pub mqtt_password: Option<String>,
+    /// Gives this speaker its own MQTT topics and entity IDs, so that several can share a
+    /// broker. Unset keeps the names every speaker has used so far.
+    #[serde(default, deserialize_with = "text_or_number")]
+    pub speaker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -490,6 +494,23 @@ impl Default for SenseConfig {
             led_feedback: false,
         }
     }
+}
+
+/// Text, or a whole number written without quotes. Anything else counts as not set: an error
+/// here would make the whole file unreadable, and the speaker would lose its WiFi settings.
+fn text_or_number<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Value::deserialize(from)? {
+        Value::Text(text) => Some(text),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Other(_) => None,
+    })
 }
 
 fn default_true() -> bool {
@@ -770,6 +791,7 @@ mqtt_port = 1883
                 mqtt_port: Some(1883),
                 mqtt_user: Some("user".into()),
                 mqtt_password: Some("pass".into()),
+                speaker_id: Some("kitchen".into()),
             },
             wyoming: WyomingConfig {
                 enabled: true,
@@ -818,6 +840,38 @@ mqtt_port = 1883
             parsed.debug.overrides.get("audio").map(|s| s.as_str()),
             Some("hold")
         );
+    }
+
+    #[test]
+    fn no_speaker_id_makes_the_file_unreadable() {
+        let read = |line: &str| {
+            let file = format!(
+                "[homeassistant]\nenabled = true\n{line}\n[network]\nwifi_ssid = \"Home\"\n"
+            );
+            let cfg: EncoreConfigFile = toml::from_str(&file).expect(line);
+            assert_eq!(cfg.network.wifi_ssid.as_deref(), Some("Home"));
+            assert!(cfg.homeassistant.enabled);
+            cfg
+        };
+        for (line, id) in [
+            ("speaker_id = \"kitchen\"", Some("kitchen")),
+            ("speaker_id = \"2\"", Some("2")),
+            ("speaker_id = 2", Some("2")),
+            ("speaker_id = -2", None),
+            ("speaker_id = 2.5", None),
+            ("speaker_id = true", None),
+            ("speaker_id = [\"kitchen\"]", None),
+            ("speaker_id = { name = \"kitchen\" }", None),
+            ("speaker_id = 2026-01-01", None),
+            ("", None),
+        ] {
+            let cfg = read(line);
+            assert_eq!(cfg.homeassistant.speaker_id.as_deref(), id, "{line}");
+            // The speaker writes the file too, and has to understand what it wrote.
+            let again: EncoreConfigFile =
+                toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+            assert_eq!(again.homeassistant.speaker_id.as_deref(), id, "{line}");
+        }
     }
 
     #[test]

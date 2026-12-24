@@ -25,12 +25,12 @@ wsl.exe -- bash -c "..."
 
 ### Install Build Dependencies (on Windows)
 
-Only needed for firmware packaging (SquashFS tools):
+Only needed for firmware packaging:
 
 ```bash
 wsl.exe -d Ubuntu -u root -- bash -c "
 apt-get update
-apt-get install -y squashfs-tools python3
+apt-get install -y squashfs-tools python3 curl unzip openssl
 "
 ```
 
@@ -168,8 +168,8 @@ make encore
 
 Then deploy `build/encore` to the device by either:
 
-1. **Web UI** (recommended): upload the binary in the dashboard's Update tab. It is staged
-   as `/lsync/encore/encore_next` and promoted on the next boot.
+1. **Web UI** (recommended): upload the binary under **Settings > System > Firmware update** in the
+   dashboard. It is staged as `/lsync/encore/encore_next` and promoted on the next boot.
 2. **SSH**: stage it manually, then reboot:
    ```bash
    cat build/encore | ssh root@<device-ip> 'cat > /run/encore_next'
@@ -177,8 +177,9 @@ Then deploy `build/encore` to the device by either:
    ```
    (Upload to `/run` first; writing directly into `/lsync` over SSH can silently truncate.)
 
-The supervisor promotes a staged binary only after it runs stably, and falls back to the
-previous binary if it crashes at boot, so a bad build costs you one reboot, not a reflash.
+The boot script puts a staged binary in place at the next start. If it crashes within five minutes,
+the supervisor sets it aside and runs the Encore binary from the last full firmware image, so a bad
+build costs you one reboot, not a reflash.
 
 **Do not `kill` the running Encore process to restart it.** A dirty kill leaves WiFi, the
 DSP, and the watchdog in undefined states and can require a USB reflash. Always deploy via
@@ -265,6 +266,5 @@ The MTU is fixed at 400 bytes in the gadget configuration so each frame is a sin
 
 ## Important Rules
 
-1. **Never use `mksquashfs -all-root`** — it destroys file ownership and breaks boot
-2. **Always extract rootfs as root** in WSL to preserve UIDs/GIDs
-3. **The rootfs must fit in 84.8MB** — the NAND partition maximum
+1. **The rootfs must fit in 84.8MB** — the NAND partition maximum. The build stops if it doesn't.
+2. **Everything in the image belongs to root.** The build script passes `-all-root` to `mksquashfs` on purpose, so it doesn't matter which user runs the build.

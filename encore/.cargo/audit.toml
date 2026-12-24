@@ -19,11 +19,21 @@ ignore = [
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
 
-    # rustls-webpki 0.102 via rumqttc 0.24 and librespot-core's hyper-proxy2:
-    # certificate-validation bugs. That copy is only used for MQTT over TLS and
-    # for an HTTPS proxy in librespot, and Encore configures neither.
+    # rustls 0.22 and rustls-webpki 0.102 via librespot-core's hyper-proxy2: bugs
+    # in the TLS client and in certificate validation. That copy only makes
+    # connections when librespot is given a proxy, and Encore never sets one.
+    # hyper-proxy2 has no release that accepts rustls 0.23.
     "RUSTSEC-2026-0049",
     "RUSTSEC-2026-0098",
     "RUSTSEC-2026-0099",
     "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0382",
+
+    # curve25519-dalek 4.1 via boringtun 0.7: wrong results from its AVX-512 code,
+    # which only exists on x86-64. The speaker is ARM, and boringtun only uses
+    # X25519, which the advisory lists as unaffected. Fixed in 5.1, which
+    # boringtun's x25519-dalek 2 does not accept.
+    "RUSTSEC-2026-0620",
 ]

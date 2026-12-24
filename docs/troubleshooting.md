@@ -4,7 +4,7 @@
 
 ### WSL `/tmp` too small
 
-WSL2 defaults to a 32MB `/tmp` tmpfs. If you see out-of-space errors during `make firmware`:
+On some WSL2 setups `/tmp` is a small tmpfs. If you see out-of-space errors during `make firmware`:
 
 ```bash
 # Expand to 512MB (must re-run after each WSL restart)
@@ -14,9 +14,9 @@ mount -o remount,size=512M /tmp
 # tmpfs /tmp tmpfs rw,nosuid,nodev,size=512M 0 0
 ```
 
-### "mksquashfs -all-root" breaks boot
+### Is `mksquashfs -all-root` safe?
 
-**Never** use the `-all-root` flag with mksquashfs. It sets all file UIDs/GIDs to 0, which breaks system services that depend on specific ownership. The build script uses plain `mksquashfs` without this flag.
+Yes. Older versions of this page warned against it, but the build script uses it on purpose. It makes root the owner of every file, so the image is the same no matter which user builds it. Images built this way start normally.
 
 ### Rootfs too large
 
@@ -146,14 +146,14 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 
 > **Do not `kill` the Encore process.** A dirty kill leaves WiFi, the DSP, Bluetooth, and
 > the watchdog in undefined states and can require a USB reflash to recover. To restart,
-> reboot the device (dashboard gear menu or `reboot` over SSH), or restart an individual
-> subsystem from the dashboard's Health panel.
+> reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH).
+> The **Restart** buttons on the Health page don't do anything yet.
 
 ### LED ring not responding
 
 1. Check Encore log for MCU I2C errors: `grep -i mcu /lsync/encore/encore.log`
 2. The MCU communicates over I2C at address 0x36
-3. Reboot the device (dashboard gear menu, or `reboot` over SSH)
+3. Reboot the device (**Settings > System > Reboot** in the dashboard, or `reboot` over SSH)
 
 ### Spotify Connect not appearing
 
@@ -326,10 +326,11 @@ See [usb-access.md](usb-access.md) for the full setup and the gadget build detai
 
 The device can always be recovered via USB boot mode:
 
-1. Unplug the device
-2. Hold reset (pinhole on bottom) while plugging in USB
-3. Release reset, press mic-mute 4 times
-4. Flash stock firmware via `uboot/run.bat`
+1. Connect the USB cable and unplug the power
+2. Hold the reset button (pinhole on the back) and connect the power
+3. Still holding reset, press mic-mute 4 times
+4. Release reset when the light ring shows yellow
+5. Flash the firmware with `uboot/run.bat`
 
 See [flashing.md](flashing.md) for the full procedure.
 
@@ -340,12 +341,12 @@ If `/lsync` is corrupted and causing boot issues, you can format it from U-Boot 
 ## Crash Diagnostics
 
 Encore captures subsystem crashes in a persistent ring buffer at `/lsync/encore/crashes/`.
-Each crash is stored as a timestamped JSON file with the subsystem name, error message,
-and backtrace. The last 16 crashes are retained.
+Each crash is stored as a timestamped JSON file with the subsystem name, the error message,
+and the number of restarts. The last 16 crashes are retained.
 
 ### Viewing Crashes
 
-**Via web dashboard**: The Logs page shows crash history.
+**Via web dashboard**: open **Settings > System > Crash log**.
 
 **Via REST API**:
 ```bash
@@ -364,25 +365,17 @@ cat /lsync/encore/crashes/*.json
 
 ### Debug Mode
 
-Encore supports three debug modes per subsystem, configurable in `config.toml` or via the
-web dashboard:
+You can choose per subsystem what happens after a crash:
 
 | Mode | Behavior |
 |------|----------|
-| `production` | Default. Failed subsystems restart automatically. |
+| `production` | Default. A failed subsystem restarts: audio, network, web, and watchdog always, the others up to three times. |
 | `hold` | Failed subsystems freeze for dashboard inspection instead of restarting. |
-| `trace` | Verbose logging for the subsystem. |
+| `trace` | Accepted, but has no function yet. |
 
-Set via config:
-```toml
-[debug]
-default_mode = "production"
-
-[debug.overrides]
-bluetooth = "hold"
-```
-
-Or at runtime via WebSocket `SetDebugMode` command.
+Set it in the dashboard under **Settings > Network > Developer**, or with the WebSocket command
+`SetDebugMode`. The choice lasts until the next restart. The `[debug]` section in `config.toml`
+is saved, but has no effect at the moment.
 
 ### Hardware Debug API
 
@@ -409,7 +402,8 @@ See [architecture.md](architecture.md) for the full REST API reference.
 
 Encore writes `/lsync/encore/encore.log` for the current boot. At startup the previous
 run's log is rotated to `/lsync/encore/encore.log.prev` (rather than truncated), so the log
-of a run that crashed or was rebooted by the watchdog survives into the next boot.
+of a run that crashed or was rebooted by the watchdog survives into the next boot. The log is also
+rotated when it reaches 16 MB, so the two files together never take more than 32 MB.
 
 If a run dies from an uncaught panic, a one-line record with the file and line is appended
 to `/lsync/encore/panic.log` and flushed to NAND immediately — this is the place to look
@@ -418,10 +412,11 @@ when a binary starts and then disappears, since it survives even a watchdog rebo
 | File | Purpose |
 |------|---------|
 | `/lsync/encore/encore.log` | Encore runtime log (current boot) |
-| `/lsync/encore/encore.log.prev` | Previous boot's log (rotated at startup) |
+| `/lsync/encore/encore.log.prev` | Previous log (rotated at startup or at 16 MB) |
 | `/lsync/encore/panic.log` | Appended panic records (file:line), flushed to disk |
 | `/tmp/supervisor.log` | Supervisor startup/crash log |
 | `/tmp/auto_wifi_firewall.log` | WiFi connection |
 | `/tmp/start_ap.log` | Access point |
-| `/lsync/data1/logs/boot.log` | Persistent boot log |
-| `/lsync/data1/logs/dmesg.log` | Kernel messages at boot |
+| `/lsync/data1/logs/boot.log` | Persistent boot log (the one before is `boot.prev.log`) |
+| `/lsync/data1/logs/dmesg.log` | Kernel messages at boot (`dmesg-30s.log` and `dmesg-120s.log` are taken later) |
+| `/lsync/usbg_boot.log`, `/lsync/usbg_monitor.log` | USB network gadget |

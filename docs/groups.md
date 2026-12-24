@@ -17,8 +17,6 @@ TXT records with:
 - `group` -- the group name (speakers only sync with others in the same group)
 - `channel` -- the channel assignment (`stereo`, `left`, or `right`)
 
-Discovered peers expire after 120 seconds of inactivity.
-
 For speakers on different subnets, you can list static peer IPs in the
 `peers` bootstrap list (see configuration below). Bootstrap peers are
 reconnected every 60 seconds if not already connected. Enter plain IP addresses,

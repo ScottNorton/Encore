@@ -8,6 +8,7 @@ use tracing::warn;
 
 pub struct Quota {
     whose: &'static str,
+    lines: u32,
     /// Since when, and how many lines since then.
     used: Mutex<Option<(Instant, u32)>>,
 }
@@ -17,8 +18,13 @@ impl Quota {
     const PERIOD: Duration = Duration::from_secs(300);
 
     pub const fn new(whose: &'static str) -> Quota {
+        Quota::of(whose, Quota::LINES)
+    }
+
+    /// The same for someone who has more to tell.
+    pub const fn of(whose: &'static str, lines: u32) -> Quota {
         let used = Mutex::new(None);
-        Quota { whose, used }
+        Quota { whose, lines, used }
     }
 
     /// Whether there is room for one more line.
@@ -33,11 +39,11 @@ impl Quota {
             _ => (now, 1),
         };
         *used = Some((since, lines));
-        if lines == Quota::LINES + 1 {
+        if lines == self.lines + 1 {
             let whose = self.whose;
             warn!("{whose}: too much to log, leaving out the next few minutes");
         }
-        lines <= Quota::LINES
+        lines <= self.lines
     }
 }
 

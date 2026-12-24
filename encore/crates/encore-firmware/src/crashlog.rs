@@ -29,7 +29,7 @@ const LOGS: [&str; 7] = [
     "/lsync/usbg_monitor.log",
 ];
 
-/// Whether logs may still be written.
+/// Whether logs may still be written, and what else is noted about phones that come by.
 pub static LOGBOOK: Logbook = Logbook::new();
 
 /// Encore goes on for a moment after a factory reset. What happens then must not start new logs

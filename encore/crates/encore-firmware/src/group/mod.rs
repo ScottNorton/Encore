@@ -18,6 +18,7 @@ pub mod wire;
 
 use crate::audio::mixer::MixerSlot;
 use crate::plugin::desk::{Asker, Desk};
+use crate::plugin::quota::Quota;
 use crate::plugin::settings::SettingsFile;
 use crate::plugin::Volume;
 use crate::subsystem::{Subsystem, SubsystemContext};
@@ -118,6 +119,18 @@ pub enum GroupRole {
     Follower,
 }
 
+/// The other speakers decide how often they give a reason to write to the log.
+static LOG: Quota = Quota::of("Group", 100);
+
+/// For all that they can cause.
+macro_rules! note {
+    ($($what:tt)*) => {
+        if LOG.take() {
+            info!($($what)*);
+        }
+    };
+}
+
 /// What a speaker says to the one that takes new phones for the group, in place of a button.
 const WAIT_FOR_PHONE: &str = "pair";
 
@@ -152,10 +165,6 @@ struct ConnectedPeer {
     packet_loss_pct: u8,
     /// RTT variance for instability detection.
     rtt_variance_us: u64,
-    /// Who this peer receives audio from (relay topology).
-    upstream_id: Option<String>,
-    /// Peers this speaker relays audio to.
-    downstream_ids: Vec<String>,
     /// Hop count from leader.
     hop_count: u8,
     /// Buffer health percentage (follower only, from HealthPing).
@@ -353,7 +362,7 @@ impl GroupSubsystem {
                 clock_offset_us: p.clock.offset_us(),
                 buffer_health: p.buffer_health,
                 hop_count: p.hop_count,
-                is_relay: !p.downstream_ids.is_empty(),
+                is_relay: false,
                 instability_score: (p.rtt_variance_us + p.packet_loss_pct as u64 * 1000) as u32,
             })
             .collect();
@@ -450,9 +459,10 @@ impl GroupSubsystem {
                 election_id,
                 trigger,
             } => {
-                info!(
+                note!(
                     "Group: starting election {} (trigger: {})",
-                    election_id, trigger
+                    election_id,
+                    trigger
                 );
                 peer_mgr.broadcast(&GroupPacket::ElectionStart {
                     election_id: *election_id,
@@ -499,9 +509,11 @@ impl GroupSubsystem {
         drift_ctl: &mut follower::DriftController,
         shared_targets: &leader::SharedTargets,
     ) {
-        info!(
+        note!(
             "Group: election {} result: winner={} source={}",
-            election_id, winner_id, source
+            election_id,
+            winner_id,
+            source
         );
 
         // Record the agreed leader as the incumbent so the next election applies
@@ -512,7 +524,7 @@ impl GroupSubsystem {
         if winner_id == our_id {
             // We won — become leader (election scoring already ensures audio source wins)
             if *role != GroupRole::Leader {
-                info!("Group: we won election, claiming leadership");
+                note!("Group: we won election, claiming leadership");
                 *role = GroupRole::Leader;
                 *leader_id = None;
 
@@ -567,7 +579,7 @@ impl GroupSubsystem {
             drift_ctl.reset();
             jitter_buffer.set_current_leader(leader_fnv(winner_id));
             network_slot.set_active(true);
-            info!(
+            note!(
                 "Group: election lost, entering follower mode (leader={})",
                 winner_id
             );
@@ -635,11 +647,8 @@ impl Subsystem for GroupSubsystem {
         // They end with this function. If it runs again, the ports have to be free.
         let mut servers = JoinSet::new();
 
-        // Start TCP listener. Soloist runs on this speaker, too, and has no business here.
-        #[cfg(target_os = "linux")]
-        servers.spawn(peer_mgr.listen(crate::spotify::room::is_welcome));
-        #[cfg(not(target_os = "linux"))]
-        servers.spawn(peer_mgr.listen(|_| true));
+        // Start TCP listener
+        servers.spawn(peer_mgr.listen());
 
         // UDP socket for audio streaming (fire-and-forget, no backpressure)
         let udp_socket = match UdpSocket::bind((peer::HERE, peer::GROUP_AUDIO_PORT)).await {
@@ -832,15 +841,11 @@ impl Subsystem for GroupSubsystem {
         let mut bootstrap_interval = tokio::time::interval(std::time::Duration::from_secs(60));
         let mut reconnect_interval = tokio::time::interval(std::time::Duration::from_secs(5));
 
-        // mDNS discovery receiver
-        let mut discovery_rx = self.discovery_rx.take();
-
         // Connect to bootstrap peers at startup
         for addr_str in &self.bootstrap_peers {
             if let Ok(addr) = addr_str.parse::<std::net::IpAddr>() {
                 info!("Group: connecting to bootstrap peer {}", addr);
-                // Use a dummy peer_id that sorts before ours to force connection
-                peer_mgr.connect_to_peer(&format!("bootstrap-{}", addr), addr);
+                peer_mgr.connect_to_address(addr);
             }
         }
 
@@ -884,7 +889,7 @@ impl Subsystem for GroupSubsystem {
                                 continue;
                             }
 
-                            info!("Group: peer connected: {} ({}) at {}", name, peer_id, address);
+                            note!("Group: peer connected: {} ({}) at {}", name, peer_id, address);
 
                             // Register writer so PeerManager can send to this peer
                             peer_mgr.add_writer(peer_id.clone(), address, writer);
@@ -901,8 +906,6 @@ impl Subsystem for GroupSubsystem {
                                 packets_received: 0,
                                 packet_loss_pct: 0,
                                 rtt_variance_us: 0,
-                                upstream_id: None,
-                                downstream_ids: Vec::new(),
                                 hop_count: 0,
                                 buffer_health: 100,
                             });
@@ -945,7 +948,7 @@ impl Subsystem for GroupSubsystem {
                                 continue;
                             }
 
-                            info!("Group: peer disconnected: {}", peer_id);
+                            note!("Group: peer disconnected: {}", peer_id);
                             // Save address for reconnect before removing
                             let peer_addr = peers.get(&peer_id).map(|p| p.address);
                             peers.remove(&peer_id);
@@ -964,7 +967,7 @@ impl Subsystem for GroupSubsystem {
 
                             // If the leader disconnected, trigger re-election
                             if leader_id.as_deref() == Some(&peer_id) {
-                                info!("Group: leader disconnected, triggering re-election");
+                                note!("Group: leader disconnected, triggering re-election");
                                 leader_id = None;
                                 if role == GroupRole::Follower {
                                     role = GroupRole::Standalone;
@@ -984,7 +987,7 @@ impl Subsystem for GroupSubsystem {
 
                             // If we're leader and all followers disconnected, stop streaming
                             if role == GroupRole::Leader && peers.is_empty() {
-                                info!("Group: no more followers, returning to standalone");
+                                note!("Group: no more followers, returning to standalone");
                                 role = GroupRole::Standalone;
                                 self.tap_active.store(false, Ordering::Relaxed);
                                 if let Some(h) = leader_task_handle.take() {
@@ -1026,16 +1029,16 @@ impl Subsystem for GroupSubsystem {
                                     }
                                 }
                                 GroupPacket::LeaderClaim { source, claim_time_us: _ } => {
-                                    info!("Group: leader claim from {} (source: {})", peer_id, source);
+                                    note!("Group: leader claim from {} (source: {})", peer_id, source);
 
                                     if role == GroupRole::Leader {
                                         // Conflict: two leaders — lower peer_id wins
                                         if self.peer_id < peer_id {
                                             // We win, reject their claim
-                                            info!("Group: rejecting leader claim from {} (our ID is lower)", peer_id);
+                                            note!("Group: rejecting leader claim from {} (our ID is lower)", peer_id);
                                         } else {
                                             // They win, we yield
-                                            info!("Group: yielding leadership to {} (their ID is lower)", peer_id);
+                                            note!("Group: yielding leadership to {} (their ID is lower)", peer_id);
                                             self.tap_active.store(false, Ordering::Relaxed);
                                             if let Some(h) = leader_task_handle.take() {
                                                 h.abort();
@@ -1056,7 +1059,7 @@ impl Subsystem for GroupSubsystem {
                                         drift_ctl.reset();
                                         jitter_buffer.set_current_leader(leader_fnv(&peer_id));
                                         self.network_slot.set_active(true);
-                                        info!("Group: entered follower mode");
+                                        note!("Group: entered follower mode");
                                     }
 
                                     if let Some(peer) = peers.get_mut(&peer_id) {
@@ -1065,7 +1068,7 @@ impl Subsystem for GroupSubsystem {
                                     self.broadcast_status(role, &peers);
                                 }
                                 GroupPacket::LeaderRelease => {
-                                    info!("Group: leader released by {}", peer_id);
+                                    note!("Group: leader released by {}", peer_id);
                                     if leader_id.as_deref() == Some(&peer_id) {
                                         leader_id = None;
                                         if role == GroupRole::Follower {
@@ -1074,7 +1077,7 @@ impl Subsystem for GroupSubsystem {
                                             jitter_buffer.clear();
                                             drift_ctl.reset();
                                             // Local sources resume via the loop-top edge detector
-                                            info!("Group: returned to standalone");
+                                            note!("Group: returned to standalone");
                                         }
                                     }
                                     if let Some(peer) = peers.get_mut(&peer_id) {
@@ -1118,7 +1121,7 @@ impl Subsystem for GroupSubsystem {
                                         // Skip already-connected peers
                                         if peers.contains_key(&entry.peer_id) { continue; }
 
-                                        peer_mgr.connect_to_peer(&entry.peer_id, entry.address);
+                                        peer_mgr.follow_hint(&entry.peer_id, entry.address);
                                     }
                                 }
                                 GroupPacket::ElectionStart { election_id, trigger: _ } => {
@@ -1146,6 +1149,8 @@ impl Subsystem for GroupSubsystem {
                                     }
                                 }
                                 GroupPacket::ElectionResult { election_id, winner_id, source } => {
+                                    // This speaker would wait for someone who isn't there.
+                                    if winner_id != self.peer_id && !peers.contains_key(&winner_id) { continue; }
                                     let action = election_state.handle_result(election_id, &winner_id, &source);
                                     if let ElectionAction::Winner { election_id: eid, ref winner_id, ref source, winner_score } = action {
                                         Self::apply_election_result(
@@ -1168,22 +1173,13 @@ impl Subsystem for GroupSubsystem {
                                         peer.packet_loss_pct = packet_loss_pct;
                                     }
                                 }
-                                GroupPacket::RelayAssignment { target_peer_id, relay_peer_id } => {
-                                    if !peers.contains_key(&target_peer_id) { continue; }
-                                    info!("Group: relay assignment: {} via {}", target_peer_id, relay_peer_id);
-                                    if let Some(peer) = peers.get_mut(&target_peer_id) {
-                                        peer.upstream_id = Some(relay_peer_id.clone());
-                                    }
-                                    if let Some(relay_peer) = peers.get_mut(&relay_peer_id) {
-                                        if !relay_peer.downstream_ids.contains(&target_peer_id) {
-                                            relay_peer.downstream_ids.push(target_peer_id);
-                                        }
-                                    }
+                                GroupPacket::RelayAssignment { .. } => {
+                                    // Nobody sends this yet, see `relay.rs`.
                                 }
                                 GroupPacket::VolumeSync { master_volume, originator } => {
                                     // Anti-loop: don't apply if we originated this
                                     if originator != self.peer_id {
-                                        info!("Group: volume sync from {}: {}", originator, master_volume);
+                                        note!("Group: volume sync from {}: {}", originator, master_volume);
                                         self.volume.set_here(master_volume);
                                     }
                                 }
@@ -1191,7 +1187,7 @@ impl Subsystem for GroupSubsystem {
                                     if action == WAIT_FOR_PHONE {
                                         // Bluetooth knows whether this speaker takes phones. If
                                         // not, it asks the one that does, which has a lower ID.
-                                        info!("Group: {} wants to pair a new phone", peer_id);
+                                        note!("Group: {} wants to pair a new phone", peer_id);
                                         self.wait_for_phone();
                                         continue;
                                     }
@@ -1589,7 +1585,7 @@ impl Subsystem for GroupSubsystem {
                         peer_mgr.remove_writer(&dead_id);
 
                         if leader_id.as_deref() == Some(&dead_id) {
-                            info!("Group: leader timed out, triggering re-election");
+                            note!("Group: leader timed out, triggering re-election");
                             leader_id = None;
                             if role == GroupRole::Follower {
                                 role = GroupRole::Standalone;
@@ -1674,7 +1670,7 @@ impl Subsystem for GroupSubsystem {
 
                 // ── mDNS discovery: auto-connect discovered peers ──
                 disc_event = async {
-                    if let Some(ref mut rx) = discovery_rx {
+                    if let Some(ref mut rx) = self.discovery_rx {
                         rx.recv().await
                     } else {
                         std::future::pending::<Option<discovery::DiscoveryEvent>>().await
@@ -1698,7 +1694,7 @@ impl Subsystem for GroupSubsystem {
                         if self.enabled
                             && (self.party_mode || disc.group_name == self.group_name || disc.group_name.is_empty())
                         {
-                            info!("Group: mDNS discovered peer {} ({}) at {}", disc.name, disc.peer_id, disc.address);
+                            note!("Group: mDNS discovered peer {} ({}) at {}", disc.name, disc.peer_id, disc.address);
                             peer_mgr.connect_to_peer(&disc.peer_id, disc.address);
                         }
                     }
@@ -1726,10 +1722,10 @@ impl Subsystem for GroupSubsystem {
                         }
                         // Max 5 attempts
                         if attempts >= 5 {
-                            info!("Group: giving up reconnect to {} after {} attempts", pid, attempts);
+                            note!("Group: giving up reconnect to {} after {} attempts", pid, attempts);
                             continue;
                         }
-                        info!("Group: reconnecting to {} (attempt {})", pid, attempts + 1);
+                        note!("Group: reconnecting to {} (attempt {})", pid, attempts + 1);
                         peer_mgr.connect_to_peer(&pid, addr);
                         // Exponential backoff: 3s, 6s, 12s, 24s, 48s
                         let backoff = std::time::Duration::from_secs(3 * (1 << attempts));
@@ -1747,7 +1743,7 @@ impl Subsystem for GroupSubsystem {
                             // Only reconnect if not already connected to anyone at this address
                             let already_connected = peers.values().any(|p| p.address == addr);
                             if !already_connected {
-                                peer_mgr.connect_to_peer(&format!("bootstrap-{}", addr), addr);
+                                peer_mgr.connect_to_address(addr);
                             }
                         }
                     }

@@ -16,9 +16,12 @@ use std::io;
 const MAGIC: [u8; 2] = *b"HG";
 /// Wire protocol version.
 const VERSION: u8 = 1;
-/// Maximum payload size (1 MB) — prevents OOM on malformed packets.
-/// The longest are lists of speakers, and pieces of sound from older versions.
+/// Maximum payload size — prevents OOM on malformed packets. The longest are lists of speakers, and pieces of sound from older versions.
 const MAX_PAYLOAD: u32 = 16 * 1024;
+/// IDs, and what somebody wants or where it comes from.
+const LONGEST_WORD: usize = super::peer::LONGEST_ID;
+/// More doesn't fit into the announcement on the network.
+const LONGEST_GROUP_NAME: usize = 249;
 /// How many speakers one message can name.
 const MOST_IN_GOSSIP: usize = super::peer::MOST_PEERS;
 
@@ -456,6 +459,14 @@ pub fn read_header(header: &[u8; HEADER_SIZE]) -> io::Result<(Option<PacketType>
     Ok((ptype, seq, payload_len))
 }
 
+/// Text from another speaker. It may end up in the log, or be kept.
+fn text(bytes: &[u8], most: usize) -> String {
+    let bytes = &bytes[..bytes.len().min(most)];
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    encore_common::service::tidy(&mut text, most);
+    text
+}
+
 /// Decode a payload buffer into a GroupPacket, given the packet type.
 pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPacket> {
     match ptype {
@@ -494,7 +505,7 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
             if payload.len() < 2 + src_len + 8 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let source = String::from_utf8_lossy(&payload[2..2 + src_len]).into_owned();
+            let source = text(&payload[2..2 + src_len], LONGEST_WORD);
             let claim_time_us =
                 u64::from_le_bytes(payload[2 + src_len..2 + src_len + 8].try_into().unwrap());
             Ok(GroupPacket::LeaderClaim {
@@ -571,7 +582,7 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
                 if pos + id_len + 4 + 2 + 2 > payload.len() {
                     break;
                 }
-                let peer_id = String::from_utf8_lossy(&payload[pos..pos + id_len]).into_owned();
+                let peer_id = text(&payload[pos..pos + id_len], LONGEST_WORD);
                 pos += id_len;
                 let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
                     payload[pos],
@@ -588,8 +599,7 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
                 if pos + group_len + 1 > payload.len() {
                     break;
                 }
-                let group_name =
-                    String::from_utf8_lossy(&payload[pos..pos + group_len]).into_owned();
+                let group_name = text(&payload[pos..pos + group_len], LONGEST_GROUP_NAME);
                 pos += group_len;
                 let channel = ChannelAssignment::from_u8(payload[pos]);
                 pos += 1;
@@ -612,7 +622,7 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
             if payload.len() < 6 + trig_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let trigger = String::from_utf8_lossy(&payload[6..6 + trig_len]).into_owned();
+            let trigger = text(&payload[6..6 + trig_len], LONGEST_WORD);
             Ok(GroupPacket::ElectionStart {
                 election_id,
                 trigger,
@@ -628,7 +638,7 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
             if payload.len() < 14 + id_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let peer_id = String::from_utf8_lossy(&payload[14..14 + id_len]).into_owned();
+            let peer_id = text(&payload[14..14 + id_len], LONGEST_WORD);
             Ok(GroupPacket::ElectionVote {
                 election_id,
                 score,
@@ -644,16 +654,17 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
             if payload.len() < 6 + winner_len + 2 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let winner_id = String::from_utf8_lossy(&payload[6..6 + winner_len]).into_owned();
+            let winner_id = text(&payload[6..6 + winner_len], LONGEST_WORD);
             let source_len =
                 u16::from_le_bytes(payload[6 + winner_len..8 + winner_len].try_into().unwrap())
                     as usize;
             if payload.len() < 8 + winner_len + source_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let source =
-                String::from_utf8_lossy(&payload[8 + winner_len..8 + winner_len + source_len])
-                    .into_owned();
+            let source = text(
+                &payload[8 + winner_len..8 + winner_len + source_len],
+                LONGEST_WORD,
+            );
             Ok(GroupPacket::ElectionResult {
                 election_id,
                 winner_id,
@@ -680,16 +691,17 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
             if payload.len() < 2 + target_len + 2 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let target_peer_id = String::from_utf8_lossy(&payload[2..2 + target_len]).into_owned();
+            let target_peer_id = text(&payload[2..2 + target_len], LONGEST_WORD);
             let relay_len =
                 u16::from_le_bytes(payload[2 + target_len..4 + target_len].try_into().unwrap())
                     as usize;
             if payload.len() < 4 + target_len + relay_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let relay_peer_id =
-                String::from_utf8_lossy(&payload[4 + target_len..4 + target_len + relay_len])
-                    .into_owned();
+            let relay_peer_id = text(
+                &payload[4 + target_len..4 + target_len + relay_len],
+                LONGEST_WORD,
+            );
             Ok(GroupPacket::RelayAssignment {
                 target_peer_id,
                 relay_peer_id,
@@ -704,7 +716,7 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
             if payload.len() < 3 + orig_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let originator = String::from_utf8_lossy(&payload[3..3 + orig_len]).into_owned();
+            let originator = text(&payload[3..3 + orig_len], LONGEST_WORD);
             Ok(GroupPacket::VolumeSync {
                 master_volume,
                 originator,
@@ -718,14 +730,13 @@ pub fn decode_payload(ptype: PacketType, payload: &[u8]) -> io::Result<GroupPack
             if payload.len() < 2 + src_len + 2 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let source = String::from_utf8_lossy(&payload[2..2 + src_len]).into_owned();
+            let source = text(&payload[2..2 + src_len], LONGEST_WORD);
             let act_len =
                 u16::from_le_bytes(payload[2 + src_len..4 + src_len].try_into().unwrap()) as usize;
             if payload.len() < 4 + src_len + act_len {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "short payload"));
             }
-            let action =
-                String::from_utf8_lossy(&payload[4 + src_len..4 + src_len + act_len]).into_owned();
+            let action = text(&payload[4 + src_len..4 + src_len + act_len], LONGEST_WORD);
             Ok(GroupPacket::PlayPause { source, action })
         }
     }
@@ -986,6 +997,27 @@ mod tests {
         // payload_len = 2MB (exceeds MAX_PAYLOAD)
         header[8..12].copy_from_slice(&2_000_000u32.to_le_bytes());
         assert!(read_header(&header).is_err());
+    }
+
+    #[test]
+    fn a_message_cant_bring_much() {
+        let long = "x\n".repeat(1_000);
+        let entry = GossipEntry {
+            peer_id: long.clone(),
+            address: [192, 0, 2, 1].into(),
+            port: 48200,
+            group_name: "Home".into(),
+            channel: ChannelAssignment::Stereo,
+        };
+        let peers = vec![entry; MOST_IN_GOSSIP + 5];
+        let data = encode(&GroupPacket::PeerGossip { peers }, 0);
+        let decoded = decode_payload(PacketType::PeerGossip, &data[HEADER_SIZE..]).unwrap();
+        let GroupPacket::PeerGossip { peers } = decoded else {
+            panic!("{decoded:?}");
+        };
+        assert_eq!(peers.len(), MOST_IN_GOSSIP);
+        assert_eq!(peers[0].peer_id, "x ".repeat(LONGEST_WORD / 2));
+        assert_eq!(peers[0].group_name, "Home");
     }
 
     #[test]

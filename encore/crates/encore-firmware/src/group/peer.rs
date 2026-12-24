@@ -8,6 +8,8 @@
 
 use super::wire::{self, ChannelAssignment, GroupPacket, PacketType, HEADER_SIZE};
 use crate::plugin::quota::Quota;
+#[cfg(target_os = "linux")]
+use crate::spotify::room::{is_here, is_welcome};
 use crate::tickets::{Ticket, Tickets};
 use anyhow::{bail, ensure, Context, Result};
 use encore_common::service::tidy;
@@ -22,6 +24,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{info, trace, warn};
+
+#[cfg(not(target_os = "linux"))]
+fn is_here(_: IpAddr) -> bool {
+    false
+}
+#[cfg(not(target_os = "linux"))]
+fn is_welcome(_: SocketAddr) -> bool {
+    true
+}
 
 /// TCP listen port for group mesh control connections.
 pub const GROUP_PORT: u16 = 48200;
@@ -38,13 +49,16 @@ pub const HERE: Ipv4Addr = if cfg!(test) {
 pub const MOST_PEERS: usize = 32;
 /// Places for speakers that come back before anyone has noticed that they were gone.
 const SPARE: usize = 8;
+/// How many speakers may be called at the same time because a member has named them. They may not
+/// exist, and mustn't keep the others waiting.
+const MOST_HINTS: usize = 8;
 const MOST_FROM_ONE_ADDRESS: usize = 4;
-/// How long the other side may take to say who it is.
-const INTRODUCTION: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-/// Someone who takes nothing any more for this long is gone. Bluetooth can hold up the Wi-Fi of a
-/// speaker for more than ten seconds.
+/// How long the other side may take to say who it is, and to answer at all. Bluetooth can hold up
+/// the Wi-Fi of a speaker for more than ten seconds.
+const INTRODUCTION: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+/// Someone who takes nothing any more for this long is gone.
 const STUCK: Duration = Duration::from_secs(30);
-const LONGEST_ID: usize = 64;
+pub const LONGEST_ID: usize = 64;
 pub const LONGEST_NAME: usize = 64;
 /// The others decide how often they give a reason to write to the log.
 static LOG: Quota = Quota::new("Group");
@@ -138,6 +152,8 @@ pub struct PeerManager {
     writers: HashMap<String, PeerWriter>,
     /// For the connections that this speaker is making.
     calls: Tickets,
+    /// The same for those that a member has named.
+    hints: Tickets,
     failures: Failures,
     event_tx: mpsc::Sender<PeerEvent>,
     event_rx: Option<mpsc::Receiver<PeerEvent>>,
@@ -151,6 +167,7 @@ impl PeerManager {
             us: Arc::new(Introduction { id, name, channel }),
             writers: HashMap::new(),
             calls: Tickets::new(1, MOST_PEERS),
+            hints: Tickets::new(1, MOST_HINTS),
             failures: Failures::default(),
             event_tx,
             event_rx: Some(event_rx),
@@ -163,20 +180,22 @@ impl PeerManager {
         self.event_rx.take().expect("event_rx already taken")
     }
 
-    /// Lets other speakers in. `is_welcome` says whether an address may connect at all.
-    pub fn listen(
-        &self,
-        is_welcome: fn(SocketAddr) -> bool,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    /// Lets other speakers in. Soloist runs on this speaker, too, and has no business here.
+    pub fn listen(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let (us, event_tx) = (self.us.clone(), self.event_tx.clone());
         let failures = self.failures.clone();
         async move {
-            let listener = match TcpListener::bind((HERE, GROUP_PORT)).await {
-                Ok(l) => l,
-                Err(e) => {
-                    warn!("Group: failed to bind TCP listener on port {GROUP_PORT}: {e}");
-                    return;
+            let mut has_failed = false;
+            let listener = loop {
+                match TcpListener::bind((HERE, GROUP_PORT)).await {
+                    Ok(listener) => break listener,
+                    Err(e) if !has_failed => {
+                        warn!("Group: port {GROUP_PORT} isn't free, trying again: {e}");
+                        has_failed = true;
+                    }
+                    Err(_) => {}
                 }
+                sleep(Duration::from_secs(5)).await;
             };
             info!("Group: listening on port {}", GROUP_PORT);
             serve(listener, is_welcome, us, event_tx, failures).await
@@ -185,19 +204,40 @@ impl PeerManager {
 
     /// Initiate a connection to a discovered peer (if we should be the initiator).
     pub fn connect_to_peer(&mut self, peer_id: &str, address: IpAddr) {
+        if self.should_call(peer_id) {
+            // One attempt at a time is enough. Others will be made if this one fails.
+            let ticket = self.calls.take(address);
+            self.call(address, ticket, true);
+        }
+    }
+
+    /// The same, if a member says that there is one.
+    pub fn follow_hint(&mut self, peer_id: &str, address: IpAddr) {
+        if self.should_call(peer_id) {
+            let ticket = self.hints.take(address);
+            self.call(address, ticket, false);
+        }
+    }
+
+    /// The same, if nobody knows who is there.
+    pub fn connect_to_address(&mut self, address: IpAddr) {
+        let ticket = self.calls.take(address);
+        self.call(address, ticket, true);
+    }
+
+    fn should_call(&self, peer_id: &str) -> bool {
         // Only the speaker with the smaller peer_id initiates
-        if self.us.id.as_str() >= peer_id {
-            return;
-        }
-        // Don't reconnect if already connected
-        if self.writers.contains_key(peer_id) || self.writers.len() >= MOST_PEERS {
-            return;
-        }
-        // One attempt at a time is enough. Others will be made if this one fails.
-        let Some(ticket) = self.calls.take(address) else {
+        self.us.id.as_str() < peer_id && !self.writers.contains_key(peer_id)
+    }
+
+    fn call(&self, address: IpAddr, ticket: Option<Ticket>, tells: bool) {
+        let Some(ticket) = ticket.filter(|_| self.writers.len() < MOST_PEERS) else {
             return;
         };
-
+        // Something else could be at the port, such as Soloist, and pose as a speaker.
+        if is_here(address) {
+            return;
+        }
         let (us, event_tx) = (self.us.clone(), self.event_tx.clone());
         let failures = self.failures.clone();
         tokio::spawn(async move {
@@ -210,7 +250,8 @@ impl PeerManager {
             drop(ticket);
             match met.context("no answer").and_then(|met| met) {
                 Ok((stream, them)) => converse(stream, address, them, event_tx).await,
-                Err(why) => failures.tell(address, format!("{why:#}")),
+                Err(why) if tells => failures.tell(address, format!("{why:#}")),
+                Err(_) => {}
             }
         });
     }
@@ -552,6 +593,19 @@ mod tests {
         assert!(
             matches!(gone, Some(PeerEvent::Disconnected { connection: c, .. }) if c == connection)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn this_speaker_doesnt_call_itself() {
+        let mut us = PeerManager::new("a".into(), "Kitchen".into(), ChannelAssignment::Stereo);
+        for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            us.connect_to_peer("z", address.into());
+            us.follow_hint("z", address.into());
+            us.connect_to_address(address.into());
+        }
+        sleep(Duration::from_millis(200)).await;
+        assert!(us.failures.list().is_empty(), "nothing was tried");
     }
 
     #[test]

@@ -829,7 +829,8 @@ fn save_link_keys_to_file(keys: &[LinkKey]) -> Result<()> {
         file.sync_all()?; // some file systems only say here that they are full
         std::fs::rename(&tmp, BT_KEYS_PATH)
     };
-    write().inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
+    let written = crate::crashlog::LOGBOOK.write(write);
+    written.inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
     Ok(())
 }
 

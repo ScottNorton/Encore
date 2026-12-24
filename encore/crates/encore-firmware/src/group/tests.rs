@@ -134,7 +134,13 @@ async fn a_crowd_cant_take_over() {
             master_volume: 20,
             originator: "a1".into(),
         };
-        for said in [&pair, &volume] {
+        // But nobody can make this speaker wait for one that doesn't exist.
+        let ghost = GroupPacket::ElectionResult {
+            election_id: 1,
+            winner_id: "ghost".into(),
+            source: "elected".into(),
+        };
+        for said in [&ghost, &pair, &volume] {
             members[0].write_all(&wire::encode(said, 2)).await.unwrap();
         }
         let request = timeout(Duration::from_secs(5), asked.recv()).await.unwrap();
@@ -144,7 +150,8 @@ async fn a_crowd_cant_take_over() {
         members.pop();
         until(&mut news, |s| s.peers.len() < MOST_PEERS).await;
         members.push(join(100, &GroupPacket::Heartbeat).await);
-        until(&mut news, |s| s.peers.iter().any(|p| p.peer_id == "a100")).await;
+        let is_back = |s: &GroupStatus| s.peers.iter().any(|p| p.peer_id == "a100");
+        until(&mut news, |s| is_back(s) && s.role == "standalone").await;
         assert_eq!(*loudness.borrow(), 20);
         stop.send(()).unwrap();
     };

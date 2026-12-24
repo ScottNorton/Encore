@@ -404,6 +404,11 @@ pub fn is_welcome(peer: SocketAddr) -> bool {
     }
 }
 
+/// Whether this is an address of this speaker. If nobody knows, it is.
+pub fn is_here(address: IpAddr) -> bool {
+    own_addresses().map_or(true, |ours| is_own(address, &ours))
+}
+
 fn is_own(address: IpAddr, ours: &[IpAddr]) -> bool {
     let address = address.to_canonical();
     address.is_loopback() || address.is_unspecified() || ours.contains(&address)

@@ -43,10 +43,12 @@ happen when the current leader disconnects or times out.
 
 Each speaker computes an election score based on:
 
-1. **Average RTT** to all connected peers (lower is better -- the most central
+1. **Whether it has any music.** A speaker without can't win against one that
+   does.
+2. **Average RTT** to all connected peers (lower is better -- the most central
    speaker wins)
-2. **Uptime** (longer uptime earns a stability bonus of up to 1,000,000 points)
-3. **Peer ID hash** (deterministic tiebreaker via FNV-1a)
+3. **Uptime** (longer uptime earns a stability bonus of up to 1,000,000 points)
+4. **Peer ID hash** (deterministic tiebreaker via FNV-1a)
 
 The lowest score wins. All peers cast votes, and the election resolves when
 either all votes are collected or a 1.5-second timeout expires. A 5-second
@@ -115,9 +117,13 @@ but nothing produces a relay tree yet.
 
 ### Volume Sync
 
-Volume changes (from the volume ring or web UI) are broadcast to all peers
-with an originator ID to prevent feedback loops. Every speaker in the group
-stays at the same volume.
+Volume changes from the volume ring, the web UI, Spotify and Home Assistant's
+group volume are broadcast to all peers with an originator ID to prevent
+feedback loops.
+
+A phone that is connected over Bluetooth only changes its own speaker, and so
+does Home Assistant's normal volume. That is how one speaker can be quieter than
+the others, until someone changes the volume of the whole group.
 
 This is the only configuration synced across speakers in a group, and syncs across all groups in party mode. Returns to local group defaults when party mode it turned off.
 

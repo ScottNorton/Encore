@@ -17,9 +17,9 @@ The Encore integrates with Home Assistant via MQTT auto-discovery and the Wyomin
 ## Setup
 
 1. Open the Encore web dashboard (http://device-ip)
-2. Go to Settings
-3. Enter your MQTT broker IP address
-4. Click Save — the HA bridge restarts automatically
+2. Go to Settings, Services
+3. Enter the IP address of your MQTT broker, and save
+4. Restart the speaker under Settings, System
 
 ## Auto-Discovered Entities
 
@@ -53,7 +53,7 @@ The Encore can run a Wyoming protocol satellite on port 10700, enabling voice as
 
 ### Setup
 
-1. In the Encore dashboard, open the Wyoming Voice Satellite settings
+1. In the Encore dashboard, go to Settings, Services, Wyoming Voice Satellite
 2. Enter your **Home Assistant IP Address**, turn on **Enabled**, and save
 3. In Home Assistant, go to Settings → Devices & Services
 4. Add integration: **Wyoming Protocol**
@@ -83,7 +83,7 @@ For advanced use or custom automations:
 | `encore/number/volume/set` | ← HA | Volume control (integer 0-100) |
 | `encore/number/volume/state` | → HA | Current volume |
 | `encore/select/effect/set` | ← HA | LED effect selection |
-| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous), for whatever plays or played last |
+| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous), for whatever plays or played last. In a group, only the speaker that leads carries them out, so set up MQTT on every speaker |
 | `encore/sensor/cpu/state` | → HA | CPU usage percentage |
 | `encore/sensor/memory/state` | → HA | Memory usage percentage |
 | `encore/sensor/wifi/state` | → HA | WiFi signal strength (dBm) |

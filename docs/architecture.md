@@ -131,14 +131,16 @@ rejected, and CORS is limited to that same allowlist.
 | `/api/reboot` | POST | Sync filesystems and reboot |
 | `/api/setup` | GET | Check setup mode status |
 | `/api/setup/complete` | POST | Finalize first-boot setup |
+| `/api/services/{id}` | POST | Change a setting of a service, or switch it on or off. See [plugins.md](plugins.md) |
+| `/api/spotify` | POST, DELETE | Set Spotify up with a key, or remove it. See [spotify.md](spotify.md) |
 | `/ca.crt` | GET | Download TLS CA certificate |
-| `/api/ws` | GET | WebSocket upgrade for real-time telemetry |
+| `/ws` | GET | WebSocket upgrade for real-time telemetry |
 
 Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](troubleshooting.md).
 
 ## WebSocket Protocol
 
-The WebSocket at `/api/ws` carries bidirectional messages:
+The WebSocket at `/ws` carries bidirectional messages:
 
 - **ServerMsg** (firmware → dashboard): system status, subsystem health, audio levels,
   spectrum/waveform data, music services and what they play, Bluetooth events, LED state, crash reports,
@@ -155,10 +157,9 @@ type definitions.
 
 The web dashboard is a single-page WASM application (`encore-wasm` crate) embedded in the Encore binary via `rust-embed`. It provides:
 
-- 8 tab pages: dashboard, assistant, spotify, audio, lights, bluetooth, speakers, network — the spotify, bluetooth, and speakers tabs are hidden when their subsystems are disabled in config. Setup is a separate full-screen mode (hides tab navigation) shown on first boot.
-- 7 gear-menu panels: config, health, crashes, logs, update, reboot, about
+- Five destinations: Stage (what plays, on whichever service), Sound, Lights, Groups, and Settings. Settings has Network, Devices, Services and System. Setup is a separate full-screen mode (hides navigation) shown on first boot.
 - Canvas 2D graphics: LED ring visualization, VU meter, EQ curve, sparkline, knob
-- Real-time telemetry via WebSocket (`/api/ws`)
+- Real-time telemetry via WebSocket (`/ws`)
 - PWA with offline support
 
 ## Wake Word Framework
@@ -211,7 +212,7 @@ For cross-subnet discovery (where mDNS doesn't reach), static bootstrap peers ca
 
 ### Leader Election
 
-When audio starts playing on a speaker, it triggers a leader election. The election uses RTT-based scoring — the speaker with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Only Spotify and Bluetooth audio sources trigger elections; Wyoming TTS playback does not.
+When audio starts playing on a speaker, it triggers a leader election. The election uses RTT-based scoring — the speaker with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Every music service triggers elections. The assistant's voice does not.
 
 ### Audio Streaming
 

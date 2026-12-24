@@ -146,14 +146,14 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 
 > **Do not `kill` the Encore process.** A dirty kill leaves WiFi, the DSP, Bluetooth, and
 > the watchdog in undefined states and can require a USB reflash to recover. To restart,
-> reboot the device (dashboard gear menu or `reboot` over SSH), or restart an individual
-> subsystem from the dashboard's Health panel.
+> reboot the device (Settings, System in the dashboard, or `reboot` over SSH), or restart an
+> individual subsystem from the dashboard's Health panel.
 
 ### LED ring not responding
 
 1. Check Encore log for MCU I2C errors: `grep -i mcu /lsync/encore/encore.log`
 2. The MCU communicates over I2C at address 0x36
-3. Reboot the device (dashboard gear menu, or `reboot` over SSH)
+3. Reboot the device (Settings, System in the dashboard, or `reboot` over SSH)
 
 ### Spotify Connect not appearing
 

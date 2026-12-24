@@ -117,6 +117,9 @@ listed below.
 - **It can fail.** After an error or a panic it goes silent and is started again. If that happens three
   times, it waits until someone uses its switch. The other services don't notice.
 
+Spotify (`spotify/life.rs`) is the example to follow. Bluetooth is older than the socket: it has a card
+and a `Plug`, but runs by itself, so its switch only takes effect after a restart.
+
 Music services get no access to the microphones. A `Plug` has none, and a pull request that adds one
 to a music service won't be merged.
 

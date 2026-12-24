@@ -30,8 +30,8 @@ On launch, the app shows a **Connect** screen:
 3. In the Tauri app (not browser), you can also tap **Scan Network** to discover speakers
    via mDNS. Discovered speakers appear as clickable items.
 
-Once connected, you get the full dashboard -- the same 8 tab pages, gear menu, setup wizard,
-and real-time WebSocket telemetry as the browser version.
+Once connected, you get the full dashboard -- the same pages, setup wizard, and real-time
+WebSocket telemetry as the browser version.
 
 On desktop, the standard title bar is replaced with custom window controls (minimize,
 maximize, close) drawn by the WASM layer. The default window size is 420x800, sized

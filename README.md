@@ -145,6 +145,7 @@ The two other lights work as they did in the original firmware:
 | Front | Amber, blinking fast | The speaker's own WiFi is waiting for you to set it up |
 | Front | White, blinking fast | An update is being installed. Don't unplug the speaker |
 | Bluetooth button | On | A phone is connected |
+| Bluetooth button | Blinks slowly | Waiting for a new phone, for two minutes. Press the button to start, and again to stop |
 
 ### Network
 

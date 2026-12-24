@@ -18,6 +18,17 @@ pub enum Front {
     WifiSetup,
 }
 
+/// What the light at the Bluetooth button says.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Bluetooth {
+    #[default]
+    Off,
+    /// Blinks slowly: somebody pressed the button, and the speaker waits for a new phone.
+    Pairing,
+    /// On: a phone is connected.
+    Connected,
+}
+
 static UPDATING: AtomicBool = AtomicBool::new(false);
 
 /// An update that is being installed. Until it is dropped, the light in front blinks white:
@@ -46,7 +57,7 @@ impl Drop for Update {
 #[derive(Default)]
 pub struct Lights {
     pub front: Front,
-    pub phone_connected: bool,
+    pub bluetooth: Bluetooth,
     shown: Option<[Light; 3]>,
 }
 
@@ -66,10 +77,10 @@ impl Lights {
             Front::Ready => (Light::Off, Light::On),
             Front::WifiSetup => (Light::FastBlink, Light::Off),
         };
-        let bluetooth = if self.phone_connected {
-            Light::On
-        } else {
-            Light::Off
+        let bluetooth = match self.bluetooth {
+            Bluetooth::Off => Light::Off,
+            Bluetooth::Pairing => Light::SlowBlink,
+            Bluetooth::Connected => Light::On,
         };
         [amber, white, bluetooth]
     }
@@ -78,7 +89,7 @@ impl Lights {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcu::Light::{FastBlink, Off, On};
+    use crate::mcu::Light::{FastBlink, Off, On, SlowBlink};
 
     #[test]
     fn lights_show_what_they_did_in_the_original_firmware() {
@@ -88,7 +99,9 @@ mod tests {
         assert_eq!(lights.now(false), [Off, On, Off]);
         lights.front = Front::WifiSetup;
         assert_eq!(lights.now(false), [FastBlink, Off, Off]);
-        lights.phone_connected = true;
+        lights.bluetooth = Bluetooth::Pairing;
+        assert_eq!(lights.now(false), [FastBlink, Off, SlowBlink]);
+        lights.bluetooth = Bluetooth::Connected;
         assert_eq!(lights.now(false), [FastBlink, Off, On]);
         // An update is more important than anything about the network.
         assert_eq!(lights.now(true), [Off, FastBlink, On]);

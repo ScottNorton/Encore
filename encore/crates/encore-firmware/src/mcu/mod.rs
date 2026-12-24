@@ -32,12 +32,13 @@ const CMD_HEARTBEAT: [u8; 6] = [0x24, 0xF8, 0xE3, 0x01, 0x50, 0xF4];
 const CMD_DEVICE_COLOR: [u8; 6] = [0x25, 0x00, 0x00, 0x00, 0x00, 0x00];
 const CMD_STATUS_QUERY: [u8; 6] = [0x26, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-/// What one of the single lights does. The MCU also knows 2 (dim) and 3 (blink slowly).
+/// What one of the single lights does. The MCU also knows 2, which is dim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Light {
     Off = 0,
     On = 1,
+    SlowBlink = 3,
     FastBlink = 4,
 }
 

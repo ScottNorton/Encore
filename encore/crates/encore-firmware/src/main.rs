@@ -795,6 +795,7 @@ async fn main() -> anyhow::Result<()> {
             let spotify_tx_btn = spotify_cmd_tx.clone();
             let audio_tx_btn = audio_cmd_tx.clone();
             let led_tx_btn = led_tx.clone();
+            let bt_cmd_tx_btn = bt_cmd_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
             let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -832,7 +833,11 @@ async fn main() -> anyhow::Result<()> {
                             let _ = network_cmd_tx_btn.try_send(network::NetworkCmd::EnterApMode);
                         }
                         led::ButtonAction::BluetoothToggle => {
-                            info!("Button: BT pairing not available on this hardware");
+                            info!("Button: Bluetooth");
+                            let pairing = encore_common::protocol::BtAction::TogglePairing;
+                            if bt_cmd_tx_btn.try_send(pairing).is_err() {
+                                info!("Button: Bluetooth is switched off or busy");
+                            }
                         }
                     }
                 }

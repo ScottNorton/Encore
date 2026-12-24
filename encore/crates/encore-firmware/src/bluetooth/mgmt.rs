@@ -508,8 +508,8 @@ impl MgmtSocket {
             BtAction::Transport { .. } => {
                 // Handled in the subsystem loop (needs the AVCTP socket).
             }
-            BtAction::RequestStatus => {
-                // Handled in the subsystem loop (it owns broadcast_bt_status).
+            BtAction::RequestStatus | BtAction::TogglePairing => {
+                // Handled in the subsystem loop (it knows the state).
             }
             BtAction::Connect { addr } => {
                 // An A2DP sink doesn't open the media stream itself, but it can

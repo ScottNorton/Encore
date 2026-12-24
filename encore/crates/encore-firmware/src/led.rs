@@ -4,7 +4,7 @@
 //! and writes 39-byte frames to the MCU via I2C.
 
 use crate::audio::subsystem::AudioCmd;
-use crate::lights::{Front, Lights};
+use crate::lights::{Bluetooth, Front, Lights};
 use crate::mcu::{Mcu, McuEvent, LED_COUNT, LED_FRAME_SIZE};
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
@@ -32,8 +32,8 @@ pub enum LedCmd {
     SetVolStep(u8),
     /// The connection has changed, for the light in front.
     Front(Front),
-    /// A phone has connected or disconnected, for the light at the Bluetooth button.
-    PhoneConnected(bool),
+    /// Bluetooth has changed, for the light at its button.
+    Bluetooth(Bluetooth),
 }
 
 /// Physical button actions routed from MCU events to main.rs.
@@ -437,7 +437,7 @@ impl Subsystem for LedSubsystem {
                             }
                         }
                         Some(LedCmd::Front(front)) => lights.front = front,
-                        Some(LedCmd::PhoneConnected(yes)) => lights.phone_connected = yes,
+                        Some(LedCmd::Bluetooth(bluetooth)) => lights.bluetooth = bluetooth,
                         Some(LedCmd::SetVolStep(step)) => {
                             self.vol_step = step.clamp(1, 5);
                             debug!("LED: vol_step -> {}", self.vol_step);

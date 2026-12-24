@@ -120,6 +120,11 @@ impl Turns {
         self.players[i].resume
     }
 
+    /// Whether it had to make way, but hasn't stopped yet.
+    pub fn is_leaving(&self, i: usize) -> bool {
+        self.players[i].leaving.is_some()
+    }
+
     /// Someone has stopped it, so it isn't going to carry on after the assistant either.
     pub fn dismiss(&mut self, i: usize) {
         let p = &mut self.players[i];

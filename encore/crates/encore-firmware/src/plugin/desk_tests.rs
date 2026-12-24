@@ -299,6 +299,31 @@ fn the_button_stops_what_plays_and_goes_on_with_what_played_last() {
 }
 
 #[test]
+fn a_phone_is_on_the_stage_at_once_unless_something_else_plays() {
+    let mut room = Room::new("stage");
+    let mut stream = room.desk.join(&STREAM, MixerSlot::new());
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    let look = |room: &mut Room, ms| {
+        room.desk.look(false, Duration::from_millis(ms));
+        front(&room.news()).map(String::from)
+    };
+    stream.show.playing(plays("Tune"));
+    look(&mut room, 0);
+    phone.show.playing(plays("Ding"));
+    assert_eq!(look(&mut room, 100), None, "it may only be a notification");
+    phone.show.playing(paused("Ding"));
+    stream.show.playing(paused("Tune"));
+    look(&mut room, 200);
+    phone.show.playing(plays("Song"));
+    assert_eq!(look(&mut room, 300).as_deref(), Some("phone"));
+    // The button still belongs to the other one if that was all.
+    phone.show.playing(paused("Song"));
+    assert_eq!(look(&mut room, 400).as_deref(), Some("stream"));
+    room.desk.press();
+    assert_eq!(orders(&mut stream), [Order::Play]);
+}
+
+#[test]
 fn a_second_press_starts_a_phone_that_is_still_stopping() {
     let room = Room::new("second-press");
     let mut phone = room.desk.join(&PHONE, MixerSlot::new());

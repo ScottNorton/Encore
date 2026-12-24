@@ -74,7 +74,7 @@ struct Now {
     turns: Turns,
     /// What the dashboards were told last.
     services: Vec<Service>,
-    in_front: usize,
+    on_stage: usize,
     /// When someone has last talked to the assistant on a speaker that follows this one.
     spoken_elsewhere: Option<Instant>,
     /// When Home Assistant last asked for something, and by way of which follower, if any.
@@ -135,6 +135,19 @@ impl Now {
         let last = self.turns.in_front().filter(runs);
         last.or_else(|| (0..self.seats.len()).find(runs))
             .unwrap_or(0)
+    }
+
+    /// The service that the dashboards show. If nothing is heard from the one in front, that is
+    /// whatever plays, even if it may only be a phone's notification.
+    fn on_stage(&self) -> usize {
+        let front = self.in_front();
+        let busy = self.busy();
+        if busy.contains(&front) {
+            return front;
+        }
+        busy.into_iter()
+            .find(|i| self.seats[*i].runs && !self.turns.is_leaving(*i))
+            .unwrap_or(front)
     }
 
     /// Everything that plays, or will again as soon as the assistant is done.
@@ -254,10 +267,10 @@ impl Desk {
         self.check_front(now);
     }
 
-    /// Tells the dashboards when another service is in front.
+    /// Tells the dashboards when they should show another service.
     fn check_front(&self, now: &mut Now) {
-        let front = now.in_front();
-        if std::mem::replace(&mut now.in_front, front) != front {
+        let front = now.on_stage();
+        if std::mem::replace(&mut now.on_stage, front) != front {
             self.tell(&ServerMsg::InFront(now.seats[front].card.id.into()));
         }
     }
@@ -311,7 +324,7 @@ impl Desk {
             ServerMsg::VolumeChanged { level },
         ];
         all.extend(now.seats.iter().map(Seat::message));
-        let front = now.seats.get(now.in_front);
+        let front = now.seats.get(now.on_stage);
         all.extend(front.map(|seat| ServerMsg::InFront(seat.card.id.into())));
         let all = all.iter().map(serde_json::to_string);
         all.filter_map(Result::ok).collect()

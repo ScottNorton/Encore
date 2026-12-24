@@ -8,6 +8,7 @@
 use crate::audio::mixer::MixerSlot;
 use crate::audio::resample::{AdaptiveResampler, LatencyServo, ServoVerdict};
 use crate::bluetooth::aptx::{AptxDecoder, APTX_MAX_SAMPLES};
+use crate::bluetooth::phone;
 use crate::bluetooth::sbc::{SbcDecoder, SBC_MAX_SAMPLES};
 use crate::bluetooth::A2dpCodec;
 use anyhow::{Context, Result};
@@ -86,6 +87,7 @@ fn resample_servo_push(
             resampler.set_correction_ppm(ppm);
             scratch.clear();
             resampler.process(pcm, scratch);
+            phone::SOUND.note(scratch);
             let written = slot.push(scratch);
             if written < scratch.len() {
                 debug!(

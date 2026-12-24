@@ -119,8 +119,8 @@ pub struct BluetoothSubsystem {
     state: BtState,
     /// Codec negotiated for the active stream (for dashboard status).
     cur_codec: Option<A2dpCodec>,
-    /// True while audio is actively streaming (false when paused).
-    playing: bool,
+    /// Whether the stream is open. See [`phone::plays`].
+    streaming: bool,
     /// What the source says over AVRCP, while it is connected for that.
     remote: Option<Remote>,
     /// Bonded devices (address + persisted friendly name), mirrored from mgmt
@@ -163,6 +163,8 @@ pub struct BluetoothSubsystem {
 }
 
 struct Remote {
+    /// `None` until it says so. See [`phone::plays`].
+    says_it_plays: Option<bool>,
     track: avrcp::TrackMeta,
     /// Where it was at `since`. Not every source says it again regularly.
     position_ms: u32,
@@ -173,6 +175,7 @@ struct Remote {
 impl Remote {
     fn new() -> Remote {
         Remote {
+            says_it_plays: None,
             track: Default::default(),
             position_ms: 0,
             since: Instant::now(),
@@ -213,7 +216,7 @@ impl BluetoothSubsystem {
             device_name,
             state: BtState::Off,
             cur_codec: None,
-            playing: false,
+            streaming: false,
             remote: None,
             paired: Vec::new(),
             paired_names: load_paired_names(),
@@ -244,22 +247,29 @@ impl BluetoothSubsystem {
         }
     }
 
+    /// Whether music comes from the source.
+    fn plays(&self) -> bool {
+        let says = self.remote.as_ref().and_then(|r| r.says_it_plays);
+        phone::plays(self.streaming, says, &phone::SOUND)
+    }
+
     /// Tell what plays, or what to do so that something plays.
     fn show_playing(&self) {
+        let plays = self.plays();
         let remote = self.remote.as_ref();
         let phone = Phone {
             name: match &self.state {
                 BtState::Connected { name, .. } => Some(name.clone()),
                 // The stream proves that something is connected.
-                _ if self.playing => Some("Bluetooth".into()),
+                _ if self.streaming => Some("Bluetooth".into()),
                 _ => None,
             },
             reconnecting: self.reconnecting(),
-            is_playing: self.playing,
+            is_playing: plays,
             codec: self.cur_codec,
             has_remote: remote.is_some(),
             track: remote.map(|r| r.track.clone()).unwrap_or_default(),
-            position_ms: remote.map_or(0, |r| r.position_ms(self.playing)),
+            position_ms: remote.map_or(0, |r| r.position_ms(plays)),
             duration_ms: remote.map_or(0, |r| r.duration_ms),
         };
         self.plug.show.playing(phone.describe(&self.applied_name));
@@ -293,14 +303,14 @@ impl BluetoothSubsystem {
         };
         // Buffered audio depth = how far this speaker is behind the live
         // stream; the latency servo holds it at its target while streaming.
-        let latency_ms = if self.playing {
+        let latency_ms = if self.streaming {
             (self.plug.sound.available() / 96).min(u16::MAX as usize) as u16
         } else {
             0
         };
         let status = encore_common::protocol::BtStatus {
             connected,
-            playing: self.playing,
+            playing: self.plays(),
             paired: self.paired.clone(),
             name: self.applied_name.clone(),
             reconnecting: self.reconnecting(),
@@ -397,7 +407,7 @@ impl Subsystem for BluetoothSubsystem {
         ctx.health.set_state(SubsystemState::Running);
         // Nothing is left of what was before a crash.
         let mut quiet = Quiet::new(&self.plug.sound, &self.plug.show, CARD.broken());
-        (self.playing, self.remote, self.cur_codec) = (false, None, None);
+        (self.streaming, self.remote, self.cur_codec) = (false, None, None);
 
         // ── Phase 1: Hardware setup ──
         // Load kernel module and wait for HCI adapter.
@@ -519,6 +529,9 @@ impl Subsystem for BluetoothSubsystem {
         #[cfg(target_os = "linux")]
         {
             let mut ticker = interval(POLL_INTERVAL);
+            // Nobody says when a stream falls silent.
+            let mut look = interval(Duration::from_millis(250));
+            look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             // Auto-reconnect: A2DP sinks wait for the source, so a reboot left
             // the speaker silent until a manual reconnect. Page the last-used
@@ -556,7 +569,7 @@ impl Subsystem for BluetoothSubsystem {
                             avdtp::AvdtpEvent::Streaming { codec }
                             | avdtp::AvdtpEvent::Resumed { codec } => {
                                 self.cur_codec = Some(codec);
-                                self.set_playing(true);
+                                self.set_streaming(true);
                                 // A live stream proves the source is connected even
                                 // if mgmt's DeviceConnected was missed (e.g. an Encore
                                 // restart over a surviving ACL); cancel auto-reconnect.
@@ -567,13 +580,13 @@ impl Subsystem for BluetoothSubsystem {
                             }
                             // While paused, the reader stays alive for a fast resume.
                             avdtp::AvdtpEvent::Paused | avdtp::AvdtpEvent::Stopped => {
-                                self.set_playing(false);
+                                self.set_streaming(false);
                                 self.report();
                             }
                             avdtp::AvdtpEvent::Disconnected => {
                                 self.cur_codec = None;
                                 self.reached_out = false;
-                                self.set_playing(false);
+                                self.set_streaming(false);
                                 self.plug.sound.clear();
                                 if let BtState::Connected { address, .. } = &self.state {
                                     let addr = address.clone();
@@ -632,7 +645,7 @@ impl Subsystem for BluetoothSubsystem {
                                 // not enough — sources (Windows included) only
                                 // stream over sessions somebody actually opens,
                                 // which is why headphones do exactly this.
-                                if self.playing || self.cur_codec.is_some() {
+                                if self.streaming || self.cur_codec.is_some() {
                                     info!("Bluetooth: Connect ignored (already streaming)");
                                 } else if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr) {
                                     info!("Bluetooth: sink-initiated connect -> {}", addr);
@@ -724,6 +737,9 @@ impl Subsystem for BluetoothSubsystem {
                         }
                     }
 
+                    // A paused source may fall silent, or begin a game
+                    _ = look.tick(), if self.streaming => self.show_playing(),
+
                     // Health heartbeat
                     _ = ticker.tick() => {
                         let now = std::time::SystemTime::now()
@@ -739,7 +755,7 @@ impl Subsystem for BluetoothSubsystem {
                         if self.auto_reconnect_retries > 0
                             && matches!(self.state, BtState::Discoverable)
                             && self.cur_codec.is_none()
-                            && !self.playing
+                            && !self.streaming
                         {
                             if let Some(ref addr) = auto_reconnect_addr {
                                 info!(
@@ -782,11 +798,12 @@ impl Subsystem for BluetoothSubsystem {
 
 #[cfg(target_os = "linux")]
 impl BluetoothSubsystem {
-    fn set_playing(&mut self, playing: bool) {
+    fn set_streaming(&mut self, streaming: bool) {
+        let plays = self.plays();
         if let Some(remote) = &mut self.remote {
-            remote.set_position(remote.position_ms(self.playing));
+            remote.set_position(remote.position_ms(plays));
         }
-        self.playing = playing;
+        self.streaming = streaming;
         self.let_through();
     }
 
@@ -812,7 +829,7 @@ impl BluetoothSubsystem {
     /// Lets the sound through while there is some and no other speaker leads.
     fn let_through(&self) {
         let following = *self.plug.following.borrow();
-        self.plug.sound.set_active(self.playing && !following);
+        self.plug.sound.set_active(self.streaming && !following);
     }
 
     fn take_news(&mut self, news: avrcp::News) {
@@ -823,6 +840,7 @@ impl BluetoothSubsystem {
             // group to change.
             (avrcp::News::Volume(level), _) => return self.plug.volume.set_here(level),
             (avrcp::News::Track(track), Some(remote)) => remote.track = track,
+            (avrcp::News::Plays(plays), Some(remote)) => remote.says_it_plays = Some(plays),
             (
                 avrcp::News::Position {
                     position_ms,
@@ -882,7 +900,7 @@ impl BluetoothSubsystem {
                     self.state = BtState::Discoverable;
                     self.cur_codec = None;
                     self.reached_out = false;
-                    self.set_playing(false);
+                    self.set_streaming(false);
                     // Advertise again now that we're free (unless a meshed
                     // non-coordinator, which stays hidden).
                     self.apply_discoverable(mgmt).await;

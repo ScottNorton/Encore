@@ -77,6 +77,8 @@ pub enum News {
     Volume(u8),
     /// It plays something else. Empty if it doesn't say what.
     Track(TrackMeta),
+    /// Whether it plays. Its stream may stay open for a while after a pause.
+    Plays(bool),
     Position {
         position_ms: u32,
         duration_ms: u32,
@@ -231,9 +233,12 @@ fn avctp_session(raw: RawFd, handles: &AvrcpHandles) {
                     let _ = l2cap::raw_write(raw, &build_get_element_attributes(1));
                     let _ = l2cap::raw_write(raw, &build_get_play_status(3));
                 }
-                CtEvent::PlayStatus(length_ms, position_ms) => {
+                CtEvent::PlayStatus(length_ms, position_ms, plays) => {
                     cur_duration = length_ms;
                     tell_position(position_ms, cur_duration);
+                    if let Some(plays) = plays {
+                        let _ = news.blocking_send(News::Plays(plays));
+                    }
                 }
                 CtEvent::Position(position_ms) => {
                     tell_position(position_ms, cur_duration);

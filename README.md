@@ -22,8 +22,8 @@ dual-core ARM SoC.
 
 Encore replaces the stock software with a single open-source Rust binary. It adds Spotify
 Connect, Bluetooth with aptX HD, Music Assistant, multi-room playback, Home Assistant
-integration, optional WireGuard remote access, and a web dashboard served from the speaker
-itself. All of it runs on the speaker; there is no companion cloud service.
+integration, and a web dashboard served from the speaker itself. All of it runs on the speaker;
+there is no companion cloud service.
 
 > By flashing this firmware you accept the risks and terms described in [LEGAL.md](LEGAL.md),
 > which also covers trademarks, reverse engineering disclosures, and your rights as a device owner.
@@ -40,7 +40,8 @@ the device works and pick up where the current work stops.
 | Area | Status |
 |------|--------|
 | Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware. The new rule for pairing phones and the fixes for Bluetooth at 48 kHz still need a try with real phones |
-| Multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
+| Multi-speaker groups, desktop/Android app | Implemented, lightly tested |
+| WireGuard VPN | Written, but it **can't start on a speaker yet**: it insists on a firewall rule that the stock kernel doesn't support |
 | Music Assistant | Implemented. Tested with the library that Music Assistant is built on, **not yet with a real Music Assistant** |
 | Home Assistant (MQTT) | Proof of concept: an earlier version was tested against a live Home Assistant instance with a single speaker, the current one only against a stand-in for the broker. Group entities untested |
 | Wyoming voice satellite | Implemented, **not yet validated end-to-end against a live instance** |
@@ -167,10 +168,11 @@ The two other lights work as they did in the original firmware:
 
 First boot brings up a setup AP (`Invoke-XXXX`, unique per device). A captive portal opens
 the dashboard, you enter WiFi credentials, and the speaker joins your network and announces
-itself as `encore.local` via mDNS, or under the name you give it. WireGuard
-([boringtun](https://github.com/cloudflare/boringtun)) is available for remote access. A USB
-RNDIS gadget exposes the speaker at `10.55.55.1` over a USB cable, independent of WiFi, for
-setup and recovery (see [docs/usb-access.md](docs/usb-access.md)).
+itself as `encore.local` via mDNS, or under the name you give it. A USB RNDIS gadget exposes
+the speaker at `10.55.55.1` over a USB cable, independent of WiFi, for setup and recovery (see
+[docs/usb-access.md](docs/usb-access.md)). Remote access with WireGuard
+([boringtun](https://github.com/cloudflare/boringtun)) is written, but can't start on a speaker
+yet.
 
 ### Recovery
 

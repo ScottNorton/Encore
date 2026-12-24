@@ -334,10 +334,10 @@ One limit remains. A speaker that never gets onto a network cannot learn the dat
 The writable `/lsync` partition survives all flash methods (USB boot, OTA, etc.).
 
 The simplest way is **Settings > System > Reboot > Factory Reset** in the dashboard. It clears
-the settings, the WiFi network, the paired phones, the HTTPS certificate and all logs, and the
-speaker comes back in setup mode. Your SSH password
-stays. To remove it too, for example before giving the speaker away, use **Close SSH** above
-**Factory Reset** first and confirm with the Bluetooth button. SSH is then closed until a new
+the settings, the WiFi network, your Spotify login, the paired phones, the key for Music
+Assistant, the HTTPS certificate and all logs, and the speaker comes back in setup mode. Your SSH
+password stays. To remove it too, for example before giving the speaker away, use **Close SSH**
+above **Factory Reset** first and confirm with the Bluetooth button. SSH is then closed until a new
 password is set. A speaker still on the old shared password is closed by the reset.
 
 You can also clear things by hand over SSH, as follows. Leave `/lsync/encore/ssh` alone:

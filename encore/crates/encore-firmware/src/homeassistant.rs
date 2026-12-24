@@ -321,6 +321,8 @@ pub struct HomeAssistantSubsystem {
     client_tx: Option<mpsc::Sender<ClientMsg>>,
     /// WebSocket broadcast subscriber for caching group status.
     ws_rx: Option<tokio::sync::broadcast::Receiver<String>>,
+    /// How many connections there have been, also before the bridge had to start over.
+    connections: u64,
     /// Optional acoustic-sense update receiver (published under `encore/<slug>/sense/*`).
     sense_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<crate::sense::SenseUpdate>>>>,
     /// Per-device topic slug for sense topics (config device name, sanitized).
@@ -344,6 +346,7 @@ impl HomeAssistantSubsystem {
             mqtt_password: password,
             client_tx,
             ws_rx: None,
+            connections: 0,
             sense_rx: None,
             device_slug: "invoke".to_string(),
             names: Names::default(),
@@ -485,7 +488,10 @@ impl Subsystem for HomeAssistantSubsystem {
 
         // The connection has a task of its own, so nothing the bridge does can hold it up or
         // cut an attempt short. The task ends together with this function.
-        let (link_tx, mut link) = watch::channel(Link::default());
+        let (link_tx, mut link) = watch::channel(Link {
+            number: self.connections,
+            ..Default::default()
+        });
         let (command_tx, mut commands) = mpsc::channel(64);
         let mut connection = tokio::task::JoinSet::new();
         connection.spawn(keep_connected(eventloop, link_tx, command_tx));
@@ -515,7 +521,10 @@ impl Subsystem for HomeAssistantSubsystem {
             tokio::select! {
                 changed = link.changed() => {
                     changed.context("the MQTT connection task ended")?;
-                    connected = link.borrow_and_update().up;
+                    (connected, self.connections) = {
+                        let link = link.borrow_and_update();
+                        (link.up, link.number)
+                    };
                     if connected {
                         info!("HA: MQTT connected");
                         // Every connection starts from nothing: the broker has forgotten the

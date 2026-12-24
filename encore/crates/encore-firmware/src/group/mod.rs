@@ -383,6 +383,25 @@ impl GroupSubsystem {
     /// Persist group-mode on/off so a deliberate leave (or join) survives reboot.
     /// Reuses the existing `group.enabled` flag — false means "a human turned
     /// group mode off", which the startup gate and the auto-connect guards honor.
+    fn rename(&mut self, name: &str) {
+        // It also has to fit into the announcement on the network.
+        let name: String = name.trim().chars().take(32).collect();
+        if !name.is_empty() {
+            let _ = self.settings.change(|c| c.group.group_name = name.clone());
+            self.group_name = name;
+        }
+    }
+
+    fn set_channel(&mut self, channel: ChannelAssignment) {
+        let _ = (self.settings).change(|c| c.group.channel = channel.name().into());
+        self.channel = channel;
+    }
+
+    fn set_party_mode(&mut self, on: bool) {
+        let _ = self.settings.change(|c| c.group.party_mode = on);
+        self.party_mode = on;
+    }
+
     fn persist_enabled(&self, enabled: bool) {
         let _ = self.settings.change(|c| c.group.enabled = enabled);
     }
@@ -582,13 +601,15 @@ impl Subsystem for GroupSubsystem {
                                 self.persist_enabled(true);
                                 break;
                             }
-                            Some(GroupCmd::RequestStatus) => {
-                                let empty = HashMap::new();
-                                self.broadcast_status(GroupRole::Standalone, &empty);
-                            }
+                            Some(GroupCmd::RequestStatus) => {}
+                            // All of this can be set up before the group is switched on.
+                            Some(GroupCmd::SetGroupName(name)) => self.rename(&name),
+                            Some(GroupCmd::SetChannel(channel)) => self.set_channel(channel),
+                            Some(GroupCmd::SetPartyMode(on)) => self.set_party_mode(on),
                             None => return Ok(()),
-                            _ => {}
+                            _ => continue,
                         }
+                        self.broadcast_status(GroupRole::Standalone, &HashMap::new());
                     }
                     _ = ctx.shutdown.recv() => return Ok(()),
                 }
@@ -1322,8 +1343,7 @@ impl Subsystem for GroupSubsystem {
                             peer_mgr.broadcast(&sync_pkt);
                         }
                         GroupCmd::SetChannel(ch) => {
-                            self.channel = ch;
-                            let _ = self.settings.change(|c| c.group.channel = ch.name().into());
+                            self.set_channel(ch);
                             jitter_buffer.set_channel(ch);
                             // Inform peers
                             let info_pkt = GroupPacket::PeerInfo {
@@ -1334,13 +1354,7 @@ impl Subsystem for GroupSubsystem {
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetGroupName(name) => {
-                            // It also has to fit into the announcement on the network.
-                            let name: String = name.trim().chars().take(32).collect();
-                            if name.is_empty() {
-                                continue;
-                            }
-                            let _ = self.settings.change(|c| c.group.group_name = name.clone());
-                            self.group_name = name;
+                            self.rename(&name);
                             self.broadcast_status(role, &peers);
                             self.update_zone(&peers);
                         }
@@ -1376,8 +1390,7 @@ impl Subsystem for GroupSubsystem {
                         }
                         GroupCmd::SetPartyMode(enabled) => {
                             info!("Group: SetPartyMode({})", enabled);
-                            self.party_mode = enabled;
-                            let _ = self.settings.change(|c| c.group.party_mode = enabled);
+                            self.set_party_mode(enabled);
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetEnabled(enabled) => {

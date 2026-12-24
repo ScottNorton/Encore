@@ -92,6 +92,8 @@ impl SubsystemManager {
             let mut shutdown = shutdown_tx.subscribe();
 
             loop {
+                // Whoever has asked for a start so far gets it now.
+                let _ = asked.notified().now_or_never();
                 // It may be told to stop without the others.
                 let (stop, stopped) = broadcast::channel(1);
                 let ctx = SubsystemContext {

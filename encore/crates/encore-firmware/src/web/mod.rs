@@ -87,7 +87,8 @@ pub struct WebSubsystem {
     /// Sender end — cloned into AppState for WebSocket handlers.
     client_tx: mpsc::Sender<encore_common::protocol::ClientMsg>,
     /// Subsystem status receiver — taken by run() for broadcasting.
-    status_rx: Option<mpsc::Receiver<SubsystemSnapshot>>,
+    /// Needed again if the server has to start over.
+    status_rx: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<SubsystemSnapshot>>>>,
     /// Pre-created broadcast channel (shared with main for config routing).
     ws_tx_pre: Option<broadcast::Sender<String>>,
     /// Whether the AP is currently active (shared with network subsystem).
@@ -158,7 +159,7 @@ impl WebSubsystem {
 
     /// Give the subsystem status receiver for broadcasting to dashboard.
     pub fn set_status_rx(&mut self, rx: mpsc::Receiver<SubsystemSnapshot>) {
-        self.status_rx = Some(rx);
+        self.status_rx = Some(Arc::new(tokio::sync::Mutex::new(rx)));
     }
 
     /// Set the shared WiFi result cache (from network subsystem).
@@ -183,9 +184,9 @@ impl Subsystem for WebSubsystem {
 
         let ws_tx = self
             .ws_tx_pre
-            .take()
+            .clone()
             .unwrap_or_else(|| broadcast::channel::<String>(256).0);
-        let debug_state = self.debug_state.take();
+        let debug_state = self.debug_state.clone();
         let state = Arc::new(AppState {
             ws_tx: ws_tx.clone(),
             client_tx: self.client_tx.clone(),
@@ -238,10 +239,11 @@ impl Subsystem for WebSubsystem {
         });
 
         // Spawn subsystem status forwarder (if we have a receiver)
-        if let Some(mut status_rx) = self.status_rx.take() {
+        if let Some(status_rx) = self.status_rx.clone() {
             let ws_tx_sub = ws_tx.clone();
             let mut shutdown_sub = ctx.shutdown.resubscribe();
             tokio::spawn(async move {
+                let mut status_rx = status_rx.lock_owned().await;
                 loop {
                     tokio::select! {
                         snap = status_rx.recv() => {

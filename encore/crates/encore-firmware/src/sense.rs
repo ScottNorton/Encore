@@ -125,6 +125,8 @@ pub struct SenseSubsystem {
     playback_active: Arc<AtomicBool>,
     out: mpsc::Sender<SenseUpdate>,
     led_tx: Option<mpsc::Sender<LedCmd>>,
+    /// The last thing anyone heard is that there is activity.
+    said_activity: bool,
 }
 
 impl SenseSubsystem {
@@ -140,6 +142,7 @@ impl SenseSubsystem {
             playback_active,
             out,
             led_tx: None,
+            said_activity: false,
         }
     }
     pub fn set_led_tx(&mut self, tx: mpsc::Sender<LedCmd>) {
@@ -166,6 +169,12 @@ impl Subsystem for SenseSubsystem {
             loud_ratio: self.cfg.loud_ratio,
         };
         let mut det = SenseDetector::new(dcfg);
+        // A new one starts with a quiet room, so whoever was told otherwise has to know.
+        if std::mem::take(&mut self.said_activity) {
+            let state = SenseState::Quiet;
+            let _ = self.out.try_send(SenseUpdate::State { state, level: 0 });
+            self.led(state);
+        }
         let tail = std::time::Duration::from_millis(self.cfg.playback_tail_ms as u64);
         let mut last_play = std::time::Instant::now();
         loop {
@@ -187,6 +196,7 @@ impl Subsystem for SenseSubsystem {
                         ctx.health.inc_msg();
                         match ev {
                             SenseEvent::StateChanged(st) => {
+                                self.said_activity = matches!(st, SenseState::Activity);
                                 let _ = self.out.try_send(SenseUpdate::State { state: st, level: det.level(rms) });
                                 self.led(st);
                             }

@@ -308,6 +308,7 @@ const CTYPE_STATUS: u8 = 0x01;
 const CTYPE_NOTIFY: u8 = 0x03;
 const RSP_CHANGED: u8 = 0x0D;
 // AVRCP event ids (spec): 0x01 = playback-status, 0x02 = track, 0x05 = position.
+pub const EVENT_PLAYBACK_STATUS_CHANGED: u8 = 0x01;
 pub const EVENT_TRACK_CHANGED: u8 = 0x02;
 pub const EVENT_PLAYBACK_POS_CHANGED: u8 = 0x05;
 const ATTR_TITLE: u32 = 0x01;
@@ -329,6 +330,8 @@ pub enum CtEvent {
     Track(TrackMeta),
     /// The source signalled a track change — re-query attributes + play status.
     TrackChanged,
+    /// The source signalled a playback state change (play/pause/stop).
+    PlaybackStatusChanged,
     /// Play status: (song length ms, song position ms). 0xFFFFFFFF = unknown.
     PlayStatus(u32, u32),
     /// Live playback position (ms) from a position notification.
@@ -459,6 +462,8 @@ pub fn parse_ct_response(frame: &[u8]) -> CtEvent {
             CtEvent::PlayStatus(be32(&params[0..4]), be32(&params[4..8]))
         }
         PDU_REGISTER_NOTIFICATION if rsp == RSP_CHANGED => match params.first() {
+            // Playback status changed (play/pause) -> re-fetch metadata + play status.
+            Some(&EVENT_PLAYBACK_STATUS_CHANGED) => CtEvent::PlaybackStatusChanged,
             // Track changed -> re-fetch metadata + play status.
             Some(&EVENT_TRACK_CHANGED) => CtEvent::TrackChanged,
             // Position changed -> params: event(1) position(4).
@@ -763,5 +768,17 @@ mod tests {
         // params: [event_id, volume]
         assert_eq!(f[f.len() - 2], EVENT_VOLUME_CHANGED);
         assert_eq!(*f.last().unwrap(), VOL_MAX); // 100% -> 0x7F
+    }
+
+    #[test]
+    fn parse_playback_status_changed_notification() {
+        let mut frame = vec![0x02, 0x11, 0x0E, RSP_CHANGED, SUBUNIT_PANEL, OP_VENDOR];
+        frame.extend_from_slice(&BT_SIG_COMPANY);
+        frame.push(PDU_REGISTER_NOTIFICATION);
+        frame.push(0x00);
+        frame.extend_from_slice(&2u16.to_be_bytes());
+        frame.push(EVENT_PLAYBACK_STATUS_CHANGED);
+        frame.push(0x01); // PLAYING
+        assert_eq!(parse_ct_response(&frame), CtEvent::PlaybackStatusChanged);
     }
 }

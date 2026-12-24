@@ -154,6 +154,9 @@ pub struct BluetoothSubsystem {
     ws_tx: tokio::sync::broadcast::Sender<String>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
+    /// Shared AVCTP/AVRCP session handles (passive listener + outbound fallback).
+    #[cfg(target_os = "linux")]
+    avrcp_handles: Option<avrcp::AvrcpHandles>,
 }
 
 struct Remote {
@@ -219,6 +222,8 @@ impl BluetoothSubsystem {
             cmd_rx,
             ws_tx,
             latency_target_ms: transport::resolve_latency_target_ms(0),
+            #[cfg(target_os = "linux")]
+            avrcp_handles: None,
         }
     }
 
@@ -451,6 +456,8 @@ impl Subsystem for BluetoothSubsystem {
         let avrcp_vol_label = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         #[cfg(target_os = "linux")]
         let avrcp_vol_registered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let avrcp_last_remote_vol = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(u8::MAX));
 
         // ── Phase 3: Open SDP and AVDTP sockets ──
         #[cfg(target_os = "linux")]
@@ -485,14 +492,16 @@ impl Subsystem for BluetoothSubsystem {
             l2cap::l2cap_listen(avctp_fd.as_raw_fd(), 2).context("AVCTP: listen")?;
             // AVRCP target: absolute volume -> master volume.
             let (news_tx, news_rx) = mpsc::channel(16);
-            avrcp::spawn_avctp(
-                avctp_fd,
-                news_tx,
-                self.plug.volume.level.clone(),
-                avrcp_fd.clone(),
-                avrcp_vol_label.clone(),
-                avrcp_vol_registered.clone(),
-            );
+            let handles = avrcp::AvrcpHandles {
+                news: news_tx,
+                volume: self.plug.volume.level.clone(),
+                last_remote_vol: avrcp_last_remote_vol.clone(),
+                session_fd: avrcp_fd.clone(),
+                vol_label: avrcp_vol_label.clone(),
+                vol_registered: avrcp_vol_registered.clone(),
+            };
+            self.avrcp_handles = Some(handles.clone());
+            avrcp::spawn_avctp(avctp_fd, handles);
             info!(
                 "Bluetooth: AVCTP target listening on PSM {}",
                 avrcp::PSM_AVCTP
@@ -644,7 +653,7 @@ impl Subsystem for BluetoothSubsystem {
                         match (avrcp::passthrough_op(order), session) {
                             (Some(op), Some(fd)) => {
                                 info!("Bluetooth: AVRCP {order:?}");
-                                avrcp::send_passthrough(fd.as_raw_fd(), op);
+                                avrcp::send_passthrough(fd.as_raw_fd(), op).await;
                             }
                             (Some(_), None) => {
                                 info!("Bluetooth: {order:?} ignored (no AVRCP session)")
@@ -681,19 +690,29 @@ impl Subsystem for BluetoothSubsystem {
                         }
                     }
 
-                    // Local volume changed → tell a registered AVRCP controller.
+                    // Local volume changed → tell a registered AVRCP controller
+                    // (skipping echoes of its own SetAbsoluteVolume per AVRCP
+                    // §6.13.3).
                     Ok(()) = self.plug.volume.level.changed() => {
                         let level = *self.plug.volume.level.borrow_and_update();
                         use std::sync::atomic::Ordering;
+                        if avrcp_last_remote_vol.swap(u8::MAX, Ordering::Relaxed) == level {
+                            // Echo of SetAbsoluteVolume from controller; do not
+                            // consume the armed EVENT_VOLUME_CHANGED notification.
+                            continue;
+                        }
                         if avrcp_vol_registered.swap(false, Ordering::Relaxed) {
                             // Clone the owning fd handle so it stays
                             // alive across the write (no use-after-close).
                             if let Some(fd) = avrcp_fd.lock().unwrap().clone() {
                                 let label = avrcp_vol_label.load(Ordering::Relaxed);
-                                let _ = l2cap::raw_write(
+                                let told = l2cap::raw_write(
                                     fd.as_raw_fd(),
                                     &avrcp::build_volume_changed(label, level),
                                 );
+                                if told.is_ok() {
+                                    info!("AVRCP: local volume -> {}% (notified controller)", level);
+                                }
                             }
                         }
                     }
@@ -826,6 +845,15 @@ impl BluetoothSubsystem {
                     addr: addr_str,
                 });
                 self.report();
+                // Give the peer 1.5s to open AVCTP (PSM 23) passively; if it
+                // hasn't, connect outbound so AVRCP volume sync & metadata work.
+                if let Some(ref handles) = self.avrcp_handles {
+                    avrcp::spawn_avctp_initiator(
+                        addr,
+                        Duration::from_millis(1500),
+                        handles.clone(),
+                    );
+                }
             }
             mgmt::MgmtEvent::DeviceDisconnected { addr, .. } => {
                 let addr_str = l2cap::bdaddr_to_string(&addr);

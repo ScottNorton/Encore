@@ -11,6 +11,8 @@ use tokio::time::{sleep_until, Instant};
 /// middle would leave the microphones on. It also brings the test back for the others after one of
 /// them has stopped it.
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 20_000 });
+/// How often to send how loud it is. Sending it takes far more work than measuring it.
+const EVERY: Duration = Duration::from_millis(50);
 
 /// `wanted` says when someone starts or stops it.
 pub async fn run(
@@ -24,6 +26,9 @@ pub async fn run(
         }
         let mut listening = microphone.listen(Purpose::LevelTest);
         let mut until = Instant::now() + PATIENCE;
+        let mut next = Instant::now();
+        // The loudest since the last time.
+        let mut loudest = [0.0f32; 4];
         loop {
             tokio::select! {
                 biased;
@@ -36,8 +41,14 @@ pub async fn run(
                 () = sleep_until(until) => break,
                 heard = listening.next() => {
                     let Some(heard) = heard else { break };
-                    let (left_rms, left_peak) = level(&heard.far);
-                    let (right_rms, right_peak) = level(&heard.near);
+                    let (far, near) = (level(&heard.far), level(&heard.near));
+                    let now = [far.0, far.1, near.0, near.1];
+                    loudest = std::array::from_fn(|i| loudest[i].max(now[i]));
+                    if Instant::now() < next {
+                        continue;
+                    }
+                    next = Instant::now() + EVERY;
+                    let [left_rms, left_peak, right_rms, right_peak] = std::mem::take(&mut loudest);
                     let levels = ServerMsg::MicLevels {
                         left_rms,
                         right_rms,
@@ -82,6 +93,18 @@ mod tests {
         let levels = news.recv().await.unwrap();
         assert!(
             levels.contains("MicLevels") && levels.contains("0.5"),
+            "{levels}"
+        );
+        // A sound that is short isn't lost, but there is only one more message for all of them.
+        for loudness in [100, 29491, 100] {
+            microphone.hear(sound(&[loudness; 4]));
+        }
+        sleep(EVERY * 2).await;
+        assert!(news.try_recv().is_err());
+        microphone.hear(sound(&[100; 4]));
+        let levels = news.recv().await.unwrap();
+        assert!(
+            levels.contains("0.89") && news.try_recv().is_err(),
             "{levels}"
         );
         want.send(false).await.unwrap();

@@ -490,9 +490,8 @@ async fn from_a_key_to_music_and_out_again() {
     })
     .await;
     let off = || {
-        h.desk.greeting()[1]
-            .contains("Spotify is off")
-            .then_some(())
+        let mut greeting = h.desk.greeting().into_iter();
+        greeting.find(|message| message.contains("Spotify is off"))
     };
     until("the dashboard says so", 5, off).await;
     // A new key doesn't start anything by itself.

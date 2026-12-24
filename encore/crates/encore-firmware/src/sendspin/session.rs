@@ -13,6 +13,7 @@ use crate::plugin::{Plug, Show, Volume};
 use anyhow::{ensure, Result};
 use encore_common::service::{tidy, Can, Order, Playing, Prompt, Repeat, Track};
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::{interval, Interval, MissedTickBehavior};
@@ -48,6 +49,7 @@ impl From<anyhow::Error> for End {
 
 /// A server that has introduced itself and said what it wants here.
 pub struct Candidate {
+    pub address: IpAddr,
     pub link: Link,
     pub name: String,
     pub wants: AdmittedActivation,

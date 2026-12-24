@@ -69,7 +69,7 @@ impl Entrance {
                 Err(e) => {
                     // Too many open files, for example. That doesn't change at once.
                     self.closed_until = Some(Instant::now() + Duration::from_secs(1));
-                    let log = self.refusals.log;
+                    let log = &self.refusals.log;
                     if log.take() {
                         warn!("{}: can't accept a connection: {e}", log.whose());
                     }
@@ -94,10 +94,11 @@ impl Entrance {
 }
 
 /// Who had no luck. They try again and again, so the reason is only logged once for each address,
-/// until it works from there.
+/// until it works from there. They have a quota of their own, so whatever they do, there is room for
+/// everything else.
 #[derive(Clone)]
 pub struct Refusals {
-    log: &'static Quota,
+    log: Arc<Quota>,
     told: Arc<Mutex<Vec<IpAddr>>>,
 }
 
@@ -105,9 +106,9 @@ impl Refusals {
     /// After this many addresses, someone is making them up.
     const MOST: usize = 256;
 
-    pub fn new(log: &'static Quota) -> Refusals {
+    pub fn new(whose: &'static str) -> Refusals {
         Refusals {
-            log,
+            log: Arc::new(Quota::new(whose)),
             told: Arc::default(),
         }
     }
@@ -118,7 +119,9 @@ impl Refusals {
 
     fn is_news(&self, address: IpAddr) -> bool {
         let mut list = self.list();
-        let is_news = list.len() < Refusals::MOST && !list.contains(&address);
+        let is_new = list.len() < Refusals::MOST && !list.contains(&address);
+        // Someone could get in and be refused in turns.
+        let is_news = is_new && self.log.take();
         if is_news {
             list.push(address);
         }
@@ -170,12 +173,10 @@ mod tests {
     use std::net::Ipv4Addr;
     use tokio::io::AsyncReadExt;
 
-    static LOG: Quota = Quota::new("Test");
-
     async fn entrance(is_welcome: fn(SocketAddr) -> bool) -> (Entrance, SocketAddr) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (tickets, refusals) = (Tickets::new(2, 8), Refusals::new(&LOG));
+        let (tickets, refusals) = (Tickets::new(2, 8), Refusals::new("Test"));
         (
             Entrance::new(listener, is_welcome, tickets, refusals),
             address,
@@ -221,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_introduction_has_a_time_limit() {
-        let refusals = Refusals::new(&LOG);
+        let refusals = Refusals::new("Test");
         let from = IpAddr::from([192, 0, 2, 1]);
         let moment = Duration::from_millis(20);
         let never = std::future::pending::<Result<()>>();
@@ -233,15 +234,26 @@ mod tests {
 
     #[test]
     fn a_refusal_is_only_news_once() {
-        let refusals = Refusals::new(&LOG);
+        let refusals = Refusals::new("Test");
         let from = |n: u16| IpAddr::from([192, 0, (n >> 8) as u8, n as u8]);
         assert!(refusals.is_news(from(1)) && !refusals.is_news(from(1)));
         assert!(refusals.is_news(from(2)));
         refusals.forget(from(1));
         assert!(refusals.is_news(from(1)), "it had worked in between");
-        for n in 0..2_000 {
-            refusals.is_news(from(n));
-        }
-        assert_eq!(refusals.count(), Refusals::MOST);
+    }
+
+    #[test]
+    fn nobody_can_fill_the_log() {
+        let from = |n: u16| IpAddr::from([192, 0, (n >> 8) as u8, n as u8]);
+        let refusals = Refusals::new("Test");
+        let in_turns = (0..1_000).filter(|_| {
+            refusals.forget(from(1));
+            refusals.is_news(from(1))
+        });
+        assert!(in_turns.count() < 20);
+
+        let refusals = Refusals::new("Test");
+        let made_up = (0..1_000).filter(|n| refusals.is_news(from(*n)));
+        assert!(made_up.count() < 20);
     }
 }

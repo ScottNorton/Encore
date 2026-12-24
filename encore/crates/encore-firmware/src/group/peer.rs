@@ -134,7 +134,7 @@ impl PeerManager {
             writers: HashMap::new(),
             calls: Tickets::new(1, MOST_PEERS),
             hints: Tickets::new(1, MOST_HINTS),
-            failures: Refusals::new(&LOG),
+            failures: Refusals::new("Group"),
             event_tx,
             event_rx: Some(event_rx),
             seq: 0,
@@ -156,9 +156,7 @@ impl PeerManager {
         async move {
             let listener = ports.control().await;
             info!("Group: listening on port {}", GROUP_PORT);
-            let tickets = Tickets::new(MOST_FROM_ONE_ADDRESS, MOST_PEERS + SPARE);
-            let entrance = Entrance::new(listener, is_welcome, tickets, failures.clone());
-            serve(entrance, us, event_tx, failures).await
+            serve(listener, is_welcome, us, event_tx, failures).await
         }
     }
 
@@ -374,11 +372,14 @@ async fn patiently<T>(bind: impl Fn() -> io::Result<T>) -> io::Result<T> {
 }
 
 async fn serve(
-    mut entrance: Entrance,
+    listener: TcpListener,
+    is_welcome: fn(SocketAddr) -> bool,
     us: Arc<Introduction>,
     event_tx: mpsc::Sender<PeerEvent>,
     failures: Refusals,
 ) {
+    let tickets = Tickets::new(MOST_FROM_ONE_ADDRESS, MOST_PEERS + SPARE);
+    let mut entrance = Entrance::new(listener, is_welcome, tickets, failures.clone());
     loop {
         let Guest {
             mut stream,
@@ -535,9 +536,8 @@ mod tests {
         let listener = TcpListener::bind(FREE_PORT).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (tx, events) = mpsc::channel(16);
-        let failures = Refusals::new(&LOG);
-        let entrance = Entrance::new(listener, |_| true, Tickets::new(8, 8), failures.clone());
-        let serving = serve(entrance, Arc::new(speaker("m")), tx, failures);
+        let failures = Refusals::new("Group");
+        let serving = serve(listener, |_| true, Arc::new(speaker("m")), tx, failures);
         tokio::spawn(serving);
         Port { address, events }
     }
@@ -566,6 +566,19 @@ mod tests {
         let stream = TcpStream::connect(port.address).await.unwrap();
         assert!(rest(stream).await > 0, "our own introduction");
         assert!(port.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn one_address_cant_take_all_places() {
+        let port = port().await;
+        let mut waiting = Vec::new();
+        for _ in 0..MOST_FROM_ONE_ADDRESS {
+            let mut stream = TcpStream::connect(port.address).await.unwrap();
+            stream.read_u8().await.unwrap();
+            waiting.push(stream);
+        }
+        let one_more = TcpStream::connect(port.address).await.unwrap();
+        assert_eq!(rest(one_more).await, 0);
     }
 
     #[tokio::test]

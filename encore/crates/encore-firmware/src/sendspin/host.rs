@@ -7,16 +7,14 @@ use super::session::{Candidate, End, Session};
 use super::{player, Sendspin, Settings, LOG};
 use crate::entrance::{Entrance, Guest, Refusals};
 use crate::plugin::Stop;
-use crate::tickets::Ticket;
 use anyhow::{bail, Result};
 use encore_common::service::{tidy, Playing, Press, Prompt};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::task::{spawn_blocking, JoinHandle, JoinSet};
 use tokio::time::{sleep_until, Instant};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// How many servers may be on their way in or out at the same time.
 pub const MOST_AT_DOOR: usize = 8;
@@ -105,7 +103,7 @@ impl Host<'_> {
                 }
                 Some(server) = self.door.join_next() => {
                     if let Ok(Some(server)) = server {
-                        self.admit(server);
+                        self.admit(server, refusals);
                     }
                 }
                 Some(order) = self.me.plug.orders.recv() => self.tell(|s| s.order(order)),
@@ -140,7 +138,7 @@ impl Host<'_> {
     }
 
     /// Lets a server in that has introduced itself, or sends it away.
-    fn admit(&mut self, server: Candidate) {
+    fn admit(&mut self, server: Candidate, refusals: &Refusals) {
         let new = (server.link.server_id(), &*server.wants.activities);
         let here = self.session.as_ref();
         let here = here.map(|s| (s.server_id(), s.activities()));
@@ -152,9 +150,11 @@ impl Host<'_> {
             Ok(()) => None,
         };
         if let Some(reason) = refusal {
-            debug!("Sendspin: {:?} isn't let in: {reason:?}", server.name);
+            let why = format!("{:?} isn't let in: {reason:?}", server.name);
+            refusals.tell(server.address, why);
             return self.see_off(server.link.close(Some(reason)));
         }
+        refusals.forget(server.address);
         if LOG.take() {
             info!("Sendspin: {:?} is here", server.name);
         }
@@ -297,22 +297,18 @@ async fn meet(
     identity: Arc<Identity>,
     settings: Settings,
 ) -> Option<Candidate> {
-    let introduction = introduce(guest.stream, guest.ticket, identity, &settings);
-    let server = refusals
-        .meet(guest.address, INTRODUCTION, introduction)
-        .await?;
-    refusals.forget(guest.address);
-    Some(server)
+    let address = guest.address;
+    let introduction = introduce(guest, identity, &settings);
+    refusals.meet(address, INTRODUCTION, introduction).await
 }
 
 /// From the first byte to what the server wants here.
 async fn introduce(
-    stream: TcpStream,
-    ticket: Ticket,
+    guest: Guest,
     identity: Arc<Identity>,
     settings: &Settings,
 ) -> Result<Candidate> {
-    let mut link = Link::accept(stream, ticket, identity).await?;
+    let mut link = Link::accept(guest.stream, guest.ticket, identity).await?;
     let IncomingMessage::ServerHello(ServerHello { mut name }) = next_message(&mut link).await?
     else {
         bail!("it doesn't say hello");
@@ -340,7 +336,14 @@ async fn introduce(
             bail!("it doesn't say what it wants");
         };
         match admit_activation(None, wants, link.psk(), guests) {
-            Ok(wants) => return Ok(Candidate { link, name, wants }),
+            Ok(wants) => {
+                return Ok(Candidate {
+                    address: guest.address,
+                    link,
+                    name,
+                    wants,
+                })
+            }
             Err(ActivationReject::PairAbortUnsupported) => link.refuse_pairing()?,
             Err(ActivationReject::Goodbye(reason)) => {
                 link.close(Some(reason)).await;

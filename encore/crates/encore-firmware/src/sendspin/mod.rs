@@ -192,7 +192,7 @@ impl Plugin for Sendspin {
 
     async fn run(&mut self, stop: &mut Stop) -> Result<()> {
         let identity = Arc::new(Identity::load_or_create(&self.key)?);
-        let refusals = Refusals::new(&LOG);
+        let refusals = Refusals::new("Sendspin");
         loop {
             let settings = self.settings.borrow_and_update().clone();
             let listener = listen(settings.config.port)?;

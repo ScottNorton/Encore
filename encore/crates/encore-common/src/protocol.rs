@@ -9,53 +9,7 @@
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::config::EncoreConfigFile;
-
-/// Identifies an audio source in the mixer
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub enum SourceId {
-    Spotify,
-    Bluetooth,
-    Wyoming,
-    System,
-}
-
-/// Spotify playback actions
-#[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind")]
-pub enum SpotifyAction {
-    Play,
-    Pause,
-    /// Whichever of the two makes sense now. For the button on the speaker.
-    PlayPause,
-    Next,
-    Previous,
-    SetVolume {
-        level: u8,
-    },
-    Seek {
-        position_ms: u32,
-    },
-    Shuffle {
-        enabled: bool,
-    },
-    Repeat {
-        enabled: bool,
-    },
-    RepeatTrack {
-        enabled: bool,
-    },
-}
+use crate::service::{Order, Playing, Service};
 
 /// Bluetooth control actions
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -78,11 +32,6 @@ pub enum BtAction {
     /// Change the Bluetooth name this speaker advertises ("visible as").
     SetName {
         name: String,
-    },
-    /// AVRCP transport control to the connected source: "play", "pause",
-    /// "next", "prev", or "stop".
-    Transport {
-        key: String,
     },
     /// Ask the speaker to (re)broadcast its current BtStatus now, so a freshly
     /// opened dashboard fills in immediately instead of waiting for the next tick.
@@ -335,154 +284,6 @@ pub struct WifiCredentials {
     pub password: String,
 }
 
-/// Track information from Spotify
-#[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TrackInfo {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub duration_ms: u32,
-    pub position_ms: u32,
-    #[serde(default)]
-    pub cover_url: String,
-    #[serde(default)]
-    pub uri: String,
-    #[serde(default)]
-    pub is_explicit: bool,
-}
-
-/// Spotify playback state (broadcast on every state change)
-#[derive(
-    Archive, Serialize, Deserialize, Debug, Clone, Default, serde::Serialize, serde::Deserialize,
-)]
-pub struct SpotifyStatus {
-    pub is_playing: bool,
-    pub shuffle: bool,
-    pub repeat_context: bool,
-    pub repeat_track: bool,
-    /// The speaker's volume, which Spotify shares.
-    pub volume: u16,
-    pub position_ms: u32,
-    pub duration_ms: u32,
-    pub track: Option<TrackInfo>,
-    /// Someone has chosen this speaker in a Spotify app at some point, and it is signed in.
-    #[serde(default)]
-    pub signed_in: bool,
-    /// "track", "episode", "ad", or whatever Spotify comes up with.
-    #[serde(default)]
-    pub kind: String,
-    /// "low", "normal", "high", "very_high" or "lossless". Empty while unknown.
-    #[serde(default)]
-    pub quality: String,
-    #[serde(default)]
-    pub can: SpotifyCan,
-}
-
-/// What Spotify allows right now. It varies with the subscription and with what is playing, and
-/// controls that aren't allowed must not look as if they were.
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[serde(default)]
-pub struct SpotifyCan {
-    pub play: bool,
-    pub pause: bool,
-    pub seek: bool,
-    pub next: bool,
-    pub previous: bool,
-    pub shuffle: bool,
-    pub repeat: bool,
-    /// Podcasts can jump by this much. 0 when they can't.
-    pub step_ms: u32,
-}
-
-/// How far Spotify has got on this speaker, from first setup to being ready to play.
-#[derive(
-    Archive, Serialize, Deserialize, Debug, Clone, Default, serde::Serialize, serde::Deserialize,
-)]
-pub struct SpotifySetup {
-    pub stage: SpotifyStage,
-    /// Of the download, while that is the stage.
-    #[serde(default)]
-    pub percent: u8,
-    /// What this speaker is called in the Spotify app.
-    #[serde(default)]
-    pub name: String,
-    /// The version of Soloist, Spotify's player, once it has been downloaded.
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub trouble: Option<SpotifyTrouble>,
-}
-
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SpotifyStage {
-    /// Nobody has entered a key on this speaker.
-    NeedsKey,
-    /// The key is there, but not the internet or the time of day.
-    WaitingForInternet,
-    Downloading,
-    Starting,
-    /// Can be chosen in the Spotify app.
-    Ready,
-    /// Not running. `trouble` says why.
-    Stopped,
-    /// Switched off, or not known yet.
-    #[default]
-    #[serde(other)]
-    Off,
-}
-
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SpotifyTrouble {
-    /// This build of Encore lacks the libraries Soloist needs.
-    NotIncluded,
-    Download,
-    Memory,
-    /// Soloist doesn't run on this speaker at all.
-    WontRun,
-    /// Spotify doesn't accept the key.
-    Key,
-    KeepsStopping,
-    /// Something else, which the log explains.
-    #[serde(other)]
-    Other,
-}
-
 /// Bluetooth event
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind")]
@@ -556,57 +357,6 @@ pub struct BtStatus {
     /// servo holds this near its target. 0 when idle.
     #[serde(default)]
     pub latency_ms: u16,
-}
-
-/// Now-playing metadata pulled from the source over AVRCP (Controller role).
-/// Empty strings where the source didn't supply a field; an all-empty track
-/// means "nothing playing / cleared".
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub struct BtTrack {
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub artist: String,
-    #[serde(default)]
-    pub album: String,
-}
-
-impl BtTrack {
-    /// True when there's no usable metadata (used to hide the now-playing card).
-    pub fn is_empty(&self) -> bool {
-        self.title.is_empty() && self.artist.is_empty() && self.album.is_empty()
-    }
-}
-
-/// Playback position/duration for the connected source, in milliseconds.
-/// `duration_ms == 0` means unknown (live stream or source didn't report) —
-/// the dashboard then shows elapsed time without a total or bar.
-#[derive(
-    Archive,
-    Serialize,
-    Deserialize,
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub struct BtPlayStatus {
-    #[serde(default)]
-    pub position_ms: u32,
-    #[serde(default)]
-    pub duration_ms: u32,
 }
 
 /// Network state
@@ -749,15 +499,18 @@ pub struct GroupStatus {
 pub enum ServerMsg {
     SystemStatus(SystemSnapshot),
     SubsystemStatus(SubsystemSnapshot),
-    TrackChanged(TrackInfo),
     BluetoothEvent(BtEvent),
     BluetoothStatus(BtStatus),
-    /// AVRCP now-playing metadata for the connected source.
-    BluetoothTrack(BtTrack),
-    /// AVRCP playback position/duration for the connected source.
-    BluetoothPlayStatus(BtPlayStatus),
+    /// Everything there is, sent when a dashboard connects and when a setting changes.
+    Services(Vec<Service>),
+    /// What one of the services is doing.
+    Playing {
+        service: String,
+        playing: Box<Playing>,
+    },
+    /// The service that the button on the speaker belongs to: whatever plays, or played last.
+    InFront(String),
     VolumeChanged {
-        source: SourceId,
         level: u8,
     },
     NetworkChanged(NetworkState),
@@ -771,8 +524,6 @@ pub enum ServerMsg {
         left_peak: f32,
         right_peak: f32,
     },
-    SpotifyStatus(SpotifyStatus),
-    SpotifySetup(SpotifySetup),
     EqState(EqState),
     DrcState(DrcState),
     DspInfo(DspInfo),
@@ -822,12 +573,13 @@ pub enum ServerMsg {
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum ClientMsg {
-    SetVolume {
-        source: SourceId,
-        level: u8,
-    },
     SetMasterVolume(u8),
-    SpotifyControl(SpotifyAction),
+    /// For one service, or for the one in front.
+    Order {
+        #[serde(default)]
+        service: Option<String>,
+        order: Order,
+    },
     BluetoothControl(BtAction),
     SetLed(LedAnimation),
     SetWifi(WifiCredentials),
@@ -905,8 +657,6 @@ pub enum ClientMsg {
 pub struct EncoreConfig {
     pub device_name: String,
     pub master_volume: u8,
-    pub spotify_volume: u8,
-    pub bluetooth_volume: u8,
     pub tts_duck_percent: u8,
     pub volume_ring_step: u8,
     /// Loudness cap: the loudest permitted DAC digital-volume register (lower =
@@ -915,12 +665,6 @@ pub struct EncoreConfig {
     /// value can only ever make the speaker quieter than that floor, never louder.
     #[serde(default = "crate::config::default_max_volume_reg")]
     pub max_volume_reg: u8,
-    pub spotify_enabled: bool,
-    #[serde(default = "crate::config::default_loudness")]
-    pub spotify_loudness: String,
-    pub bluetooth_enabled: bool,
-    pub bluetooth_discoverable: bool,
-    pub bluetooth_mesh_enabled: bool,
     pub homeassistant_enabled: bool,
     pub mqtt_host: Option<String>,
     pub mqtt_port: Option<u16>,
@@ -968,16 +712,9 @@ impl EncoreConfig {
         Self {
             device_name: cfg.device.name.clone(),
             master_volume: cfg.audio.master_volume,
-            spotify_volume: cfg.audio.spotify_volume,
-            bluetooth_volume: cfg.audio.bluetooth_volume,
             tts_duck_percent: cfg.audio.tts_duck_percent,
             volume_ring_step: cfg.audio.volume_ring_step,
             max_volume_reg: cfg.audio.max_volume_reg,
-            spotify_enabled: cfg.spotify.enabled,
-            spotify_loudness: cfg.spotify.loudness.clone(),
-            bluetooth_enabled: cfg.bluetooth.enabled,
-            bluetooth_discoverable: cfg.bluetooth.discoverable,
-            bluetooth_mesh_enabled: cfg.bluetooth.mesh_enabled,
             homeassistant_enabled: cfg.homeassistant.enabled,
             mqtt_host: cfg.homeassistant.mqtt_host.clone(),
             mqtt_port: cfg.homeassistant.mqtt_port,
@@ -1039,8 +776,6 @@ impl EncoreConfig {
             },
             audio: AudioConfig {
                 master_volume: self.master_volume,
-                spotify_volume: self.spotify_volume,
-                bluetooth_volume: self.bluetooth_volume,
                 tts_duck_percent: self.tts_duck_percent,
                 volume_ring_step: self.volume_ring_step,
                 // Preserve power management config (not dashboard-editable)
@@ -1054,18 +789,9 @@ impl EncoreConfig {
             },
             eq: existing.eq.clone(),
             drc: existing.drc.clone(),
-            spotify: SpotifyConfig {
-                enabled: self.spotify_enabled,
-                loudness: self.spotify_loudness.clone(),
-            },
-            bluetooth: BluetoothConfig {
-                enabled: self.bluetooth_enabled,
-                discoverable: self.bluetooth_discoverable,
-                mesh_enabled: self.bluetooth_mesh_enabled,
-                // Config-file-only tuning knob: no dashboard field, so preserve
-                // it across SaveConfig instead of resetting it.
-                latency_target_ms: existing.bluetooth.latency_target_ms,
-            },
+            // Changed one by one on the Services page, not with the rest.
+            spotify: existing.spotify.clone(),
+            bluetooth: existing.bluetooth.clone(),
             homeassistant: HomeAssistantConfig {
                 enabled: self.homeassistant_enabled,
                 mqtt_host: self.mqtt_host.clone(),
@@ -1233,6 +959,7 @@ pub struct WifiNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{Control, Setting, Track};
 
     /// Helper macro: rkyv round-trip serialize then deserialize
     macro_rules! rkyv_rt {
@@ -1249,21 +976,6 @@ mod tests {
             let rt: $ty = serde_json::from_str(&json).unwrap();
             rt
         }};
-    }
-
-    #[test]
-    fn source_id_round_trip() {
-        for id in [
-            SourceId::Spotify,
-            SourceId::Bluetooth,
-            SourceId::Wyoming,
-            SourceId::System,
-        ] {
-            let rt: SourceId = rkyv_rt!(&id, SourceId);
-            assert_eq!(rt, id);
-            let jrt: SourceId = json_rt!(&id, SourceId);
-            assert_eq!(jrt, id);
-        }
     }
 
     #[test]
@@ -1290,26 +1002,6 @@ mod tests {
             assert_eq!(rt, mode);
             let jrt: DebugMode = json_rt!(&mode, DebugMode);
             assert_eq!(jrt, mode);
-        }
-    }
-
-    #[test]
-    fn spotify_action_json_round_trip() {
-        let actions = vec![
-            SpotifyAction::Play,
-            SpotifyAction::Pause,
-            SpotifyAction::PlayPause,
-            SpotifyAction::Next,
-            SpotifyAction::Previous,
-            SpotifyAction::SetVolume { level: 75 },
-            SpotifyAction::Seek { position_ms: 30000 },
-            SpotifyAction::Shuffle { enabled: true },
-            SpotifyAction::Repeat { enabled: true },
-            SpotifyAction::RepeatTrack { enabled: false },
-        ];
-        for action in &actions {
-            let _: SpotifyAction = rkyv_rt!(action, SpotifyAction);
-            let _: SpotifyAction = json_rt!(action, SpotifyAction);
         }
     }
 
@@ -1383,111 +1075,6 @@ mod tests {
             let _: LedAnimation = rkyv_rt!(anim, LedAnimation);
             let _: LedAnimation = json_rt!(anim, LedAnimation);
         }
-    }
-
-    #[test]
-    fn track_info_round_trip() {
-        let track = TrackInfo {
-            title: "Bohemian Rhapsody".into(),
-            artist: "Queen".into(),
-            album: "A Night at the Opera".into(),
-            duration_ms: 354000,
-            position_ms: 120000,
-            cover_url: "https://i.scdn.co/image/abc123".into(),
-            uri: "spotify:track:abc123".into(),
-            is_explicit: true,
-        };
-        let rt: TrackInfo = rkyv_rt!(&track, TrackInfo);
-        assert_eq!(rt.title, "Bohemian Rhapsody");
-        assert_eq!(rt.artist, "Queen");
-        assert_eq!(rt.duration_ms, 354000);
-        assert_eq!(rt.cover_url, "https://i.scdn.co/image/abc123");
-        assert_eq!(rt.uri, "spotify:track:abc123");
-        assert!(rt.is_explicit);
-        let jrt: TrackInfo = json_rt!(&track, TrackInfo);
-        assert_eq!(jrt.title, "Bohemian Rhapsody");
-        assert_eq!(jrt.artist, "Queen");
-        assert_eq!(jrt.duration_ms, 354000);
-        assert_eq!(jrt.cover_url, "https://i.scdn.co/image/abc123");
-        assert!(jrt.is_explicit);
-    }
-
-    #[test]
-    fn spotify_status_round_trip() {
-        let status = SpotifyStatus {
-            is_playing: true,
-            shuffle: true,
-            repeat_context: false,
-            repeat_track: true,
-            volume: 32768,
-            position_ms: 45000,
-            duration_ms: 210000,
-            track: Some(TrackInfo {
-                title: "Test Track".into(),
-                artist: "Test Artist".into(),
-                album: "Test Album".into(),
-                duration_ms: 210000,
-                position_ms: 45000,
-                cover_url: "https://example.com/cover.jpg".into(),
-                uri: "spotify:track:xyz".into(),
-                is_explicit: false,
-            }),
-            signed_in: true,
-            kind: "track".into(),
-            quality: "lossless".into(),
-            can: SpotifyCan {
-                pause: true,
-                step_ms: 15000,
-                ..Default::default()
-            },
-        };
-        let rt: SpotifyStatus = rkyv_rt!(&status, SpotifyStatus);
-        assert!(rt.is_playing);
-        assert!(rt.shuffle);
-        assert!(!rt.repeat_context);
-        assert!(rt.repeat_track);
-        assert_eq!(rt.volume, 32768);
-        assert_eq!(rt.position_ms, 45000);
-        assert!(rt.track.is_some());
-        assert!(rt.signed_in && rt.can.pause);
-        let jrt: SpotifyStatus = json_rt!(&status, SpotifyStatus);
-        assert!(jrt.is_playing);
-        assert!(jrt.shuffle);
-        assert_eq!(jrt.volume, 32768);
-        assert_eq!(jrt.track.as_ref().unwrap().title, "Test Track");
-        assert_eq!((jrt.quality.as_str(), jrt.can.step_ms), ("lossless", 15000));
-
-        // Also test with no track
-        let rt2: SpotifyStatus = rkyv_rt!(&SpotifyStatus::default(), SpotifyStatus);
-        assert!(rt2.track.is_none() && !rt2.signed_in);
-    }
-
-    #[test]
-    fn a_status_from_an_older_speaker_is_still_understood() {
-        let old = r#"{"is_playing":true,"shuffle":false,"repeat_context":false,"repeat_track":false,
-            "volume":100,"position_ms":1,"duration_ms":2,"track":null,"connected_user":"x"}"#;
-        let s: SpotifyStatus = serde_json::from_str(old).unwrap();
-        assert!(s.is_playing && !s.signed_in && s.quality.is_empty());
-    }
-
-    #[test]
-    fn spotify_setup_round_trip() {
-        let setup = SpotifySetup {
-            stage: SpotifyStage::Downloading,
-            percent: 40,
-            name: "Kitchen".into(),
-            version: String::new(),
-            trouble: Some(SpotifyTrouble::KeepsStopping),
-        };
-        let rt: SpotifySetup = rkyv_rt!(&setup, SpotifySetup);
-        assert_eq!((rt.stage, rt.percent), (SpotifyStage::Downloading, 40));
-        let json = serde_json::to_string(&setup).unwrap();
-        assert!(json.contains(r#""stage":"downloading""#) && json.contains("keeps_stopping"));
-        // A stage added later must not break a dashboard that doesn't know it.
-        let new = r#"{"stage":"dancing","trouble":"tired"}"#;
-        let new: SpotifySetup = serde_json::from_str(new).unwrap();
-        assert_eq!(new.stage, SpotifyStage::Off);
-        assert_eq!(new.trouble, Some(SpotifyTrouble::Other));
     }
 
     #[test]
@@ -1573,20 +1160,7 @@ mod tests {
                 net_interfaces: vec![],
                 process_count: 42,
             }),
-            ServerMsg::VolumeChanged {
-                source: SourceId::Spotify,
-                level: 80,
-            },
-            ServerMsg::TrackChanged(TrackInfo {
-                title: "Test".into(),
-                artist: "Artist".into(),
-                album: "Album".into(),
-                duration_ms: 180000,
-                position_ms: 0,
-                cover_url: String::new(),
-                uri: String::new(),
-                is_explicit: false,
-            }),
+            ServerMsg::VolumeChanged { level: 80 },
             ServerMsg::NetworkChanged(NetworkState::Disconnected),
             ServerMsg::LedStateChanged(LedAnimation::Off),
             ServerMsg::SubsystemStatus(SubsystemSnapshot {
@@ -1605,27 +1179,28 @@ mod tests {
                 restart_count: 1,
             }),
             ServerMsg::ConfigLoaded(Box::default()),
-            ServerMsg::SpotifyStatus(SpotifyStatus {
-                is_playing: true,
-                shuffle: false,
-                repeat_context: true,
-                repeat_track: false,
-                volume: 40000,
-                position_ms: 60000,
-                duration_ms: 240000,
-                track: Some(TrackInfo {
-                    title: "Song".into(),
-                    artist: "Band".into(),
-                    album: "LP".into(),
-                    duration_ms: 240000,
-                    position_ms: 60000,
-                    cover_url: String::new(),
-                    uri: "spotify:track:test".into(),
-                    is_explicit: false,
-                }),
+            ServerMsg::Services(vec![Service {
+                id: "spotify".into(),
+                settings: vec![Setting {
+                    key: "loudness".into(),
+                    name: "Even out loudness".into(),
+                    hint: String::new(),
+                    control: Control::Choice {
+                        value: "auto".into(),
+                        options: vec![],
+                    },
+                }],
                 ..Default::default()
-            }),
-            ServerMsg::SpotifySetup(SpotifySetup::default()),
+            }]),
+            ServerMsg::Playing {
+                service: "spotify".into(),
+                playing: Box::new(Playing {
+                    is_playing: true,
+                    track: Some(Track::default()),
+                    ..Default::default()
+                }),
+            },
+            ServerMsg::InFront("spotify".into()),
             ServerMsg::EqState(EqState::default()),
             ServerMsg::DrcState(DrcState::default()),
             ServerMsg::DspInfo(DspInfo {
@@ -1700,12 +1275,11 @@ mod tests {
     #[test]
     fn client_msg_json_round_trip() {
         let msgs: Vec<ClientMsg> = vec![
-            ClientMsg::SetVolume {
-                source: SourceId::Bluetooth,
-                level: 50,
-            },
             ClientMsg::SetMasterVolume(75),
-            ClientMsg::SpotifyControl(SpotifyAction::Play),
+            ClientMsg::Order {
+                service: Some("spotify".into()),
+                order: Order::Play,
+            },
             ClientMsg::BluetoothControl(BtAction::StartDiscovery),
             ClientMsg::SetLed(LedAnimation::Solid { r: 255, g: 0, b: 0 }),
             ClientMsg::SetWifi(WifiCredentials {
@@ -1797,21 +1371,14 @@ mod tests {
         // EncoreConfig::default() must match from_file() for consistency
         assert_eq!(cfg.device_name, from_file.device_name);
         assert_eq!(cfg.device_name, "Encore");
-        assert_eq!(cfg.spotify_enabled, from_file.spotify_enabled);
-        assert!(cfg.spotify_enabled);
-        assert_eq!(cfg.spotify_loudness, "auto");
-        assert!(cfg.bluetooth_enabled);
-        assert!(cfg.bluetooth_discoverable);
         assert_eq!(cfg.master_volume, 70);
         assert!(cfg.ap_keep_alive);
         assert_eq!(cfg.debug_mode, "production");
         // Round-trip through rkyv and JSON
         let rt: EncoreConfig = rkyv_rt!(&cfg, EncoreConfig);
         assert_eq!(rt.device_name, "Encore");
-        assert!(rt.spotify_enabled);
         let jrt: EncoreConfig = json_rt!(&cfg, EncoreConfig);
         assert_eq!(jrt.device_name, "Encore");
-        assert!(jrt.spotify_enabled);
     }
 
     #[test]
@@ -1822,8 +1389,6 @@ mod tests {
             },
             audio: crate::config::AudioConfig {
                 master_volume: 50,
-                spotify_volume: 80,
-                bluetooth_volume: 60,
                 tts_duck_percent: 40,
                 volume_ring_step: 3,
                 idle_timeout_secs: 10,
@@ -1840,7 +1405,6 @@ mod tests {
             },
             bluetooth: crate::config::BluetoothConfig {
                 enabled: true,
-                discoverable: false,
                 mesh_enabled: false,
                 latency_target_ms: 0,
             },
@@ -1878,9 +1442,6 @@ mod tests {
         let proto = EncoreConfig::from_file(&file_cfg);
         assert_eq!(proto.device_name, "Test");
         assert_eq!(proto.master_volume, 50);
-        assert!(proto.spotify_enabled);
-        assert_eq!(proto.spotify_loudness, "quiet");
-        assert!(!proto.bluetooth_discoverable);
         assert_eq!(proto.mqtt_host.as_deref(), Some("mqtt.local"));
         assert_eq!(proto.wyoming_port, Some(10300));
         assert!(!proto.ap_keep_alive);
@@ -1890,8 +1451,6 @@ mod tests {
         assert_eq!(back.device.name, "Test");
         assert_eq!(back.audio.master_volume, 50);
         assert!(back.spotify.enabled);
-        assert_eq!(back.spotify.loudness, "quiet");
-        assert!(!back.bluetooth.discoverable);
         assert_eq!(back.homeassistant.mqtt_host.as_deref(), Some("mqtt.local"));
         assert_eq!(back.wyoming.server_port, Some(10300));
         assert!(!back.network.ap_keep_alive);
@@ -2510,16 +2069,9 @@ mod tests {
         let proto = EncoreConfig {
             device_name: "RoundTrip-Dev".into(),
             master_volume: 11,
-            spotify_volume: 22,
-            bluetooth_volume: 33,
             tts_duck_percent: 44,
             volume_ring_step: 5,
             max_volume_reg: 0x28,
-            spotify_enabled: false,
-            spotify_loudness: "loud".into(),
-            bluetooth_enabled: false,
-            bluetooth_discoverable: false,
-            bluetooth_mesh_enabled: true,
             homeassistant_enabled: true,
             mqtt_host: Some("mqtt.host".into()),
             mqtt_port: Some(1884),
@@ -2555,5 +2107,18 @@ mod tests {
             format!("{proto2:?}"),
             "an editable field was dropped in from_file or to_file_merge"
         );
+    }
+
+    #[test]
+    fn saving_everything_else_leaves_the_services_alone() {
+        let mut existing = crate::config::EncoreConfigFile::default();
+        existing.spotify.enabled = false;
+        existing.spotify.loudness = "loud".into();
+        existing.bluetooth.enabled = false;
+        existing.bluetooth.mesh_enabled = true;
+        existing.bluetooth.latency_target_ms = 90;
+        let saved = EncoreConfig::default().to_file_merge(&existing);
+        assert_eq!(saved.spotify, existing.spotify);
+        assert_eq!(saved.bluetooth, existing.bluetooth);
     }
 }

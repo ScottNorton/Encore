@@ -7,9 +7,9 @@
 //! Spotify app ──Wi-Fi──► Soloist, locked into a folder in RAM (room, keeper)
 //!      ▲                    │ sound                      ▲ commands and events (api, playback)
 //!      │ finds the          ▼                            │
-//!      │ speaker     encore-pulse ──► audio, deck      life
-//!      └── network            Encore's mixer ◄──┘        ▼
-//!                                             dashboard, ring, buttons, groups
+//!      │ speaker     encore-pulse ──► audio, deck      life ──► screen
+//!      └── network            the socket ◄──┘              │        │
+//!                             (crate::plugin) ◄────────────┴────────┘
 //! ```
 //!
 //! Encore may not pass Soloist on. Each speaker downloads it from Spotify (`download`, `archive`)
@@ -18,11 +18,11 @@
 //!
 //! What Spotify asks of everything built with Soloist, and where it is taken care of:
 //!
-//! - Never mixed with other sound: `focus`, and `MixerSlot::set_exclusive`.
+//! - Never mixed with other sound, never controlled by voice, always with its logo: [`CARD`].
 //! - Never changed or passed on: `room` and `download`.
 //! - What someone listens to isn't stored: nothing here logs a title, and `system::redact` cleans
 //!   what Soloist itself writes.
-//! - Controls only where Spotify allows them: `SpotifyCan` in `playback`.
+//! - Controls only where Spotify allows them: `Can` in `playback`.
 
 pub mod api;
 pub mod archive;
@@ -31,7 +31,6 @@ pub mod audio;
 pub mod deck;
 #[cfg(target_os = "linux")]
 pub mod download;
-pub mod focus;
 #[cfg(target_os = "linux")]
 pub mod keeper;
 #[cfg(target_os = "linux")]
@@ -40,36 +39,72 @@ pub mod login;
 pub mod playback;
 #[cfg(target_os = "linux")]
 pub mod room;
+pub mod screen;
 pub mod system;
 
 #[cfg(target_os = "linux")]
-pub use life::{Links, SpotifySubsystem};
+pub use life::{Links, Spotify};
 
+use crate::plugin::card::{Card, Field, Kind, Power};
+use crate::plugin::turns::Manners;
 use encore_common::config::EncoreConfigFile;
-use encore_common::protocol::{ServerMsg, SpotifySetup, SpotifyStatus, TrackInfo};
 use login::Key;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 /// The saved login, next to where librespot kept its own.
 pub const FOLDER: &str = "/lsync/encore/spotify";
 
+pub static CARD: Card = Card {
+    id: "spotify",
+    name: "Spotify",
+    about: "Choose this speaker in the Spotify app. You need Spotify Premium.",
+    has_logo: true,
+    has_page: true,
+    manners: Manners {
+        never_mixed: true,
+        from_phone: false,
+    },
+    never_spoken: true,
+    power: Power {
+        get: |c| c.spotify.enabled,
+        set: |c, on| c.spotify.enabled = on,
+        at_once: true,
+    },
+    fields: &[Field {
+        key: "loudness",
+        name: "Even out loudness",
+        hint: "Quiet and loud songs sound about the same. A change waits until the music stops.",
+        kind: Kind::Choice {
+            options: &[
+                ("auto", "Automatic"),
+                ("off", "Off"),
+                ("quiet", "Quiet"),
+                ("normal", "Normal"),
+                ("loud", "Loud"),
+            ],
+            get: |c| c.spotify.loudness(),
+            set: |c, value| c.spotify.loudness = value.into(),
+        },
+    }],
+};
+
 /// The settings that matter to Soloist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    pub enabled: bool,
     name: String,
-    /// Speakers that play together appear under one name.
+    /// Speakers that play together appear under one name,
     group: Option<String>,
+    /// and only one of them does.
+    pub hidden: bool,
     pub loudness: &'static str,
 }
 
 impl Settings {
     pub fn from(config: &EncoreConfigFile) -> Settings {
         Settings {
-            enabled: config.spotify.enabled,
             name: presentable(&config.device.name),
             group: None,
+            hidden: false,
             loudness: config.spotify.loudness(),
         }
     }
@@ -78,27 +113,40 @@ impl Settings {
     pub fn name(&self) -> &str {
         self.group.as_deref().unwrap_or(&self.name)
     }
+
+    /// Whether Soloist has to start again to take these over.
+    pub fn need_restart_from(&self, old: &Settings) -> bool {
+        (self.name(), self.loudness) != (old.name(), old.loudness)
+    }
 }
 
-/// Every way of saving the settings has to call this, so that changes take effect at once.
+/// Takes over what was saved.
 pub fn publish_settings(to: &watch::Sender<Settings>, config: &EncoreConfigFile) {
-    let mut new = Settings::from(config);
-    to.send_if_modified(|old| {
-        new.group = old.group.clone();
-        let changed = *old != new;
-        *old = new;
-        changed
+    publish(to, |now| {
+        *now = Settings {
+            group: now.group.take(),
+            hidden: now.hidden,
+            ..Settings::from(config)
+        }
     });
 }
 
-/// The name of the group this speaker plays for, as decided by the group itself.
-pub fn publish_group_name(to: &watch::Sender<Settings>, name: &str) {
-    let name = presentable(name);
+/// Takes over what the group has decided: whether this speaker shows up in the Spotify app, and
+/// under which name.
+pub fn publish_group(to: &watch::Sender<Settings>, visible: bool, name: &str) {
+    publish(to, |now| {
+        now.hidden = !visible;
+        if visible {
+            now.group = Some(presentable(name)).filter(|n| *n != now.name);
+        }
+    });
+}
+
+fn publish(to: &watch::Sender<Settings>, change: impl FnOnce(&mut Settings)) {
     to.send_if_modified(|now| {
-        let name = Some(name).filter(|n| *n != now.name);
-        let changed = now.group != name;
-        now.group = name;
-        changed
+        let old = now.clone();
+        change(now);
+        *now != old
     });
 }
 
@@ -114,89 +162,17 @@ pub fn presentable(name: &str) -> String {
     }
 }
 
-/// What the dashboard can ask for apart from playing music.
+/// What only Spotify's own page can ask for.
 pub enum SetupRequest {
     /// Set Spotify up, or replace the key.
     UseKey(Key, oneshot::Sender<Result<(), String>>),
     /// Remove Spotify from this speaker: the program, the key and the login.
     Forget(oneshot::Sender<Result<(), String>>),
-    /// Try again after a problem.
-    Retry,
-}
-
-/// What the dashboards show, also those that are opened later.
-pub struct Screen {
-    to: broadcast::Sender<String>,
-    now: Mutex<Shown>,
-}
-
-#[derive(Default)]
-struct Shown {
-    setup: SpotifySetup,
-    status: SpotifyStatus,
-}
-
-impl Screen {
-    pub fn new(to: broadcast::Sender<String>) -> Arc<Screen> {
-        Arc::new(Screen {
-            to,
-            now: Mutex::default(),
-        })
-    }
-
-    /// Everything a dashboard needs to know when it connects.
-    pub fn greeting(&self) -> Vec<String> {
-        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
-        let all = [
-            ServerMsg::SpotifySetup(now.setup.clone()),
-            ServerMsg::SpotifyStatus(now.status.clone()),
-        ];
-        all.iter()
-            .filter_map(|m| serde_json::to_string(m).ok())
-            .collect()
-    }
-
-    fn send(&self, message: &ServerMsg) {
-        if let Ok(json) = serde_json::to_string(message) {
-            let _ = self.to.send(json); // nobody may be watching
-        }
-    }
-
-    pub fn setup(&self, change: impl FnOnce(&mut SpotifySetup)) {
-        let setup = {
-            let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
-            change(&mut now.setup);
-            now.setup.clone()
-        };
-        self.send(&ServerMsg::SpotifySetup(setup));
-    }
-
-    pub fn status(&self, status: SpotifyStatus) {
-        let new_track = {
-            let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
-            let same = same_track(&now.status.track, &status.track);
-            now.status = status.clone();
-            status.track.clone().filter(|_| !same)
-        };
-        if let Some(track) = new_track {
-            self.send(&ServerMsg::TrackChanged(track));
-        }
-        self.send(&ServerMsg::SpotifyStatus(status));
-    }
-}
-
-fn same_track(a: &Option<TrackInfo>, b: &Option<TrackInfo>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => (&a.uri, &a.title, &a.artist) == (&b.uri, &b.title, &b.artist),
-        (None, None) => true,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use encore_common::protocol::SpotifyStage;
 
     #[test]
     fn names_are_names() {
@@ -225,69 +201,32 @@ mod tests {
         publish_settings(&tx, &config);
         assert_eq!(rx.borrow_and_update().loudness, "quiet");
 
-        publish_group_name(&tx, "Encore");
+        publish_group(&tx, true, "Encore");
         assert!(!rx.has_changed().unwrap(), "that is its own name");
-        publish_group_name(&tx, "Downstairs");
+        publish_group(&tx, true, "Downstairs");
         assert_eq!(rx.borrow_and_update().name(), "Downstairs");
         config.device.name = "Kitchen".into();
         publish_settings(&tx, &config);
-        assert_eq!(
-            rx.borrow_and_update().name(),
-            "Downstairs",
-            "still in the group"
-        );
-        publish_group_name(&tx, "Kitchen");
+        let name = rx.borrow_and_update().name().to_string();
+        assert_eq!(name, "Downstairs", "still in the group");
+        publish_group(&tx, true, "Kitchen");
         assert_eq!(rx.borrow_and_update().name(), "Kitchen");
     }
 
     #[test]
-    fn a_dashboard_opened_later_sees_the_same() {
-        let (tx, mut rx) = broadcast::channel(16);
-        let screen = Screen::new(tx);
-        screen.setup(|s| s.stage = SpotifyStage::Ready);
-        let track = TrackInfo {
-            title: "T".into(),
-            artist: String::new(),
-            album: String::new(),
-            duration_ms: 1,
-            position_ms: 0,
-            cover_url: String::new(),
-            uri: "u".into(),
-            is_explicit: false,
-        };
-        let playing = SpotifyStatus {
-            is_playing: true,
-            track: Some(track.clone()),
-            ..Default::default()
-        };
-        screen.status(playing.clone());
-        screen.status(playing.clone());
-        // The artist is sometimes only known a moment later.
-        let more = SpotifyStatus {
-            track: Some(TrackInfo {
-                artist: "A".into(),
-                ..track
-            }),
-            ..playing
-        };
-        screen.status(more);
-        let mut kinds = Vec::new();
-        while let Ok(json) = rx.try_recv() {
-            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-            kinds.push(v["type"].as_str().unwrap().to_string());
-        }
-        assert_eq!(
-            kinds,
-            [
-                "SpotifySetup",
-                "TrackChanged",
-                "SpotifyStatus",
-                "SpotifyStatus",
-                "TrackChanged",
-                "SpotifyStatus"
-            ]
-        );
-        let greeting = screen.greeting();
-        assert!(greeting[0].contains("ready") && greeting[1].contains("\"A\""));
+    fn hiding_in_the_group_does_not_interrupt_anything() {
+        let config = EncoreConfigFile::default();
+        let (tx, mut rx) = watch::channel(Settings::from(&config));
+        let old = rx.borrow().clone();
+        publish_group(&tx, false, "Downstairs");
+        let new = rx.borrow_and_update().clone();
+        assert!(new.hidden && !new.need_restart_from(&old));
+        publish_group(&tx, true, "Downstairs");
+        assert!(rx.borrow().need_restart_from(&old));
+    }
+
+    #[test]
+    fn the_card_is_in_order() {
+        crate::plugin::card::check(&CARD);
     }
 }

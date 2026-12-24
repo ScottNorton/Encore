@@ -1,7 +1,7 @@
 //! What is playing, put together from Soloist's events, and the volume the two sides share.
 
 use super::api::{Entity, Event, Options, Position, Snapshot, Status};
-use encore_common::protocol::{SpotifyCan, SpotifyStatus, TrackInfo};
+use encore_common::service::{Can, Playing, Repeat, Track};
 use std::time::Duration;
 
 /// What an event means for the rest of Encore.
@@ -25,11 +25,12 @@ pub struct Playback {
     signed_in: bool,
     active: bool,
     status: Status,
-    item: Option<TrackInfo>,
-    kind: String,
+    item: Option<Track>,
+    /// To tell one from another.
+    uri: String,
     options: Options,
-    quality: String,
-    can: SpotifyCan,
+    quality: &'static str,
+    can: Can,
     position: Position,
 }
 
@@ -47,30 +48,31 @@ impl Playback {
         self.active && self.status == Status::Playing
     }
 
-    pub fn track(&self) -> Option<&TrackInfo> {
+    pub fn track(&self) -> Option<&Track> {
         self.item.as_ref().filter(|_| self.active)
     }
 
     /// `now` is the wall clock in milliseconds, the same one Soloist uses.
-    pub fn status(&self, now: f64, volume: u8) -> SpotifyStatus {
-        let mut s = SpotifyStatus {
-            signed_in: self.signed_in,
-            volume: (volume.min(100) as u32 * u16::MAX as u32 / 100) as u16,
-            ..Default::default()
-        };
+    pub fn status(&self, now: f64) -> Playing {
+        let mut playing = Playing::default();
         if self.active {
-            s.is_playing = self.is_playing();
-            s.shuffle = self.options.shuffle;
-            s.repeat_context = self.options.repeat == "context";
-            s.repeat_track = self.options.repeat == "track";
-            s.position_ms = self.position_now(now);
-            s.duration_ms = self.item.as_ref().map_or(0, |t| t.duration_ms);
-            s.track = self.item.clone();
-            s.kind = self.kind.clone();
-            s.quality = self.quality.clone();
-            s.can = self.can.clone();
+            playing.is_playing = self.is_playing();
+            playing.shuffle = self.options.shuffle;
+            playing.repeat = match self.options.repeat.as_str() {
+                "context" => Repeat::All,
+                "track" => Repeat::One,
+                _ => Repeat::Off,
+            };
+            playing.position_ms = self.position_now(now);
+            playing.track = self.item.clone();
+            playing.note = self.quality.into();
+            playing.can = self.can;
         }
-        s
+        if playing.track.is_none() {
+            // Goes on with whatever was playing last, on any device.
+            playing.can.play = self.signed_in;
+        }
+        playing
     }
 
     fn position_now(&self, now: f64) -> u32 {
@@ -156,16 +158,13 @@ impl Playback {
         self.status = s.status;
         self.options = s.options;
         self.position = s.position;
-        self.quality = match s.audio_quality.tier.as_str() {
-            "unknown" => String::new(),
-            tier => tier.to_string(),
-        };
+        self.quality = quality(&s.audio_quality.tier);
         let can = |action: &str| s.available_actions.contains_key(action);
         let step = |action: &str| {
             let ms = s.available_actions.get(action)?.get("step_ms")?.as_u64()?;
             u32::try_from(ms).ok()
         };
-        self.can = SpotifyCan {
+        self.can = Can {
             play: can("play"),
             pause: can("pause"),
             seek: can("seek"),
@@ -179,16 +178,37 @@ impl Playback {
     }
 
     fn set_item(&mut self, e: Entity, effect: &mut Effect) {
-        let next = track(&e);
-        let uri = |t: &Option<TrackInfo>| t.as_ref().map(|t| t.uri.clone());
-        effect.new_item = uri(&next) != uri(&self.item);
-        self.kind = e.entity_type;
-        self.item = next;
+        effect.new_item = e.uri != self.uri;
+        self.item = track(&e);
+        self.uri = e.uri;
+    }
+}
+
+/// What Spotify calls the quality, in words.
+fn quality(tier: &str) -> &'static str {
+    match tier {
+        "lossless" => "Lossless",
+        "very_high" => "Very high quality",
+        "high" => "High quality",
+        "normal" => "Normal quality",
+        "low" => "Low quality",
+        _ => "",
+    }
+}
+
+/// The page on Spotify that belongs to something with this URI, such as `spotify:track:...`.
+fn page(uri: &str) -> String {
+    let simple = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    match uri.split(':').collect::<Vec<_>>()[..] {
+        ["spotify", kind, id] if simple(kind) && simple(id) => {
+            format!("https://open.spotify.com/{kind}/{id}")
+        }
+        _ => "https://open.spotify.com/".to_string(),
     }
 }
 
 /// What the dashboard shows of a track or an episode.
-fn track(e: &Entity) -> Option<TrackInfo> {
+fn track(e: &Entity) -> Option<Track> {
     let d = &e.decorations;
     if e.uri.is_empty() && d.identity.name.is_empty() {
         return None;
@@ -214,14 +234,13 @@ fn track(e: &Entity) -> Option<TrackInfo> {
             (album, artist)
         };
     }
-    Some(TrackInfo {
+    Some(Track {
         title: d.identity.name.clone(),
         artist,
         album,
         duration_ms: d.playback.duration_ms.max(0.0) as u32,
-        position_ms: 0,
-        cover_url: cover(e),
-        uri: e.uri.clone(),
+        cover: cover(e),
+        link: page(&e.uri),
         is_explicit: d.playback.content_ratings.iter().any(|r| r == "explicit"),
     })
 }
@@ -327,18 +346,18 @@ mod tests {
 
     #[test]
     fn a_snapshot_fills_the_dashboard() {
-        let s = playing().status(THEN + 2_000.0, 50);
+        let s = playing().status(THEN + 2_000.0);
         let t = s.track.unwrap();
         assert_eq!(
             (t.title.as_str(), t.artist.as_str(), t.album.as_str()),
             ("My Song", "Artist One, Artist Two", "Album Name")
         );
-        assert_eq!(t.cover_url, "https://i.scdn.co/image/large");
-        assert!(t.is_explicit && s.is_playing && s.shuffle && s.signed_in);
-        assert!(s.repeat_context && !s.repeat_track);
-        assert_eq!((s.position_ms, s.duration_ms), (47_000, 210_000));
-        assert_eq!((s.quality.as_str(), s.kind.as_str()), ("lossless", "track"));
-        assert_eq!(s.volume, u16::MAX / 2);
+        assert_eq!(t.cover, "https://i.scdn.co/image/large");
+        let page = "https://open.spotify.com/track/2JRo0gjbX4GrCqBYdRohoo";
+        assert_eq!((t.link.as_str(), s.note.as_str()), (page, "Lossless"));
+        assert!(t.is_explicit && s.is_playing && s.shuffle);
+        assert_eq!(s.repeat, Repeat::All);
+        assert_eq!((s.position_ms, t.duration_ms), (47_000, 210_000));
         assert!(s.can.pause && s.can.seek && !s.can.next && !s.can.play);
         assert_eq!(s.can.step_ms, 15_000);
     }
@@ -346,12 +365,12 @@ mod tests {
     #[test]
     fn the_position_stops_at_the_end_and_while_paused() {
         let mut p = playing();
-        assert_eq!(p.status(THEN + 1e9, 0).position_ms, 210_000);
-        assert_eq!(p.status(THEN - 5_000.0, 0).position_ms, 45_000);
+        assert_eq!(p.status(THEN + 1e9).position_ms, 210_000);
+        assert_eq!(p.status(THEN - 5_000.0).position_ms, 45_000);
         p.apply(event(
             r#"{"type":"position_sync","position":{"position_ms":60000,"timestamp_ms":1747654336000,"speed":0.0}}"#,
         ));
-        assert_eq!(p.status(THEN + 1e6, 0).position_ms, 60_000);
+        assert_eq!(p.status(THEN + 1e6).position_ms, 60_000);
     }
 
     #[test]
@@ -368,8 +387,8 @@ mod tests {
         assert!(changed(p.apply(event(
             r#"{"type":"options_changed","options":{"shuffle":false,"repeat":"track"}}"#
         ))));
-        let s = p.status(THEN, 0);
-        assert!(!s.shuffle && s.repeat_track && !s.repeat_context);
+        let s = p.status(THEN);
+        assert!(!s.shuffle && s.repeat == Repeat::One);
         let e = p.apply(event(
             r#"{"type":"track_changed","item":{"uri":"spotify:track:2","entity_type":"track","decorations":{"identity":{"name":"Next"}}}}"#,
         ));
@@ -389,8 +408,9 @@ mod tests {
         p.apply(event(r#"{"type":"playback_changed","status":"playing"}"#));
         let phone = p.apply(event(r#"{"type":"volume_changed","volume":100}"#));
         assert_eq!(phone.volume, None, "a phone at full volume isn't a wish");
-        let s = p.status(THEN, 10);
-        assert!(s.signed_in && !s.is_playing && s.track.is_none());
+        let s = p.status(THEN);
+        assert!(p.is_signed_in() && !s.is_playing && s.track.is_none());
+        assert!(s.can.play && !s.can.pause, "it can go on with that here");
 
         let e = p.apply(event(r#"{"type":"device_changed","is_active":true}"#));
         assert!(e.ask && e.changed, "now it is this speaker's turn");
@@ -432,16 +452,28 @@ mod tests {
         let odd = SNAPSHOT.replace("https://i.scdn.co/image/large", "javascript:alert(1)");
         let mut p = Playback::default();
         p.apply(event(&odd));
-        assert_eq!(p.track().unwrap().cover_url, "");
+        assert_eq!(p.track().unwrap().cover, "");
+    }
+
+    #[test]
+    fn links_only_ever_lead_to_spotify() {
+        for odd in [
+            "",
+            "javascript:alert(1)",
+            "spotify:track:../x",
+            "spotify:user:a:b",
+            "a:b:c",
+        ] {
+            assert_eq!(page(odd), "https://open.spotify.com/", "{odd}");
+        }
     }
 
     #[test]
     fn nothing_at_all_is_fine_too() {
         let mut p = Playback::default();
         p.apply(event(r#"{"type":"playback_state","is_active":true}"#));
-        let s = p.status(f64::NAN, 255);
+        let s = p.status(f64::NAN);
         assert!(s.track.is_none() && s.position_ms == 0);
-        assert_eq!(s.volume, u16::MAX);
         p.reset();
         assert!(!p.is_signed_in());
     }

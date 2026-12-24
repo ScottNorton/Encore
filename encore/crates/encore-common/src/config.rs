@@ -59,10 +59,6 @@ impl Default for DeviceConfig {
 pub struct AudioConfig {
     #[serde(default = "default_volume")]
     pub master_volume: u8,
-    #[serde(default = "default_volume")]
-    pub spotify_volume: u8,
-    #[serde(default = "default_volume")]
-    pub bluetooth_volume: u8,
     #[serde(default = "default_duck")]
     pub tts_duck_percent: u8,
     #[serde(default = "default_vol_step")]
@@ -117,8 +113,6 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             master_volume: default_volume(),
-            spotify_volume: default_volume(),
-            bluetooth_volume: default_volume(),
             tts_duck_percent: default_duck(),
             volume_ring_step: default_vol_step(),
             idle_timeout_secs: default_idle_timeout(),
@@ -292,7 +286,7 @@ impl DrcConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpotifyConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -321,12 +315,10 @@ impl Default for SpotifyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BluetoothConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_true")]
-    pub discoverable: bool,
     /// Mesh mode: when grouped, all members advertise the group name and only
     /// the coordinator stays connectable, so the group looks like one BT
     /// device. Off (default) = normal per-speaker Bluetooth.
@@ -337,6 +329,16 @@ pub struct BluetoothConfig {
     /// out link jitter. 0 (or absent) = the built-in default.
     #[serde(default)]
     pub latency_target_ms: u16,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mesh_enabled: false,
+            latency_target_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -515,16 +517,8 @@ impl Default for EncoreConfigFile {
             audio: AudioConfig::default(),
             eq: EqConfig::default(),
             drc: DrcConfig::default(),
-            spotify: SpotifyConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            bluetooth: BluetoothConfig {
-                enabled: true,
-                discoverable: true,
-                mesh_enabled: false,
-                latency_target_ms: 0, // 0 = firmware default
-            },
+            spotify: SpotifyConfig::default(),
+            bluetooth: BluetoothConfig::default(),
             homeassistant: HomeAssistantConfig::default(),
             wyoming: WyomingConfig::default(),
             network: NetworkConfig {
@@ -680,14 +674,11 @@ mod tests {
         let cfg = EncoreConfigFile::default();
         assert_eq!(cfg.device.name, "Encore");
         assert_eq!(cfg.audio.master_volume, 70);
-        assert_eq!(cfg.audio.spotify_volume, 70);
-        assert_eq!(cfg.audio.bluetooth_volume, 70);
         assert_eq!(cfg.audio.tts_duck_percent, 80);
         assert_eq!(cfg.audio.volume_ring_step, 2);
         assert!(cfg.spotify.enabled);
         assert_eq!(cfg.spotify.loudness(), "auto");
         assert!(cfg.bluetooth.enabled);
-        assert!(cfg.bluetooth.discoverable);
         assert!(!cfg.homeassistant.enabled);
         assert!(!cfg.wyoming.enabled);
         assert!(cfg.network.ap_keep_alive);
@@ -723,7 +714,6 @@ mqtt_port = 1883
         assert_eq!(cfg.device.name, "Living Room");
         assert_eq!(cfg.audio.master_volume, 50);
         // Unspecified audio fields keep defaults
-        assert_eq!(cfg.audio.spotify_volume, 70);
         assert_eq!(cfg.audio.tts_duck_percent, 80);
         // HA is enabled with config
         assert!(cfg.homeassistant.enabled);
@@ -732,8 +722,9 @@ mqtt_port = 1883
             Some("192.168.1.100")
         );
         assert_eq!(cfg.homeassistant.mqtt_port, Some(1883));
-        // Spotify defaults to enabled even when section is absent
+        // Both are on even when their section is absent
         assert!(cfg.spotify.enabled);
+        assert!(cfg.bluetooth.enabled);
     }
 
     #[test]
@@ -744,8 +735,6 @@ mqtt_port = 1883
             },
             audio: AudioConfig {
                 master_volume: 42,
-                spotify_volume: 80,
-                bluetooth_volume: 60,
                 tts_duck_percent: 50,
                 volume_ring_step: 3,
                 idle_timeout_secs: 10,
@@ -762,7 +751,6 @@ mqtt_port = 1883
             },
             bluetooth: BluetoothConfig {
                 enabled: true,
-                discoverable: false,
                 mesh_enabled: false,
                 latency_target_ms: 0,
             },
@@ -801,7 +789,6 @@ mqtt_port = 1883
         assert_eq!(parsed.audio.master_volume, 42);
         assert!(!parsed.spotify.enabled);
         assert_eq!(parsed.spotify.loudness(), "quiet");
-        assert!(!parsed.bluetooth.discoverable);
         assert!(parsed.homeassistant.enabled);
         assert_eq!(
             parsed.homeassistant.mqtt_host.as_deref(),

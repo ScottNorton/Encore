@@ -4,18 +4,23 @@
 
 use super::super::archive::tests::{plain, tgz};
 use super::super::login::Key;
+use super::super::publish_settings;
 use super::super::room::processes;
 use super::super::room::tests::libraries_for;
+use super::super::screen::Shown;
 use super::*;
-use crate::audio::mixer::mix;
+use crate::audio::mixer::{mix, MixerSlot};
 use crate::audio::{MIXER_RATE, PERIOD_FRAMES};
-use encore_common::config::EncoreConfigFile;
-use encore_common::protocol::{SpotifySetup, SpotifyStatus};
+use crate::group::GroupCmd;
+use crate::plugin::desk::{Asker, Desk, Referee};
+use crate::plugin::settings::tests::Scratch;
+use crate::plugin::Volume;
+use crate::subsystem::{Subsystem, SubsystemContext, SubsystemHealth};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 
 static FETCHED: AtomicU32 = AtomicU32::new(0);
 static OFFLINE: AtomicBool = AtomicBool::new(false);
@@ -42,7 +47,7 @@ fn fetch_here(room: Arc<Room>, screen: Arc<Screen>) -> Fetched {
         if OFFLINE.load(SeqCst) {
             return Err("no connection".to_string());
         }
-        screen.setup(|s| s.percent = 50);
+        screen.change(|s| s.percent = 50);
         let unpack = move || {
             let archive = ARCHIVE.get_or_init(|| {
                 let program = std::fs::read(soloist()).unwrap();
@@ -85,17 +90,16 @@ fn site(name: &str) -> Site {
 struct House {
     site: Site,
     screen: Arc<Screen>,
-    actions: mpsc::Sender<SpotifyAction>,
+    desk: Arc<Desk>,
+    file: Scratch,
     setup: mpsc::Sender<SetupRequest>,
-    settings: watch::Sender<Settings>,
-    config: EncoreConfigFile,
     volume: watch::Sender<u8>,
     wanted_volume: Arc<Mutex<Vec<u8>>>,
-    suspend: watch::Sender<bool>,
+    following: watch::Sender<bool>,
     network: mpsc::Receiver<NetworkCmd>,
     group: mpsc::Receiver<GroupCmd>,
-    phone: mpsc::Receiver<BtAction>,
-    bluetooth: Arc<MixerSlot>,
+    /// Someone's phone that is connected over Bluetooth.
+    phone: Plug,
     voice: Arc<MixerSlot>,
     /// Frames of Soloist's tone that were heard, and whether anything else was heard with it.
     heard: Arc<AtomicU32>,
@@ -122,47 +126,54 @@ impl House {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let slots = [(); 3].map(|()| MixerSlot::new());
         let [music, bluetooth, voice] = slots.clone();
-        music.set_exclusive(true);
         voice.set_voice(true);
-        let screen = Screen::new(broadcast::channel(64).0);
-        let config = EncoreConfigFile::default();
-        let (actions, actions_rx) = mpsc::channel(8);
-        let (setup, setup_rx) = mpsc::channel(4);
-        let (settings, settings_rx) = watch::channel(Settings::from(&config));
-        let (volume, volume_rx) = watch::channel(30);
-        let (suspend, suspend_rx) = watch::channel(false);
-        let (network_tx, network) = mpsc::channel(64);
+        let file = Scratch::new(site.room.rsplit('/').next().unwrap());
         let (group_tx, group) = mpsc::channel(64);
-        let (phone_tx, phone) = mpsc::channel(8);
+        let (following, following_rx) = watch::channel(false);
+        let (volume, level) = watch::channel(30);
         let wanted_volume = Arc::new(Mutex::new(Vec::new()));
         let wanted = wanted_volume.clone();
-        let mut spotify = SpotifySubsystem::at(
-            site,
-            Links {
-                music,
-                bluetooth: bluetooth.clone(),
-                voice: voice.clone(),
-                actions: actions_rx,
-                setup: setup_rx,
-                settings: settings_rx,
-                screen: screen.clone(),
-                volume: volume_rx,
-                set_volume: Box::new(move |v| wanted.lock().unwrap().push(v)),
-                network: network_tx,
-                group: group_tx,
-                phone: phone_tx,
-                suspend: suspend_rx,
+        let desk = Desk::open(
+            file.0.clone(),
+            broadcast::channel(64).0,
+            group_tx,
+            following_rx,
+            Volume {
+                level,
+                change: Arc::new(move |v| wanted.lock().unwrap().push(v)),
             },
+            || false,
         );
-        let (stop, shutdown) = broadcast::channel(1);
-        let life = tokio::spawn(async move {
-            let ctx = SubsystemContext {
-                name: "spotify",
-                shutdown,
-                health: Arc::new(SubsystemHealth::new()),
-            };
-            spotify.run(ctx).await.unwrap();
+        let (setup, setup_rx) = mpsc::channel(4);
+        let (to, settings) = watch::channel(Settings::from(&file.0.read()));
+        file.0
+            .on_change(move |config| publish_settings(&to, config));
+        let (network_tx, network) = mpsc::channel(64);
+        let links = Links {
+            setup: setup_rx,
+            settings,
+            network: network_tx,
+        };
+        let mut screen = None;
+        let mut runner = desk.join(&CARD, music).runner(|plug| {
+            let spotify = Spotify::at(site, plug, links);
+            screen = Some(spotify.screen.clone());
+            spotify
         });
+        let phone = desk.join(&crate::bluetooth::CARD, bluetooth);
+        let (stop, shutdown) = broadcast::channel(1);
+        let context = |shutdown| SubsystemContext {
+            name: "spotify",
+            shutdown,
+            health: Arc::new(SubsystemHealth::new()),
+        };
+        let (ctx, ctx_referee) = (context(shutdown), context(stop.subscribe()));
+        let life = tokio::spawn(async move { runner.run(ctx).await.unwrap() });
+        let mut referee = Referee {
+            desk: desk.clone(),
+            voice: voice.clone(),
+        };
+        tokio::spawn(async move { referee.run(ctx_referee).await });
         let (heard, quiet) = (
             Arc::new(AtomicU32::new(0)),
             Arc::new(AtomicBool::new(false)),
@@ -184,18 +195,16 @@ impl House {
         });
         House {
             site,
-            screen,
-            actions,
+            screen: screen.unwrap(),
+            desk,
+            file,
             setup,
-            settings,
-            config,
             volume,
             wanted_volume,
-            suspend,
+            following,
             network,
             group,
             phone,
-            bluetooth,
             voice,
             heard,
             door: None,
@@ -205,18 +214,34 @@ impl House {
         }
     }
 
-    fn setup(&self) -> SpotifySetup {
-        self.screen.now.lock().unwrap().setup.clone()
+    fn shown(&self) -> Shown {
+        self.screen.shown()
     }
 
-    fn status(&self) -> SpotifyStatus {
-        self.screen.now.lock().unwrap().status.clone()
+    fn press(&self) {
+        self.desk.press(Asker::Person);
+    }
+
+    fn order(&self, order: Order) {
+        self.desk.order(Some(CARD.id), order, Asker::Person);
+    }
+
+    /// The phone starts to play, or stops.
+    fn phone_plays(&self, is_playing: bool) {
+        if is_playing {
+            sound(&self.phone.sound, 100);
+        }
+        self.phone.sound.set_active(is_playing);
+        self.phone.show.playing(Playing {
+            is_playing,
+            ..Default::default()
+        });
     }
 
     async fn stage(&self, stage: Stage, trouble: Option<Trouble>) {
         let limit = Instant::now() + Duration::from_secs(30);
         loop {
-            let s = self.setup();
+            let s = self.shown();
             if s.stage == stage && s.trouble == trouble {
                 return;
             }
@@ -228,6 +253,10 @@ impl House {
         }
     }
 
+    fn switch(&self, on: bool) {
+        self.file.0.change(|c| c.spotify.enabled = on).unwrap();
+    }
+
     async fn use_key(&self, key: &str) {
         let (tx, rx) = oneshot::channel();
         let request = SetupRequest::UseKey(Key::new(key).unwrap(), tx);
@@ -236,7 +265,7 @@ impl House {
     }
 
     async fn playing(&self, playing: bool) {
-        let is = || (self.status().is_playing == playing).then_some(());
+        let is = || (self.shown().playing.is_playing == playing).then_some(());
         until(&format!("playing: {playing}"), 10, is).await;
     }
 
@@ -251,8 +280,9 @@ impl House {
         let network = &mut self.network;
         let door = &mut self.door;
         let look = || {
-            while let Ok(NetworkCmd::SetSpotifyDoor(d)) = network.try_recv() {
-                *door = d;
+            while let Ok(NetworkCmd::Announce(kind, service)) = network.try_recv() {
+                assert_eq!(kind, ANNOUNCED_AS);
+                *door = service.map(|s| (s.port, s.instance_name));
             }
             door.clone().filter(|(_, n)| n == name).map(|(p, _)| p)
         };
@@ -309,40 +339,34 @@ async fn from_a_key_to_music_and_out_again() {
     let fetched = || FETCHED.load(SeqCst) - before;
     let mut h = House::new(site("music"));
     h.stage(Stage::NeedsKey, None).await;
-    h.bluetooth.set_active(true);
-    h.actions.send(SpotifyAction::PlayPause).await.unwrap();
-    let phone = &mut h.phone;
-    until("the button stops a phone", 5, || phone.try_recv().ok()).await;
-    h.bluetooth.set_active(false);
+    h.phone_plays(true);
+    h.group_heard(true).await;
+    sleep(TICK * 3).await;
+    h.press();
+    assert_eq!(h.phone.orders.try_recv(), Ok(Order::Pause));
+    h.phone_plays(false);
+    h.group_heard(false).await;
     assert!(
         !Path::new(h.site.room).exists(),
         "nothing runs without a key"
     );
     h.use_key("spak_good").await;
     h.stage(Stage::Ready, None).await;
-    let setup = h.setup();
-    assert_eq!(
-        (setup.name.as_str(), setup.version.as_str()),
-        ("Encore", "2.1.0.999")
-    );
+    assert_eq!(h.shown().name, "Encore");
+    let greeting = h.desk.greeting();
+    assert!(greeting[0].contains("Soloist 2.1.0.999"), "{greeting:?}");
     let door = h.announced("Encore").await;
-    assert!(!h.status().signed_in);
+    assert!(!h.shown().signed_in);
 
     choose_speaker(door);
     h.playing(true).await;
     h.group_heard(true).await;
     h.hears_music().await;
-    let status = h.status();
-    assert!(status.signed_in && status.can.pause && !status.can.shuffle);
-    assert_eq!(status.track.unwrap().title, "Song 1");
+    let shown = h.shown();
+    let can = shown.playing.can;
+    assert!(shown.signed_in && can.pause && !can.shuffle);
+    assert_eq!(shown.playing.track.unwrap().title, "Song 1");
 
-    // The ring tells Spotify, and doesn't hear its own echo.
-    h.volume.send(55).unwrap();
-    let percent = || (u32::from(h.status().volume) * 100 + 32_767) / 65_535;
-    until("the ring's volume", 5, || (percent() == 55).then_some(())).await;
-    sleep(Duration::from_millis(500)).await;
-    assert!(h.wanted_volume.lock().unwrap().is_empty());
-    // The app's slider arrives at the ring.
     let ws = std::fs::read_to_string(Path::new(h.site.room).join("rw/data/ws.port")).unwrap();
     let (mut other, _) = tokio_tungstenite::client_async(
         format!("ws://127.0.0.1:{ws}/"),
@@ -352,6 +376,21 @@ async fn from_a_key_to_music_and_out_again() {
     )
     .await
     .unwrap();
+    // The ring tells Spotify, and doesn't hear its own echo.
+    h.volume.send(55).unwrap();
+    let told = async {
+        while let Some(Ok(message)) = other.next().await {
+            if message.to_string().contains("volume_changed") {
+                break;
+            }
+        }
+    };
+    timeout(Duration::from_secs(5), told)
+        .await
+        .expect("the ring's volume");
+    sleep(Duration::from_millis(500)).await;
+    assert!(h.wanted_volume.lock().unwrap().is_empty());
+    // The app's slider arrives at the ring.
     let slider = Message::text(api::set_volume(20).to_string());
     other.send(slider).await.unwrap();
     until("the app's volume", 5, || {
@@ -360,13 +399,13 @@ async fn from_a_key_to_music_and_out_again() {
     .await;
     h.volume.send(20).unwrap();
 
-    h.actions.send(SpotifyAction::Next).await.unwrap();
-    let title = || h.status().track.filter(|t| t.title == "Song 2").map(|_| ());
+    h.order(Order::Next);
+    let title = || h.shown().playing.track.filter(|t| t.title == "Song 2");
     until("the next song", 5, title).await;
-    h.actions.send(SpotifyAction::PlayPause).await.unwrap();
+    h.press();
     h.playing(false).await;
     h.group_heard(false).await;
-    h.actions.send(SpotifyAction::PlayPause).await.unwrap();
+    h.press();
     h.playing(true).await;
     h.group_heard(true).await;
     h.hears_music().await;
@@ -380,30 +419,28 @@ async fn from_a_key_to_music_and_out_again() {
     h.hears_music().await;
 
     // A phone starts to play: it takes over.
-    sound(&h.bluetooth, 100);
+    h.phone_plays(true);
     h.playing(false).await;
     sleep(Duration::from_millis(700)).await;
-    h.bluetooth.set_active(false);
+    h.phone_plays(false);
     sleep(Duration::from_millis(1500)).await;
-    assert!(
-        !h.status().is_playing,
-        "Spotify doesn't barge in afterwards"
-    );
-    assert!(h.phone.try_recv().is_err());
+    let barges_in = h.shown().playing.is_playing;
+    assert!(!barges_in, "Spotify stays quiet afterwards");
+    assert!(h.phone.orders.try_recv().is_err());
 
     // Soloist dies.
     let running = processes().unwrap();
     assert_eq!(running.len(), 1);
     unsafe { libc::kill(running[0], libc::SIGKILL) };
     until("it is gone from the app", 10, || {
-        matches!(h.network.try_recv(), Ok(NetworkCmd::SetSpotifyDoor(None))).then_some(())
+        matches!(h.network.try_recv(), Ok(NetworkCmd::Announce(_, None))).then_some(())
     })
     .await;
     h.door = None;
     let door = h.announced("Encore").await;
     h.stage(Stage::Ready, None).await;
     until("it still knows who it belongs to", 5, || {
-        h.status().signed_in.then_some(())
+        h.shown().signed_in.then_some(())
     })
     .await;
     assert_eq!(fetched(), 1, "the program was still there");
@@ -411,12 +448,12 @@ async fn from_a_key_to_music_and_out_again() {
     // Another speaker of the group takes the lead.
     choose_speaker(door);
     h.playing(true).await;
-    h.suspend.send(true).unwrap();
+    h.following.send(true).unwrap();
     h.playing(false).await;
-    h.actions.send(SpotifyAction::Play).await.unwrap();
+    h.order(Order::Play);
     sleep(Duration::from_millis(500)).await;
-    assert!(!h.status().is_playing);
-    h.suspend.send(false).unwrap();
+    assert!(!h.shown().playing.is_playing);
+    h.following.send(false).unwrap();
 
     // The speaker restarts. Only the login has been kept, and nobody else can read it.
     let site = h.leave().await;
@@ -435,24 +472,33 @@ async fn from_a_key_to_music_and_out_again() {
 
     let mut h = House::new(site);
     h.announced("Encore").await;
-    until("signed in", 5, || h.status().signed_in.then_some(())).await;
+    until("signed in", 5, || h.shown().signed_in.then_some(())).await;
     assert_eq!(fetched(), 2, "fetched again, because it lives in RAM");
 
     // A new name takes effect once it is quiet.
-    h.config.device.name = "Kitchen".into();
-    super::super::publish_settings(&h.settings, &h.config);
+    h.file
+        .0
+        .change(|c| c.device.name = "Kitchen".into())
+        .unwrap();
     h.announced("Kitchen").await;
 
     // Switched off, and on again.
-    h.config.spotify.enabled = false;
-    super::super::publish_settings(&h.settings, &h.config);
-    h.stage(Stage::Off, None).await;
+    h.switch(false);
     until("nothing is left of it", 10, || {
         (!Path::new(h.site.room).exists() && processes().unwrap().is_empty()).then_some(())
     })
     .await;
-    h.config.spotify.enabled = true;
-    super::super::publish_settings(&h.settings, &h.config);
+    let off = || {
+        h.desk.greeting()[1]
+            .contains("Spotify is off")
+            .then_some(())
+    };
+    until("the dashboard says so", 5, off).await;
+    // A new key doesn't start anything by itself.
+    h.use_key("spak_good").await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(!Path::new(h.site.room).exists());
+    h.switch(true);
     h.stage(Stage::Ready, None).await;
 
     // Out of the house.
@@ -469,7 +515,6 @@ async fn from_a_key_to_music_and_out_again() {
 #[ignore = "needs root"]
 async fn whatever_goes_wrong_has_a_way_out() {
     let mut h = House::new(site("trouble"));
-    let retry = || h.setup.try_send(SetupRequest::Retry).unwrap();
 
     // No internet.
     OFFLINE.store(true, SeqCst);
@@ -478,7 +523,7 @@ async fn whatever_goes_wrong_has_a_way_out() {
     // It comes back, but breaks down in the middle of the download. The speaker tries again.
     CUT.store(true, SeqCst);
     OFFLINE.store(false, SeqCst);
-    retry();
+    h.order(Order::Retry);
     until("the download breaks off", 10, || {
         (!CUT.load(SeqCst)).then_some(())
     })
@@ -555,7 +600,7 @@ async fn a_hostile_player_gets_nowhere() {
         let (port, visitor) = service();
         h.use_key(&format!("{how}_{port}")).await;
         until("a new start", 10, || {
-            (h.setup().stage != Stage::Stopped).then_some(())
+            (h.shown().stage != Stage::Stopped).then_some(())
         })
         .await;
         h.stage(Stage::Stopped, Some(Trouble::Other)).await;

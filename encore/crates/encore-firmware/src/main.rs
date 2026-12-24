@@ -24,6 +24,7 @@ mod manager;
 mod mcu;
 #[cfg(target_os = "linux")]
 mod network;
+mod plugin;
 #[cfg(target_os = "linux")]
 mod sense;
 mod spotify;
@@ -197,6 +198,8 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(target_os = "linux")]
     {
+        use plugin::desk::{Asker, Desk, Referee};
+        use plugin::settings::SettingsFile;
         use std::sync::Arc;
         use std::time::Duration;
         use tokio::sync::mpsc;
@@ -216,46 +219,6 @@ async fn main() -> anyhow::Result<()> {
             }
         };
 
-        // ── Prepare web dashboard channels ──
-        // ws_tx was created above (before tracing init) so the log layer
-        // can broadcast from the very first event.
-        let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut web = web::WebSubsystem::new(None);
-        web.set_ws_tx(ws_tx.clone());
-        web.set_ap_active(ap_active.clone());
-        web.set_safe_mode(safe_mode);
-        web.set_boot_source(boot_source.clone());
-        // Who may use the voice satellite. Every way of saving settings updates it.
-        let (voice_access_tx, voice_access_rx) = tokio::sync::watch::channel(
-            encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default()
-            .wyoming
-            .allowed_client(),
-        );
-        web.set_voice_access_tx(voice_access_tx.clone());
-        // Spotify: what the web server shows and passes on, and the settings that matter to it.
-        let (spotify_setup_tx, spotify_setup_rx) = mpsc::channel::<spotify::SetupRequest>(4);
-        let spotify_screen = spotify::Screen::new(ws_tx.clone());
-        let (spotify_settings_tx, spotify_settings_rx) =
-            tokio::sync::watch::channel(spotify::Settings::from(
-                &encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                    "/lsync/encore/config.toml",
-                ))
-                .unwrap_or_default(),
-            ));
-        web.set_spotify(web::SpotifyAccess {
-            screen: spotify_screen.clone(),
-            setup_tx: spotify_setup_tx,
-            settings_tx: spotify_settings_tx.clone(),
-        });
-        let debug_state = Arc::new(debug::DebugState::new());
-        web.set_debug_state(debug_state);
-        let client_rx = web.take_client_rx();
-        let status_rx = mgr.take_status_rx();
-        web.set_status_rx(status_rx);
-
         // LED command channel — created early so the audio and network subsystems can
         // drive the ring (mic-mute indicator, wifi-setup feedback) before the
         // LedSubsystem itself is started (it takes led_rx further down). Only present
@@ -270,8 +233,67 @@ async fn main() -> anyhow::Result<()> {
             (None, None)
         };
 
-        // ── Audio subsystem (mixer thread + hardware init) ──
         let (audio_cmd_tx, audio_cmd_rx) = mpsc::channel::<audio::subsystem::AudioCmd>(32);
+        let (group_cmd_tx, group_cmd_rx) = mpsc::channel::<group::GroupCmd>(32);
+
+        // ── The desk, where all services come together ──
+        let settings = SettingsFile::at("/lsync/encore/config.toml");
+        let (volume_tx, volume_rx) = tokio::sync::watch::channel(led::DEFAULT_VOLUME);
+        // The ring is in charge of the volume if there is one, and says what it is.
+        let change_volume_here = {
+            let (led_tx, audio_tx) = (led_tx.clone(), audio_cmd_tx.clone());
+            let volume_tx = volume_tx.clone();
+            move |level: u8| {
+                if let Some(led_tx) = &led_tx {
+                    let _ = led_tx.try_send(led::LedCmd::SetVolume(level));
+                } else {
+                    let _ = audio_tx.try_send(audio::subsystem::AudioCmd::SetVolume(level));
+                    volume_tx.send_replace(level);
+                }
+            }
+        };
+        let volume = plugin::Volume {
+            level: volume_rx,
+            change: {
+                let (here, group_tx) = (change_volume_here.clone(), group_cmd_tx.clone());
+                Arc::new(move |level| {
+                    here(level);
+                    let _ = group_tx.try_send(group::GroupCmd::SetVolume(level));
+                })
+            },
+        };
+        let (following_tx, following_rx) = tokio::sync::watch::channel(false);
+        let desk = Desk::open(
+            settings.clone(),
+            ws_tx.clone(),
+            group_cmd_tx.clone(),
+            following_rx.clone(),
+            volume.clone(),
+            || wyoming::was_used_within(Duration::from_secs(10)),
+        );
+
+        // ── Prepare web dashboard channels ──
+        // ws_tx was created above (before tracing init) so the log layer
+        // can broadcast from the very first event.
+        let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (spotify_setup_tx, spotify_setup_rx) = mpsc::channel(4);
+        let services = web::Services {
+            desk: desk.clone(),
+            settings: settings.clone(),
+            spotify: spotify_setup_tx,
+        };
+        let mut web = web::WebSubsystem::new(None, services);
+        web.set_ws_tx(ws_tx.clone());
+        web.set_ap_active(ap_active.clone());
+        web.set_safe_mode(safe_mode);
+        web.set_boot_source(boot_source.clone());
+        let debug_state = Arc::new(debug::DebugState::new());
+        web.set_debug_state(debug_state);
+        let client_rx = web.take_client_rx();
+        let status_rx = mgr.take_status_rx();
+        web.set_status_rx(status_rx);
+
+        // ── Audio subsystem (mixer thread + hardware init) ──
         let mut audio = audio::subsystem::AudioSubsystem::new(audio_cmd_rx);
         audio.set_ws_tx(ws_tx.clone());
         if let Some(ref tx) = led_tx {
@@ -288,11 +310,15 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // Create MixerSlots for each audio consumer BEFORE starting audio subsystem
-        let spotify_slot = audio.add_source().slot;
-        let bt_slot = audio.add_source().slot;
+        let spotify_plug = desk.join(&spotify::CARD, audio.add_source().slot);
+        let phone_plug = desk.join(&bluetooth::CARD, audio.add_source().slot);
         let wyoming_slot = audio.add_source().slot;
         // Mark Wyoming as the voice/TTS source so the mixer ducks music while it plays.
         wyoming_slot.set_voice(true);
+        mgr.start(Box::new(Referee {
+            desk: desk.clone(),
+            voice: wyoming_slot.clone(),
+        }));
         let network_slot = audio.add_source().slot; // group follower writes here
 
         // Network tap: mixer writes post-EQ/DRC audio here when active (leader reads)
@@ -499,25 +525,17 @@ async fn main() -> anyhow::Result<()> {
         // ── Web dashboard ──
         mgr.start(Box::new(web));
 
-        // ── Spotify + BT command channels (created early for group wiring) ──
-        let (spotify_cmd_tx, spotify_cmd_rx) = mpsc::channel(8);
         let (bt_cmd_tx, bt_cmd_rx) = mpsc::channel(8);
+        let (spotify_settings_tx, spotify_settings_rx) =
+            tokio::sync::watch::channel(spotify::Settings::from(&settings.read()));
+        let to = spotify_settings_tx.clone();
+        settings.on_change(move |config| spotify::publish_settings(&to, config));
 
         // ── Group (multi-speaker sync) ──
-        let (group_cmd_tx, group_cmd_rx) = mpsc::channel::<group::GroupCmd>(32);
-
-        // Suspend channels: group → audio sources (true = suspend, false = resume).
-        // watch, not mpsc: the group signals the *latest* desired state and must
-        // never block on a source that isn't draining (idle Spotify / a busy
-        // Wyoming session) — a blocking send there would wedge the group loop.
-        let (spotify_suspend_tx, spotify_suspend_rx) = tokio::sync::watch::channel(false);
-        let (bt_suspend_tx, bt_suspend_rx) = tokio::sync::watch::channel(false);
-        let (wyoming_suspend_tx, wyoming_suspend_rx) = tokio::sync::watch::channel(false);
         // Mesh signal: group → BT (advertised name + coordinator-only
         // discoverability when meshed).
         let (bt_name_tx, bt_name_rx) = mpsc::channel::<group::BtMeshSignal>(8);
 
-        let group_vol_sync_rx: Option<mpsc::Receiver<u8>>;
         {
             let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
                 "/lsync/encore/config.toml",
@@ -544,72 +562,54 @@ async fn main() -> anyhow::Result<()> {
                 cfg.group.party_mode,
             );
             group_sub.set_ws_tx(ws_tx.clone());
-            group_sub.set_spotify_tx(spotify_cmd_tx.clone());
+            group_sub.set_desk(desk.clone());
             group_sub.set_discovery_rx(group_discovery_rx);
-            // Volume sync: group sends u8 → forward to audio subsystem (spawned after led_tx exists)
-            let (vol_sync_tx, vol_sync_rx) = mpsc::channel::<u8>(8);
+            // The volume of the whole group, which must not go back to the group.
+            let (vol_sync_tx, mut vol_sync_rx) = mpsc::channel::<u8>(8);
             group_sub.set_volume_tx(vol_sync_tx);
-            group_vol_sync_rx = Some(vol_sync_rx);
-            group_sub.add_suspend_tx(spotify_suspend_tx);
-            group_sub.add_suspend_tx(bt_suspend_tx);
-            group_sub.add_suspend_tx(wyoming_suspend_tx);
+            tokio::spawn(async move {
+                while let Some(level) = vol_sync_rx.recv().await {
+                    change_volume_here(level);
+                }
+            });
+            group_sub.set_following_tx(following_tx);
             // BT mesh: the group tells the BT subsystem the mesh name to advertise.
             group_sub.set_bt_name_tx(bt_name_tx);
             group_sub.set_mesh_enabled(cfg.bluetooth.mesh_enabled);
+            let mut mesh_rx = settings.follow(|c| c.bluetooth.mesh_enabled);
+            let group_tx_mesh = group_cmd_tx.clone();
+            tokio::spawn(async move {
+                while mesh_rx.changed().await.is_ok() {
+                    let enabled = *mesh_rx.borrow_and_update();
+                    let cmd = group::GroupCmd::SetMeshEnabled(enabled);
+                    let _ = group_tx_mesh.send(cmd).await;
+                }
+            });
 
-            // Spotify-zone signal: the group decides whether this speaker shows up in the
-            // Spotify apps, and under which name. Mirrors the mDNS→group forwarder above and
-            // keeps GroupSubsystem free of cfg(linux) network types.
+            // The group decides whether this speaker shows up in the Spotify apps, and under
+            // which name.
             let (zone_tx, mut zone_rx) = mpsc::channel::<(bool, String)>(4);
             group_sub.set_zone_tx(zone_tx);
-            {
-                let net_tx = network_cmd_tx.clone();
-                let settings_tx = spotify_settings_tx.clone();
-                tokio::spawn(async move {
-                    while let Some((visible, name)) = zone_rx.recv().await {
-                        let _ = net_tx.try_send(network::NetworkCmd::SetSpotifyVisible(visible));
-                        if visible {
-                            spotify::publish_group_name(&settings_tx, &name);
-                        }
-                    }
-                });
-            }
+            let to = spotify_settings_tx.clone();
+            tokio::spawn(async move {
+                while let Some((visible, name)) = zone_rx.recv().await {
+                    spotify::publish_group(&to, visible, &name);
+                }
+            });
 
             mgr.start(Box::new(group_sub));
         }
 
         // ── Spotify Connect ──
-        // Always there, also when it is switched off or not set up yet: the dashboard can
-        // change that at any time. The ring publishes the volume, which Spotify shares.
-        let (volume_tx, volume_rx) = tokio::sync::watch::channel(led::DEFAULT_VOLUME);
-        {
-            let (led_tx, audio_tx) = (led_tx.clone(), audio_cmd_tx.clone());
-            let (group_tx, volume_tx) = (group_cmd_tx.clone(), volume_tx.clone());
-            let set_volume = move |level: u8| {
-                if let Some(led_tx) = &led_tx {
-                    let _ = led_tx.try_send(led::LedCmd::SetVolume(level));
-                } else {
-                    let _ = audio_tx.try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                    volume_tx.send_replace(level);
-                }
-                let _ = group_tx.try_send(group::GroupCmd::SetVolume(level));
-            };
-            mgr.start(Box::new(spotify::SpotifySubsystem::new(spotify::Links {
-                music: spotify_slot,
-                bluetooth: bt_slot.clone(),
-                voice: wyoming_slot.clone(),
-                actions: spotify_cmd_rx,
+        // Started even if it is switched off, so that the switch works at once.
+        mgr.start(Box::new(spotify_plug.runner(|plug| {
+            let links = spotify::Links {
                 setup: spotify_setup_rx,
                 settings: spotify_settings_rx,
-                screen: spotify_screen,
-                volume: volume_rx,
-                set_volume: Box::new(set_volume),
                 network: network_cmd_tx.clone(),
-                group: group_cmd_tx.clone(),
-                phone: bt_cmd_tx.clone(),
-                suspend: spotify_suspend_rx,
-            })));
-        }
+            };
+            spotify::Spotify::new(plug, links)
+        })));
 
         // ── Bluetooth A2DP sink ──
         {
@@ -619,28 +619,14 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_default();
             if cfg.bluetooth.enabled {
                 let mut bt_sub = bluetooth::BluetoothSubsystem::new(
-                    bt_slot,
-                    Some(cfg.device.name.clone()),
-                    Some(bt_cmd_rx),
-                    Some(ws_tx.clone()),
+                    phone_plug,
+                    settings.clone(),
+                    cfg.device.name.clone(),
+                    bt_cmd_rx,
+                    ws_tx.clone(),
                 );
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
-                bt_sub.set_suspend_rx(bt_suspend_rx);
-                bt_sub.set_group_tx(group_cmd_tx.clone());
                 bt_sub.set_bt_name_rx(bt_name_rx);
-                // AVRCP absolute volume: source's volume slider -> our master
-                // volume, routed through the LED subsystem (the volume authority
-                // that applies to audio, group, dashboard and the LED ring).
-                if let Some(ref ltx) = led_tx {
-                    let (avrcp_vol_tx, mut avrcp_vol_rx) = mpsc::channel::<u8>(8);
-                    let ltx = ltx.clone();
-                    tokio::spawn(async move {
-                        while let Some(level) = avrcp_vol_rx.recv().await {
-                            let _ = ltx.try_send(led::LedCmd::SetVolume(level));
-                        }
-                    });
-                    bt_sub.set_avrcp_vol_tx(avrcp_vol_tx);
-                }
                 mgr.start(Box::new(bt_sub));
             } else {
                 info!("Bluetooth: disabled in config, skipping");
@@ -668,21 +654,6 @@ async fn main() -> anyhow::Result<()> {
             None
         };
 
-        // ── Group volume sync (deferred until led_tx exists) ──
-        if let Some(mut vol_sync_rx) = group_vol_sync_rx {
-            let led_tx_vol = led_tx.clone();
-            let audio_tx_vol = audio_cmd_tx.clone();
-            tokio::spawn(async move {
-                while let Some(level) = vol_sync_rx.recv().await {
-                    if let Some(ref tx) = led_tx_vol {
-                        let _ = tx.try_send(led::LedCmd::SetVolume(level));
-                    } else {
-                        let _ = audio_tx_vol.try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                    }
-                }
-            });
-        }
-
         // ── Wyoming voice satellite ──
         let wyoming_led_tx = led_tx.clone();
         let (wyoming_trigger_tx, wyoming_trigger_rx) = mpsc::channel::<()>(4);
@@ -693,7 +664,7 @@ async fn main() -> anyhow::Result<()> {
 
         {
             let mut wyoming_sub = wyoming::WyomingSubsystem::new(
-                voice_access_rx,
+                settings.follow(|c| c.wyoming.allowed_client()),
                 wyoming_slot,
                 wyoming_mic,
                 Some(voice_cmd_tx),
@@ -702,7 +673,7 @@ async fn main() -> anyhow::Result<()> {
                 wyoming_led_tx,
                 Some(wyoming_trigger_rx),
             );
-            wyoming_sub.set_suspend_rx(wyoming_suspend_rx);
+            wyoming_sub.set_suspend_rx(following_rx);
             mgr.start(Box::new(wyoming_sub));
         }
 
@@ -766,36 +737,21 @@ async fn main() -> anyhow::Result<()> {
                 }
                 mgr.start(Box::new(ha_sub));
                 // Forward HA commands into the main routing pipeline
-                let audio_tx_ha = audio_cmd_tx.clone();
                 let led_tx_ha = led_tx.clone();
-                let spotify_tx_ha = spotify_cmd_tx.clone();
                 let group_tx_ha = group_cmd_tx.clone();
+                let (volume_ha, desk_ha) = (volume.clone(), desk.clone());
                 tokio::spawn(async move {
                     while let Some(msg) = ha_rx.recv().await {
                         use encore_common::protocol::ClientMsg;
                         match msg {
-                            ClientMsg::SetMasterVolume(level) => {
-                                if let Some(ref tx) = led_tx_ha {
-                                    let _ = tx.try_send(led::LedCmd::SetVolume(level));
-                                } else {
-                                    let _ = audio_tx_ha
-                                        .try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                                }
-                            }
+                            ClientMsg::SetMasterVolume(level) => volume_ha.set(level),
                             ClientMsg::SetLed(anim) => {
                                 if let Some(ref tx) = led_tx_ha {
                                     let _ = tx.try_send(led::LedCmd::Animate(anim));
                                 }
                             }
-                            ClientMsg::SpotifyControl(action) => {
-                                // Spotify doesn't allow controlling its music by voice, so what
-                                // the assistant makes of a spoken command stops here. Buttons
-                                // and automations in Home Assistant are fine.
-                                if wyoming::was_used_within(Duration::from_secs(10)) {
-                                    info!("Spotify: ignored a command that was spoken");
-                                } else {
-                                    let _ = spotify_tx_ha.try_send(action);
-                                }
+                            ClientMsg::Order { service, order } => {
+                                desk_ha.order(service.as_deref(), order, Asker::HomeAssistant);
                             }
                             // The HA discovery advertises a Group Mode switch and a
                             // Group Volume number; forward them like the WS router
@@ -837,21 +793,16 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Button routing task ──
         if let Some(mut button_rx) = button_rx {
-            let spotify_tx_btn = spotify_cmd_tx.clone();
+            let desk_btn = desk.clone();
             let mic_mute_btn = mic_mute.clone();
             let led_tx_btn = led_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
-            let group_tx_btn = group_cmd_tx.clone();
             tokio::spawn(async move {
-                use encore_common::protocol::SpotifyAction;
                 while let Some(action) = button_rx.recv().await {
                     match action {
                         led::ButtonAction::PlayPause => {
                             info!("Button: play/pause");
-                            let _ = spotify_tx_btn.try_send(SpotifyAction::PlayPause);
-                            let _ = group_tx_btn.try_send(group::GroupCmd::PlayPause {
-                                action: "play".into(),
-                            });
+                            desk_btn.press(Asker::Person);
                         }
                         led::ButtonAction::VoiceTrigger => {
                             info!("Button: voice trigger (push-to-talk)");
@@ -908,36 +859,7 @@ async fn main() -> anyhow::Result<()> {
 
                 while let Some(msg) = client_rx.recv().await {
                     match msg {
-                        ClientMsg::SetMasterVolume(level) => {
-                            // Route through LED subsystem: updates volume, shows arc, forwards to audio
-                            if let Some(ref tx) = led_tx_clone {
-                                let _ = tx.try_send(led::LedCmd::SetVolume(level));
-                            } else {
-                                // No LED subsystem — send directly to audio
-                                let _ =
-                                    audio_tx.try_send(audio::subsystem::AudioCmd::SetVolume(level));
-                            }
-                            // Notify group for volume sync
-                            let _ = group_tx.try_send(group::GroupCmd::SetVolume(level));
-                        }
-                        ClientMsg::SetVolume { source, level } => {
-                            // Per-source volume — controls the source's internal volume,
-                            // NOT the hardware DAC. Master volume (SetMasterVolume) controls DAC.
-                            match source {
-                                encore_common::protocol::SourceId::Spotify => {
-                                    let _ = spotify_cmd_tx.try_send(
-                                        encore_common::protocol::SpotifyAction::SetVolume { level },
-                                    );
-                                }
-                                _ => {
-                                    // BT/Wyoming/System: no per-source volume yet
-                                    info!(
-                                        "ClientMsg: SetVolume({:?}, {}) — not implemented",
-                                        source, level
-                                    );
-                                }
-                            }
-                        }
+                        ClientMsg::SetMasterVolume(level) => volume.set(level),
                         ClientMsg::SetLed(anim) => {
                             if let Some(ref tx) = led_tx_clone {
                                 let _ = tx.try_send(led::LedCmd::Animate(anim));
@@ -946,18 +868,11 @@ async fn main() -> anyhow::Result<()> {
                         ClientMsg::SaveConfig(config) => {
                             let vol_step = config.volume_ring_step;
                             let device_name = config.device_name.clone();
-                            let existing =
-                                encore_common::config::EncoreConfigFile::load(config_path)
-                                    .unwrap_or_default();
-                            let old_mesh_enabled = existing.bluetooth.mesh_enabled;
-                            let mesh_enabled = config.bluetooth_mesh_enabled;
-                            let cfg = config.to_file_merge(&existing);
-                            if let Err(e) = cfg.save(config_path) {
+                            let saved = settings.change(|file| *file = config.to_file_merge(file));
+                            if let Err(e) = saved {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
                                 info!("ClientMsg: config saved");
-                                wyoming::publish_access(&voice_access_tx, &cfg.wyoming);
-                                spotify::publish_settings(&spotify_settings_tx, &cfg);
                                 broadcast_config(&ws_tx_route);
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));
@@ -965,21 +880,14 @@ async fn main() -> anyhow::Result<()> {
                                 // Notify network subsystem if device name changed
                                 let _ = network_cmd_tx
                                     .try_send(network::NetworkCmd::SetDeviceName(device_name));
-                                // Apply a BT mesh-mode change live (the group
-                                // re-broadcasts to BT), so it takes effect without
-                                // a reboot.
-                                if mesh_enabled != old_mesh_enabled {
-                                    let _ = group_tx
-                                        .try_send(group::GroupCmd::SetMeshEnabled(mesh_enabled));
-                                }
                             }
                         }
                         ClientMsg::RequestConfig => {
                             broadcast_config(&ws_tx_route);
                         }
-                        ClientMsg::SpotifyControl(action) => {
-                            info!("ClientMsg: SpotifyControl({:?})", action);
-                            let _ = spotify_cmd_tx.try_send(action);
+                        ClientMsg::Order { service, order } => {
+                            info!("ClientMsg: {order:?} for {service:?}");
+                            desk.order(service.as_deref(), order, Asker::Person);
                         }
                         ClientMsg::BluetoothControl(action) => {
                             info!("ClientMsg: BluetoothControl({:?})", action);

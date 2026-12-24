@@ -178,10 +178,7 @@ impl LedSubsystem {
             tx.send_replace(self.volume);
         }
         if let Some(ref tx) = self.ws_tx {
-            let msg = ServerMsg::VolumeChanged {
-                source: encore_common::protocol::SourceId::System,
-                level: self.volume,
-            };
+            let msg = ServerMsg::VolumeChanged { level: self.volume };
             if let Ok(json) = serde_json::to_string(&msg) {
                 let _ = tx.send(json);
             }

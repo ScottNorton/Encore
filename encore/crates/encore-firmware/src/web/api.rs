@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
+use encore_common::service::Change;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -47,18 +48,14 @@ pub async fn setup_complete_handler(
         device_name, ap_keep_alive
     );
 
-    // Load existing config (may have WiFi creds from SetWifi during setup)
-    let path = std::path::Path::new(CONFIG_PATH);
-    let mut cfg = EncoreConfigFile::load(path).unwrap_or_default();
-    cfg.device.name = device_name;
-    cfg.network.ap_keep_alive = ap_keep_alive;
-
-    match cfg.save(path) {
-        Ok(()) => {
+    // The file may already have WiFi creds from SetWifi during setup.
+    let saved = state.services.settings.change(|cfg| {
+        cfg.device.name = device_name;
+        cfg.network.ap_keep_alive = ap_keep_alive;
+    });
+    match saved {
+        Ok(_) => {
             info!("Setup: config saved to {}", CONFIG_PATH);
-            if let Some(spotify) = &state.spotify {
-                crate::spotify::publish_settings(&spotify.settings_tx, &cfg);
-            }
             (StatusCode::OK, Json(json!({ "status": "complete" })))
         }
         Err(e) => {
@@ -146,11 +143,10 @@ pub async fn config_save_handler(
     State(state): State<Arc<super::AppState>>,
     Json(mut config): Json<EncoreConfigFile>,
 ) -> (StatusCode, Json<Value>) {
-    let path = std::path::Path::new(CONFIG_PATH);
-    if let Ok(existing) = EncoreConfigFile::load(path) {
+    let saved = state.services.settings.change(|existing| {
         // Absent keeps the stored address, as for the secrets below. Blank clears it.
         let allowed_ip = &mut config.wyoming.allowed_ip;
-        *allowed_ip = allowed_ip.take().or(existing.wyoming.allowed_ip);
+        *allowed_ip = allowed_ip.take().or(existing.wyoming.allowed_ip.take());
         keep_existing_secret(
             &mut config.network.wifi_password,
             &existing.network.wifi_password,
@@ -168,14 +164,11 @@ pub async fn config_save_handler(
             &mut config.vpn.peer_preshared_key,
             &existing.vpn.peer_preshared_key,
         );
-    }
-    match config.save(path) {
-        Ok(()) => {
+        *existing = config;
+    });
+    match saved {
+        Ok(_) => {
             info!("API: config saved to {}", CONFIG_PATH);
-            crate::wyoming::publish_access(&state.voice_access_tx, &config.wyoming);
-            if let Some(spotify) = &state.spotify {
-                crate::spotify::publish_settings(&spotify.settings_tx, &config);
-            }
             // Refresh open dashboards: they save their whole copy of the config,
             // so an old one would undo this save.
             let refresh = encore_common::protocol::ClientMsg::RequestConfig;
@@ -718,6 +711,26 @@ pub async fn factory_reset_handler(
     axum::Json(serde_json::json!({ "status": "resetting", "delay_secs": 3 }))
 }
 
+// ── Services ──
+
+/// POST /api/services/{id} — change one setting of a service, such as its switch.
+pub async fn service_change_handler(
+    State(state): State<Arc<super::AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Result<Json<Change>, axum::extract::rejection::JsonRejection>,
+) -> (StatusCode, Json<Value>) {
+    let Ok(Json(change)) = body else {
+        return refusal(StatusCode::BAD_REQUEST, "The request wasn't understood");
+    };
+    let desk = state.services.desk.clone();
+    // Writing to flash takes a moment.
+    let changed = tokio::task::spawn_blocking(move || desk.change(&id, change)).await;
+    match changed.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(()) => answer(Ok(())),
+        Err(why) => refusal(StatusCode::BAD_REQUEST, &why),
+    }
+}
+
 // ── Spotify ──
 
 /// What the dashboard sends to set Spotify up. Not `Debug`, because it contains the key.
@@ -744,9 +757,6 @@ pub async fn spotify_setup_handler(
     State(state): State<Arc<super::AppState>>,
     body: Result<Json<SpotifySetupBody>, axum::extract::rejection::JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
-    let Some(spotify) = &state.spotify else {
-        return refusal(StatusCode::NOT_FOUND, "Spotify isn't available");
-    };
     // The reason for a rejection could quote the key, so it is left out.
     let Ok(Json(body)) = body else {
         return refusal(StatusCode::BAD_REQUEST, "The request wasn't understood");
@@ -765,7 +775,7 @@ pub async fn spotify_setup_handler(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let request = crate::spotify::SetupRequest::UseKey(key, tx);
-    answer(ask_spotify(&spotify.setup_tx, request, rx).await)
+    answer(ask_spotify(&state, request, rx).await)
 }
 
 /// DELETE /api/spotify — remove Soloist, the key and the login from this speaker.
@@ -776,34 +786,19 @@ pub async fn spotify_forget_handler(
 }
 
 async fn forget_spotify(state: &super::AppState) -> Result<(), String> {
-    let Some(spotify) = &state.spotify else {
-        return Ok(());
-    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let request = crate::spotify::SetupRequest::Forget(tx);
-    ask_spotify(&spotify.setup_tx, request, rx).await
-}
-
-/// POST /api/spotify/retry — try again after a problem, without waiting.
-pub async fn spotify_retry_handler(
-    State(state): State<Arc<super::AppState>>,
-) -> (StatusCode, Json<Value>) {
-    if let Some(spotify) = &state.spotify {
-        let _ = spotify
-            .setup_tx
-            .try_send(crate::spotify::SetupRequest::Retry);
-    }
-    answer(Ok(()))
+    ask_spotify(state, request, rx).await
 }
 
 async fn ask_spotify(
-    to: &tokio::sync::mpsc::Sender<crate::spotify::SetupRequest>,
+    state: &super::AppState,
     request: crate::spotify::SetupRequest,
     answer: tokio::sync::oneshot::Receiver<Result<(), String>>,
 ) -> Result<(), String> {
     let busy = || "Spotify is busy on this speaker. Try again in a moment".to_string();
     let asked = async {
-        to.send(request).await.ok()?;
+        state.services.spotify.send(request).await.ok()?;
         answer.await.ok()
     };
     match tokio::time::timeout(SPOTIFY_ANSWER, asked).await {

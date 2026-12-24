@@ -8,6 +8,8 @@
 //! `encore-firmware`, which re-exports this module's items under the same
 //! `avrcp::` path so no call site needed to change.
 
+use crate::service::Order;
+
 /// AVCTP control-channel PSM.
 pub const PSM_AVCTP: u16 = 23;
 
@@ -471,19 +473,17 @@ pub fn parse_ct_response(frame: &[u8]) -> CtEvent {
 
 // ── Transport (PASSTHROUGH) — controller sends play/pause/next/prev ──
 pub const OP_PLAY: u8 = 0x44;
-pub const OP_STOP: u8 = 0x45;
 pub const OP_PAUSE: u8 = 0x46;
 pub const OP_FORWARD: u8 = 0x4B;
 pub const OP_BACKWARD: u8 = 0x4C;
 
-/// Map a dashboard transport key to an AVRCP passthrough operation id.
-pub fn passthrough_op(key: &str) -> Option<u8> {
-    Some(match key {
-        "play" => OP_PLAY,
-        "pause" => OP_PAUSE,
-        "stop" => OP_STOP,
-        "next" => OP_FORWARD,
-        "prev" => OP_BACKWARD,
+/// Map an order to an AVRCP passthrough operation id.
+pub fn passthrough_op(order: Order) -> Option<u8> {
+    Some(match order {
+        Order::Play => OP_PLAY,
+        Order::Pause => OP_PAUSE,
+        Order::Next => OP_FORWARD,
+        Order::Previous => OP_BACKWARD,
         _ => return None,
     })
 }
@@ -696,12 +696,12 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_op_maps_keys() {
-        assert_eq!(passthrough_op("play"), Some(OP_PLAY));
-        assert_eq!(passthrough_op("pause"), Some(OP_PAUSE));
-        assert_eq!(passthrough_op("next"), Some(OP_FORWARD));
-        assert_eq!(passthrough_op("prev"), Some(OP_BACKWARD));
-        assert_eq!(passthrough_op("bogus"), None);
+    fn passthrough_op_maps_orders() {
+        assert_eq!(passthrough_op(Order::Play), Some(OP_PLAY));
+        assert_eq!(passthrough_op(Order::Pause), Some(OP_PAUSE));
+        assert_eq!(passthrough_op(Order::Next), Some(OP_FORWARD));
+        assert_eq!(passthrough_op(Order::Previous), Some(OP_BACKWARD));
+        assert_eq!(passthrough_op(Order::Seek { position_ms: 0 }), None);
     }
 
     #[test]

@@ -41,12 +41,8 @@ pub enum NetworkCmd {
     SetApRequested(bool),
     /// Device name changed — re-register mDNS + DHCP hostname.
     SetDeviceName(String),
-    /// Whether this speaker may appear in the Spotify apps. The followers of a
-    /// group don't, because their coordinator plays for all of them.
-    SetSpotifyVisible(bool),
-    /// Where Spotify apps can reach Soloist, and under which name. `None` while
-    /// it isn't running.
-    SetSpotifyDoor(Option<(u16, String)>),
+    /// Announce a service of this type, so that apps find it, or stop doing so.
+    Announce(&'static str, Option<mdns::MdnsService>),
 }
 
 /// Internal state machine states.
@@ -88,8 +84,6 @@ fn ap_ssid() -> String {
 /// How many monitor ticks to wait before retrying WiFi connection.
 /// At 5s interval, 12 ticks = 60 seconds between retries.
 const WIFI_RETRY_TICKS: u16 = 12;
-/// What Spotify apps look for on the network.
-const SPOTIFY_SERVICE: &str = "_spotify-connect._tcp";
 /// Consecutive poor-signal readings (< -75 dBm) before logging a warning.
 const POOR_SIGNAL_WARN_TICKS: u8 = 3;
 /// Ticks between AP bring-up attempts after a failed reconcile (6 × 5s = 30s).
@@ -123,9 +117,6 @@ pub struct NetworkSubsystem {
     network_state_cache: NetworkStateCache,
     /// LED command channel — lights the wifi-setup animation in AP mode.
     led_tx: Option<mpsc::Sender<crate::led::LedCmd>>,
-    /// Both have to agree before Spotify is announced.
-    spotify_visible: bool,
-    spotify_door: Option<(u16, String)>,
 }
 
 impl NetworkSubsystem {
@@ -147,30 +138,17 @@ impl NetworkSubsystem {
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
             led_tx: None,
-            spotify_visible: true,
-            spotify_door: None,
         }
     }
 
-    /// Brings the announcement for the Spotify apps in line with what is known.
-    /// Soloist can't make it itself, because Encore has the port for that.
-    fn announce_spotify(&mut self, connected: bool) {
-        let door = self.spotify_door.as_ref().filter(|_| self.spotify_visible);
-        let wanted = door.map(|(port, name)| mdns::MdnsService {
-            service_type: SPOTIFY_SERVICE.into(),
-            instance_name: name.clone(),
-            port: *port,
-            txt: vec!["VERSION=1.0".into(), "CPath=/zc".into(), "Stack=SP".into()],
-        });
-        let is_spotify = |s: &&mdns::MdnsService| s.service_type == SPOTIFY_SERVICE;
-        let current = self.mdns_services.iter().find(is_spotify);
-        let key = |s: &mdns::MdnsService| (s.port, s.instance_name.clone());
-        if current.map(key) == wanted.as_ref().map(key) {
+    /// Replaces the announcement of one type of service.
+    fn announce(&mut self, kind: &str, wanted: Option<mdns::MdnsService>, connected: bool) {
+        let mut all = self.mdns_services.iter();
+        if all.find(|s| s.service_type == kind) == wanted.as_ref() {
             return;
         }
-        info!("Network: Spotify is announced: {}", wanted.is_some());
-        self.mdns_services
-            .retain(|s| s.service_type != SPOTIFY_SERVICE);
+        info!("Network: {kind} is announced: {}", wanted.is_some());
+        self.mdns_services.retain(|s| s.service_type != kind);
         self.mdns_services.extend(wanted);
         // The responder takes its services when it starts.
         self.unregister_mdns();
@@ -1006,13 +984,8 @@ impl Subsystem for NetworkSubsystem {
                                 self.broadcast_state(&proto);
                             }
                         }
-                        Some(NetworkCmd::SetSpotifyVisible(visible)) => {
-                            self.spotify_visible = visible;
-                            self.announce_spotify(is_connected(&state));
-                        }
-                        Some(NetworkCmd::SetSpotifyDoor(door)) => {
-                            self.spotify_door = door;
-                            self.announce_spotify(is_connected(&state));
+                        Some(NetworkCmd::Announce(kind, service)) => {
+                            self.announce(kind, service, is_connected(&state));
                         }
                         None => {
                             info!("Network: command channel closed");

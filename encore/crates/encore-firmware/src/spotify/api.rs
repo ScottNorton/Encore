@@ -3,7 +3,7 @@
 //! See <https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api>.
 //! Soloist updates itself every few weeks, so anything missing or new is tolerated.
 
-use encore_common::protocol::SpotifyAction;
+use encore_common::service::{Order, Repeat};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -172,29 +172,27 @@ pub fn give_up_device() -> Value {
     command("deactivate")
 }
 
-/// The messages that carry out what someone pressed. The volume isn't among them: it belongs to
-/// the speaker, not to Spotify.
-pub fn commands(action: &SpotifyAction) -> Vec<Value> {
+/// The messages that carry out an order.
+pub fn commands(order: Order) -> Vec<Value> {
     let on = |name: &str, on: bool| with(name, "enabled", on);
-    match action {
+    match order {
         // Without "activate" the Spotify app doesn't notice that this speaker plays.
-        SpotifyAction::Play => vec![command("activate"), command("play")],
-        SpotifyAction::Pause => vec![command("pause")],
-        SpotifyAction::Next => vec![command("skip_next")],
-        SpotifyAction::Previous => vec![command("skip_prev")],
-        SpotifyAction::Seek { position_ms } => vec![with("seek", "position_ms", *position_ms)],
-        SpotifyAction::Shuffle { enabled } => vec![on("set_shuffle", *enabled)],
+        Order::Play => vec![command("activate"), command("play")],
+        Order::Pause => vec![command("pause")],
+        Order::Next => vec![command("skip_next")],
+        Order::Previous => vec![command("skip_prev")],
+        Order::Seek { position_ms } => vec![with("seek", "position_ms", position_ms)],
+        Order::Shuffle { on: shuffle } => vec![on("set_shuffle", shuffle)],
         // Both kinds of repeat on is undefined, so one is always switched off first.
-        SpotifyAction::Repeat { enabled } => vec![
-            on("set_repeat_track", false),
-            on("set_repeat_context", *enabled),
-        ],
-        SpotifyAction::RepeatTrack { enabled: true } => vec![
+        Order::Repeat { mode: Repeat::One } => vec![
             on("set_repeat_context", false),
             on("set_repeat_track", true),
         ],
-        SpotifyAction::RepeatTrack { enabled: false } => vec![on("set_repeat_track", false)],
-        SpotifyAction::PlayPause | SpotifyAction::SetVolume { .. } => vec![],
+        Order::Repeat { mode } => vec![
+            on("set_repeat_track", false),
+            on("set_repeat_context", mode == Repeat::All),
+        ],
+        Order::Retry => vec![],
     }
 }
 
@@ -279,9 +277,9 @@ pub mod tests {
     }
 
     #[test]
-    fn actions_become_commands() {
-        let sent = |a| {
-            commands(&a)
+    fn orders_become_commands() {
+        let sent = |order| {
+            commands(order)
                 .iter()
                 .map(|c| {
                     assert_eq!(c["type"], "command");
@@ -291,22 +289,29 @@ pub mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(sent(SpotifyAction::Play), ["activate", "play"]);
+        assert_eq!(sent(Order::Play), ["activate", "play"]);
         assert_eq!(
-            sent(SpotifyAction::Seek {
+            sent(Order::Seek {
                 position_ms: 30_000
             }),
             ["seek 30000"]
         );
-        assert_eq!(
-            sent(SpotifyAction::Repeat { enabled: true }),
-            ["set_repeat_track false", "set_repeat_context true"]
-        );
-        assert_eq!(
-            sent(SpotifyAction::RepeatTrack { enabled: true }),
-            ["set_repeat_context false", "set_repeat_track true"]
-        );
-        assert!(sent(SpotifyAction::SetVolume { level: 5 }).is_empty());
+        for (mode, commands) in [
+            (
+                Repeat::Off,
+                ["set_repeat_track false", "set_repeat_context false"],
+            ),
+            (
+                Repeat::All,
+                ["set_repeat_track false", "set_repeat_context true"],
+            ),
+            (
+                Repeat::One,
+                ["set_repeat_context false", "set_repeat_track true"],
+            ),
+        ] {
+            assert_eq!(sent(Order::Repeat { mode }), commands);
+        }
         assert_eq!(set_volume(200)["volume"], 100);
     }
 }

@@ -38,7 +38,7 @@ pub struct MdnsDiscovery {
 }
 
 /// A DNS-SD service to advertise via mDNS.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MdnsService {
     /// e.g. `"_spotify-connect._tcp"`
     pub service_type: String,

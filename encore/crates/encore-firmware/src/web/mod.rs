@@ -17,6 +17,8 @@ pub mod tls;
 pub mod log_layer;
 pub mod ws;
 
+use crate::plugin::desk::Desk;
+use crate::plugin::settings::SettingsFile;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 use axum::http::{header, Uri};
@@ -65,21 +67,17 @@ pub struct AppState {
     pub wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state for reconnecting clients (set by network subsystem).
     pub network_state_cache: crate::network::NetworkStateCache,
-    /// Updated when settings are saved, so voice opens or closes at once.
-    pub voice_access_tx: VoiceAccessTx,
-    pub spotify: Option<SpotifyAccess>,
+    pub services: Services,
 }
 
-/// What the web server needs to set Spotify up and to show it.
+/// What the web server needs for everything around the services.
 #[derive(Clone)]
-pub struct SpotifyAccess {
-    pub screen: Arc<crate::spotify::Screen>,
-    pub setup_tx: mpsc::Sender<crate::spotify::SetupRequest>,
-    /// Updated when settings are saved.
-    pub settings_tx: tokio::sync::watch::Sender<crate::spotify::Settings>,
+pub struct Services {
+    pub desk: Arc<Desk>,
+    pub settings: Arc<SettingsFile>,
+    /// For the page where Spotify is set up.
+    pub spotify: mpsc::Sender<crate::spotify::SetupRequest>,
 }
-
-type VoiceAccessTx = tokio::sync::watch::Sender<Option<std::net::Ipv4Addr>>;
 
 /// Web server subsystem.
 pub struct WebSubsystem {
@@ -104,13 +102,11 @@ pub struct WebSubsystem {
     wifi_result_cache: crate::network::WifiResultCache,
     /// Cached network state (shared with network subsystem).
     network_state_cache: crate::network::NetworkStateCache,
-    /// Who may use the voice satellite (read by the Wyoming subsystem).
-    voice_access_tx: VoiceAccessTx,
-    spotify: Option<SpotifyAccess>,
+    services: Services,
 }
 
 impl WebSubsystem {
-    pub fn new(port: Option<u16>) -> Self {
+    pub fn new(port: Option<u16>, services: Services) -> Self {
         let (client_tx, client_rx) = mpsc::channel(256);
         Self {
             port: port.unwrap_or(DEFAULT_HTTPS_PORT),
@@ -124,8 +120,7 @@ impl WebSubsystem {
             boot_source: "unknown".to_string(),
             wifi_result_cache: Arc::new(std::sync::Mutex::new(None)),
             network_state_cache: Arc::new(std::sync::Mutex::new(None)),
-            voice_access_tx: tokio::sync::watch::channel(None).0,
-            spotify: None,
+            services,
         }
     }
 
@@ -149,16 +144,6 @@ impl WebSubsystem {
     /// to route dashboard commands to subsystem channels.
     pub fn take_client_rx(&mut self) -> Option<mpsc::Receiver<encore_common::protocol::ClientMsg>> {
         self.client_rx.take()
-    }
-
-    /// Set the channel that tells the Wyoming subsystem who may connect.
-    pub fn set_voice_access_tx(&mut self, tx: VoiceAccessTx) {
-        self.voice_access_tx = tx;
-    }
-
-    /// Set how to reach Spotify. Must be set before run().
-    pub fn set_spotify(&mut self, spotify: SpotifyAccess) {
-        self.spotify = Some(spotify);
     }
 
     /// Set safe mode flag (OTA binary crashed, running fallback).
@@ -210,8 +195,7 @@ impl Subsystem for WebSubsystem {
             boot_source: self.boot_source.clone(),
             wifi_result_cache: self.wifi_result_cache.clone(),
             network_state_cache: self.network_state_cache.clone(),
-            voice_access_tx: self.voice_access_tx.clone(),
-            spotify: self.spotify.clone(),
+            services: self.services.clone(),
         });
 
         // Spawn 1Hz system status broadcaster
@@ -307,7 +291,7 @@ impl Subsystem for WebSubsystem {
                 "/api/spotify",
                 post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
             )
-            .route("/api/spotify/retry", post(api::spotify_retry_handler))
+            .route("/api/services/{id}", post(api::service_change_handler))
             .route("/ca.crt", get(tls::ca_cert_handler))
             .route("/ws", get(ws::ws_handler))
             .fallback(static_handler)
@@ -680,7 +664,7 @@ async fn run_http_portal(
             "/api/spotify",
             post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
         )
-        .route("/api/spotify/retry", post(api::spotify_retry_handler))
+        .route("/api/services/{id}", post(api::service_change_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))
         .route("/ws", get(ws::ws_handler))
         .fallback(portal_fallback)

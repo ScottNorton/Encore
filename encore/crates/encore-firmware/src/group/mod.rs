@@ -15,6 +15,7 @@ pub mod tsf;
 pub mod wire;
 
 use crate::audio::mixer::MixerSlot;
+use crate::plugin::desk::Desk;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
 use clock::ClockSync;
@@ -49,8 +50,9 @@ pub enum GroupCmd {
     RequestStatus,
     /// Set volume for the whole group (from touch ring or web UI).
     SetVolume(u8),
-    /// Play/pause control (propagated from follower → leader).
-    PlayPause { action: String },
+    /// Pass on what someone wants while the leader decides what plays, in the
+    /// words of `Desk::asked_by_follower`.
+    AskLeader(&'static str),
     /// Toggle party mode (accept streams from any group).
     SetPartyMode(bool),
     /// Toggle Bluetooth mesh mode at runtime (advertise the group name; only the
@@ -180,10 +182,9 @@ pub struct GroupSubsystem {
     /// Command channel from other subsystems.
     cmd_rx: mpsc::Receiver<GroupCmd>,
 
-    /// Suspend channels for audio sources (true = suspend, false = resume).
-    /// watch, so signalling the follower edge never blocks the group loop on a
-    /// source that isn't currently draining its receiver.
-    suspend_txs: Vec<tokio::sync::watch::Sender<bool>>,
+    /// `true` while another speaker decides what plays here. A watch, so that
+    /// nobody who is slow to look can hold up the group.
+    following_tx: Option<tokio::sync::watch::Sender<bool>>,
 
     /// Volume set channel: sends u8 volume level for group volume sync.
     volume_set_tx: Option<mpsc::Sender<u8>>,
@@ -191,8 +192,8 @@ pub struct GroupSubsystem {
     /// WebSocket broadcast for status updates.
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
 
-    /// Spotify command channel for play/pause routing from followers.
-    spotify_cmd_tx: Option<mpsc::Sender<encore_common::protocol::SpotifyAction>>,
+    /// Carries out what the followers ask for.
+    desk: Option<Arc<Desk>>,
 
     /// mDNS discovery channel: receives discovered group peers.
     discovery_rx: Option<mpsc::Receiver<discovery::DiscoveryEvent>>,
@@ -244,10 +245,10 @@ impl GroupSubsystem {
             network_tap,
             tap_active,
             cmd_rx,
-            suspend_txs: Vec::new(),
+            following_tx: None,
             volume_set_tx: None,
             ws_tx: None,
-            spotify_cmd_tx: None,
+            desk: None,
             discovery_rx: None,
             zone_tx: None,
             bt_name_tx: None,
@@ -265,9 +266,9 @@ impl GroupSubsystem {
         self.mesh_enabled = on;
     }
 
-    /// Add a suspend channel for an audio source subsystem.
-    pub fn add_suspend_tx(&mut self, tx: tokio::sync::watch::Sender<bool>) {
-        self.suspend_txs.push(tx);
+    /// Set where to say whether this speaker follows another one.
+    pub fn set_following_tx(&mut self, tx: tokio::sync::watch::Sender<bool>) {
+        self.following_tx = Some(tx);
     }
 
     /// Set WebSocket broadcast channel.
@@ -280,9 +281,9 @@ impl GroupSubsystem {
         self.volume_set_tx = Some(tx);
     }
 
-    /// Set Spotify command sender for play/pause routing from followers.
-    pub fn set_spotify_tx(&mut self, tx: mpsc::Sender<encore_common::protocol::SpotifyAction>) {
-        self.spotify_cmd_tx = Some(tx);
+    /// Set who carries out what the followers ask for.
+    pub fn set_desk(&mut self, desk: Arc<Desk>) {
+        self.desk = Some(desk);
     }
 
     /// Set mDNS discovery receiver for auto-connecting discovered peers.
@@ -295,18 +296,17 @@ impl GroupSubsystem {
         self.zone_tx = Some(tx);
     }
 
-    /// Suspend all local audio sources (entering follower mode). Non-blocking:
-    /// watch::send stores the latest value and never waits on the receiver.
+    /// Suspend all local audio sources (entering follower mode).
     fn suspend_sources(&self) {
-        for tx in &self.suspend_txs {
-            let _ = tx.send(true);
+        if let Some(tx) = &self.following_tx {
+            tx.send_replace(true);
         }
     }
 
-    /// Resume all local audio sources (leaving follower mode). Non-blocking.
+    /// Resume all local audio sources (leaving follower mode).
     fn resume_sources(&self) {
-        for tx in &self.suspend_txs {
-            let _ = tx.send(false);
+        if let Some(tx) = &self.following_tx {
+            tx.send_replace(false);
         }
     }
 
@@ -1194,15 +1194,8 @@ impl Subsystem for GroupSubsystem {
                                     // Only the leader handles play/pause from followers
                                     if role == GroupRole::Leader {
                                         info!("Group: play/pause from follower {}: {}", peer_id, action);
-                                        if let Some(ref tx) = self.spotify_cmd_tx {
-                                            use encore_common::protocol::SpotifyAction;
-                                            match action.as_str() {
-                                                "play" => { let _ = tx.try_send(SpotifyAction::Play); }
-                                                "pause" => { let _ = tx.try_send(SpotifyAction::Pause); }
-                                                "next" => { let _ = tx.try_send(SpotifyAction::Next); }
-                                                "prev" => { let _ = tx.try_send(SpotifyAction::Previous); }
-                                                _ => {}
-                                            }
+                                        if let Some(desk) = &self.desk {
+                                            desk.asked_by_follower(&action);
                                         }
                                     }
                                 }
@@ -1369,27 +1362,17 @@ impl Subsystem for GroupSubsystem {
                         GroupCmd::RequestStatus => {
                             self.broadcast_status(role, &peers);
                         }
-                        GroupCmd::PlayPause { action } => {
-                            if role == GroupRole::Leader {
-                                // We're the leader — route to local source
-                                if let Some(ref tx) = self.spotify_cmd_tx {
-                                    use encore_common::protocol::SpotifyAction;
-                                    match action.as_str() {
-                                        "play" => { let _ = tx.try_send(SpotifyAction::Play); }
-                                        "pause" => { let _ = tx.try_send(SpotifyAction::Pause); }
-                                        "next" => { let _ = tx.try_send(SpotifyAction::Next); }
-                                        "prev" => { let _ = tx.try_send(SpotifyAction::Previous); }
-                                        _ => {}
-                                    }
-                                }
-                            } else if role == GroupRole::Follower {
-                                // We're a follower — forward to leader
+                        GroupCmd::AskLeader(word) => {
+                            if role == GroupRole::Follower {
                                 if let Some(ref lid) = leader_id {
                                     peer_mgr.send_to(lid, &GroupPacket::PlayPause {
                                         source: "group".into(),
-                                        action,
+                                        action: word.into(),
                                     });
                                 }
+                            } else if let Some(desk) = &self.desk {
+                                // The leader has just gone, so it is up to this speaker.
+                                desk.asked_by_follower(word);
                             }
                         }
                         GroupCmd::SetPartyMode(enabled) => {
@@ -1406,12 +1389,6 @@ impl Subsystem for GroupSubsystem {
                         GroupCmd::SetMeshEnabled(enabled) => {
                             info!("Group: SetMeshEnabled({})", enabled);
                             self.mesh_enabled = enabled;
-                            // Persist so the choice survives a reboot.
-                            let config_path = std::path::Path::new("/lsync/encore/config.toml");
-                            if let Ok(mut cfg) = encore_common::config::EncoreConfigFile::load(config_path) {
-                                cfg.bluetooth.mesh_enabled = enabled;
-                                let _ = cfg.save(config_path);
-                            }
                             // Re-broadcast so BT picks up the new mesh name +
                             // coordinator-only discoverability immediately.
                             self.broadcast_status(role, &peers);

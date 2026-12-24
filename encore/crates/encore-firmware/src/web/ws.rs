@@ -67,12 +67,10 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
-    // How far Spotify is set up and what it plays, or the page would stay empty
+    // Which services there are and what they do, or the page would stay empty
     // until the next change.
-    if let Some(spotify) = &state.spotify {
-        for json in spotify.screen.greeting() {
-            let _ = socket.send(Message::Text(json.into())).await;
-        }
+    for json in state.services.desk.greeting() {
+        let _ = socket.send(Message::Text(json.into())).await;
     }
 
     loop {

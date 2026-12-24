@@ -505,9 +505,6 @@ impl MgmtSocket {
             BtAction::SetName { .. } => {
                 // Handled in the subsystem loop (needs to persist + broadcast).
             }
-            BtAction::Transport { .. } => {
-                // Handled in the subsystem loop (needs the AVCTP socket).
-            }
             BtAction::RequestStatus => {
                 // Handled in the subsystem loop (it owns broadcast_bt_status).
             }

@@ -341,7 +341,6 @@ pub struct Decks<K> {
 
 impl<K: Copy + PartialEq> Decks<K> {
     pub fn new(slot: Arc<MixerSlot>) -> Decks<K> {
-        slot.set_exclusive(true);
         slot.set_active(false);
         slot.clear();
         Decks {
@@ -627,6 +626,7 @@ mod tests {
     #[test]
     fn another_sound_only_delays_it() {
         let mut room = Room::new(CD, false);
+        room.slot.set_exclusive(true);
         room.play(44_100);
         room.wait(200);
         let voice = MixerSlot::new();

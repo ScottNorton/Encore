@@ -5,7 +5,8 @@
 
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
-use encore_common::protocol::{ClientMsg, LedAnimation, SpotifyAction, SubsystemState};
+use encore_common::protocol::{ClientMsg, LedAnimation, SubsystemState};
+use encore_common::service::Order;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use serde_json::json;
 use std::time::Duration;
@@ -182,21 +183,16 @@ impl HomeAssistantSubsystem {
         } else if topic.ends_with("/media/command") {
             debug!("HA: media command: {}", payload_str);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&payload_str) {
-                match json.get("command").and_then(|v| v.as_str()).unwrap_or("") {
-                    "play" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Play));
-                    }
-                    "pause" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Pause));
-                    }
-                    "next" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Next));
-                    }
-                    "previous" => {
-                        let _ = tx.try_send(ClientMsg::SpotifyControl(SpotifyAction::Previous));
-                    }
-                    _ => {}
-                }
+                let command = json.get("command").and_then(|v| v.as_str());
+                let order = match command.unwrap_or("") {
+                    "play" => Order::Play,
+                    "pause" => Order::Pause,
+                    "next" => Order::Next,
+                    "previous" => Order::Previous,
+                    _ => return,
+                };
+                let service = None; // whatever is in front
+                let _ = tx.try_send(ClientMsg::Order { service, order });
             }
         }
     }

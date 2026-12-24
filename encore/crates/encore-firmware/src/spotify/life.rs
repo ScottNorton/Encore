@@ -11,21 +11,18 @@
 
 use super::api::{self, Event};
 use super::audio::{Listener, Sound};
-use super::focus::{Focus, Now, Order};
 use super::keeper::{self, Ended, Running};
 use super::login::{self, Login, Safe};
 use super::playback::{Playback, Volume};
 use super::room::{self, Room, UID};
+use super::screen::{Screen, Stage, Trouble};
 use super::system::{self, Clue};
-use super::{download, Screen, Settings, SetupRequest, FOLDER};
-use crate::audio::mixer::MixerSlot;
-use crate::group::GroupCmd;
-use crate::network::{ntp, NetworkCmd};
-use crate::subsystem::{Subsystem, SubsystemContext, SubsystemHealth};
+use super::{download, Settings, SetupRequest, CARD, FOLDER};
+use crate::network::{mdns::MdnsService, ntp, NetworkCmd};
+use crate::plugin::card::Card;
+use crate::plugin::{Plug, Plugin, Stop};
 use anyhow::Result;
-use encore_common::protocol::{
-    BtAction, SpotifyAction, SpotifyStage as Stage, SpotifyTrouble as Trouble, SubsystemState,
-};
+use encore_common::service::{Order, Playing};
 use futures::{SinkExt, StreamExt};
 use std::collections::VecDeque;
 use std::ffi::CStr;
@@ -38,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::{spawn_blocking, JoinHandle};
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -87,24 +84,14 @@ const CHECK: Duration = Duration::from_secs(5);
 /// Until the speaker shows up in the app, someone is probably waiting for it.
 const HURRY: Duration = Duration::from_secs(1);
 
-/// Everything this module is connected to.
+/// What Spotify apps look for on the network.
+const ANNOUNCED_AS: &str = "_spotify-connect._tcp";
+
+/// What Spotify needs from Encore beyond the socket.
 pub struct Links {
-    /// Where the music goes, and the other two that make sound.
-    pub music: Arc<MixerSlot>,
-    pub bluetooth: Arc<MixerSlot>,
-    pub voice: Arc<MixerSlot>,
-    pub actions: mpsc::Receiver<SpotifyAction>,
     pub setup: mpsc::Receiver<SetupRequest>,
     pub settings: watch::Receiver<Settings>,
-    pub screen: Arc<Screen>,
-    /// The speaker's volume, and how to change it with everything that goes with it.
-    pub volume: watch::Receiver<u8>,
-    pub set_volume: Box<dyn Fn(u8) + Send + Sync>,
     pub network: mpsc::Sender<NetworkCmd>,
-    pub group: mpsc::Sender<GroupCmd>,
-    pub phone: mpsc::Sender<BtAction>,
-    /// `true` while another speaker of the group decides what plays.
-    pub suspend: watch::Receiver<bool>,
 }
 
 type Fetched = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>>;
@@ -133,8 +120,10 @@ const SPEAKER: Site = Site {
     pauses: &[2, 5, 15, 60, 120],
 };
 
-pub struct SpotifySubsystem {
+pub struct Spotify {
+    plug: Plug,
     links: Links,
+    screen: Arc<Screen>,
     site: Site,
     safe: Safe,
     saved_at: Option<Instant>,
@@ -142,13 +131,12 @@ pub struct SpotifySubsystem {
     refused: u8,
     /// Someone may be signed in, so what Soloist says can be about them.
     in_use: bool,
-    health: Option<Arc<SubsystemHealth>>,
 }
 
 /// Why the current activity has to end.
 #[derive(Debug, PartialEq)]
 enum Break {
-    Shutdown,
+    Stop,
     /// Look at everything afresh, from the settings on.
     Again,
     Trouble(Trouble),
@@ -171,28 +159,28 @@ impl From<io::Error> for Over {
     }
 }
 
-type Shutdown = broadcast::Receiver<()>;
 type Socket = WebSocketStream<TcpStream>;
 
-impl SpotifySubsystem {
-    pub fn new(links: Links) -> SpotifySubsystem {
-        SpotifySubsystem::at(SPEAKER, links)
+impl Spotify {
+    pub fn new(plug: Plug, links: Links) -> Spotify {
+        Spotify::at(SPEAKER, plug, links)
     }
 
-    fn at(site: Site, links: Links) -> SpotifySubsystem {
-        SpotifySubsystem {
+    fn at(site: Site, plug: Plug, links: Links) -> Spotify {
+        Spotify {
+            screen: Screen::new(plug.show.clone()),
+            plug,
             links,
             site,
             safe: Safe::open(Path::new(site.folder).join("login")),
             saved_at: None,
             refused: 0,
             in_use: false,
-            health: None,
         }
     }
 
     fn show(&self, stage: Stage, trouble: Option<Trouble>) {
-        self.links.screen.setup(|s| {
+        self.screen.change(|s| {
             s.stage = stage;
             s.trouble = trouble;
             s.percent = 0;
@@ -202,33 +190,37 @@ impl SpotifySubsystem {
     /// Does `work`, unless something more important comes up.
     async fn during<T>(
         &mut self,
-        shutdown: &mut Shutdown,
+        stop: &mut Stop,
         work: impl Future<Output = T>,
     ) -> Result<T, Break> {
         tokio::pin!(work);
         loop {
             let request = tokio::select! {
                 done = &mut work => return Ok(done),
-                _ = shutdown.recv() => return Err(Break::Shutdown),
+                _ = stop.wait() => return Err(Break::Stop),
                 Ok(()) = self.links.settings.changed() => return Err(Break::Again),
                 Some(request) = self.links.setup.recv() => request,
-                Some(action) = self.links.actions.recv() => {
-                    // There is no Spotify to control yet, but the button also stops a phone.
-                    if matches!(action, SpotifyAction::PlayPause) && self.links.bluetooth.is_active() {
-                        pause_phone(&self.links);
-                    }
-                    continue;
-                }
+                Some(order) = self.plug.orders.recv() => match order {
+                    Order::Retry => return Err(Break::Again),
+                    _ => continue, // there is nothing to control yet
+                },
             };
             self.answer(request);
             return Err(Break::Again);
         }
     }
 
+    /// Does nothing until something happens, or it is time to look again.
+    async fn pause(&mut self, stop: &mut Stop, time: Duration) -> Break {
+        self.during(stop, sleep(time))
+            .await
+            .err()
+            .unwrap_or(Break::Again)
+    }
+
     /// Carries out what someone asked for on the dashboard.
     fn answer(&mut self, request: SetupRequest) {
         let (result, answer) = match request {
-            SetupRequest::Retry => return,
             SetupRequest::UseKey(key, answer) => {
                 info!("Spotify: a new key was entered");
                 let login = self.safe.login().cloned().unwrap_or_default();
@@ -236,12 +228,7 @@ impl SpotifySubsystem {
             }
             SetupRequest::Forget(answer) => {
                 info!("Spotify: removed from this speaker");
-                let forgotten = self.safe.forget();
-                if forgotten.is_ok() {
-                    // At once, although it takes a moment to clear up.
-                    self.show(Stage::NeedsKey, None);
-                }
-                (forgotten, answer)
+                (self.safe.forget(), answer)
             }
         };
         if let Err(e) = &result {
@@ -251,7 +238,7 @@ impl SpotifySubsystem {
     }
 
     /// Everything from here to the next problem.
-    async fn live(&mut self, shutdown: &mut Shutdown) -> Break {
+    async fn live(&mut self, stop: &mut Stop) -> Break {
         self.show(Stage::WaitingForInternet, None);
         let interface = self.site.interface;
         let online = async move {
@@ -259,7 +246,7 @@ impl SpotifySubsystem {
                 sleep(Duration::from_secs(2)).await;
             }
         };
-        if let Err(b) = self.during(shutdown, online).await {
+        if let Err(b) = self.during(stop, online).await {
             return b;
         }
         let free = free_memory();
@@ -276,11 +263,11 @@ impl SpotifySubsystem {
                 return Break::Trouble(Trouble::Other);
             }
         };
-        let mut end = match self.move_in(&room, shutdown).await {
-            Ok(tag) => self.keep_playing(&room, tag, shutdown).await,
+        let mut end = match self.move_in(&room, stop).await {
+            Ok(tag) => self.keep_playing(&room, tag, stop).await,
             Err(b) => b,
         };
-        if room.was_breached() && end != Break::Shutdown {
+        if room.was_breached() && end != Break::Stop {
             end = Break::Trouble(Trouble::Other);
         }
         self.close_down(room).await;
@@ -291,7 +278,7 @@ impl SpotifySubsystem {
     async fn move_in(
         &mut self,
         room: &Arc<Room>,
-        shutdown: &mut Shutdown,
+        stop: &mut Stop,
     ) -> Result<Option<String>, Break> {
         let (to, libraries) = (room.clone(), self.site.libraries);
         let added = blocking(move || to.add_libraries(libraries).map_err(io::Error::other)).await;
@@ -302,15 +289,14 @@ impl SpotifySubsystem {
         let mut pauses = RETRY_DOWNLOAD.iter();
         let mut pause = 0;
         let tag = loop {
-            let fetched = (self.site.fetch)(room.clone(), self.links.screen.clone());
-            match self.during(shutdown, fetched).await? {
+            let fetched = (self.site.fetch)(room.clone(), self.screen.clone());
+            match self.during(stop, fetched).await? {
                 Ok(tag) => break tag,
                 Err(e) => warn!("Spotify: download failed: {e}"),
             }
             pause = *pauses.next().unwrap_or(&pause);
             self.show(Stage::Downloading, Some(Trouble::Download));
-            self.during(shutdown, sleep(Duration::from_secs(pause)))
-                .await?;
+            self.during(stop, sleep(Duration::from_secs(pause))).await?;
         };
         self.show(Stage::Starting, None);
         // This writes as root, so it has to come before anything of Soloist's runs in there.
@@ -329,11 +315,11 @@ impl SpotifySubsystem {
             at.seal()?;
             keeper::version(&at)
         });
-        match self.during(shutdown, tried).await? {
+        match self.during(stop, tried).await? {
             Ok(answer) if answer.end == Ended::Fine => {
                 let version = system::version(&answer.text).unwrap_or_default();
                 info!("Spotify: Soloist {version} is ready in RAM");
-                self.links.screen.setup(|s| s.version = version);
+                self.plug.show.version(&format!("Soloist {version}"));
             }
             Ok(answer) if answer.end == Ended::Expired => {
                 warn!("Spotify: Soloist says it has expired. Is the speaker's clock right?");
@@ -404,7 +390,7 @@ impl SpotifySubsystem {
         &mut self,
         room: &Arc<Room>,
         tag: Option<String>,
-        shutdown: &mut Shutdown,
+        stop: &mut Stop,
     ) -> Break {
         let moved_in = Instant::now();
         let mut failures = 0;
@@ -412,7 +398,7 @@ impl SpotifySubsystem {
             match self.hand_in_key(room).await {
                 Ok(()) => {}
                 Err(Break::Trouble(Trouble::Key)) => {
-                    if let Err(b) = self.wait_for_key(shutdown).await {
+                    if let Err(b) = self.wait_for_key(stop).await {
                         return b;
                     }
                     continue;
@@ -421,7 +407,7 @@ impl SpotifySubsystem {
             }
             let started = Instant::now();
             let version = (moved_in, tag.as_deref());
-            let over = self.play(room, version, shutdown).await;
+            let over = self.play(room, version, stop).await;
             if !matches!(over, Over::Break(_)) {
                 self.show(Stage::Starting, None);
             }
@@ -433,7 +419,7 @@ impl SpotifySubsystem {
                 warn!("Spotify: Soloist can't be stopped");
             }
             // When Encore ends, this has to end too, whatever else has happened.
-            let leaving = matches!(over, Over::Break(Break::Shutdown));
+            let leaving = matches!(over, Over::Break(Break::Stop));
             if !leaving && (!stopped || room.was_breached()) {
                 return Break::Trouble(Trouble::Other);
             }
@@ -441,7 +427,7 @@ impl SpotifySubsystem {
                 Over::Restart => continue,
                 // Everything else is ready, so it can wait for the right one here.
                 Over::Break(Break::Trouble(Trouble::Key)) => {
-                    if let Err(b) = self.wait_for_key(shutdown).await {
+                    if let Err(b) = self.wait_for_key(stop).await {
                         return b;
                     }
                     continue;
@@ -474,16 +460,16 @@ impl SpotifySubsystem {
             failures += 1;
             self.show(Stage::Starting, None);
             let pause = sleep(Duration::from_secs(*pause));
-            if let Err(b) = self.during(shutdown, pause).await {
+            if let Err(b) = self.during(stop, pause).await {
                 return b;
             }
         }
     }
 
     /// Waits until someone enters another key, or wants to try the same one again.
-    async fn wait_for_key(&mut self, shutdown: &mut Shutdown) -> Result<(), Break> {
+    async fn wait_for_key(&mut self, stop: &mut Stop) -> Result<(), Break> {
         self.show(Stage::Stopped, Some(Trouble::Key));
-        match self.during(shutdown, sleep(RETRY_TROUBLE)).await {
+        match self.during(stop, sleep(RETRY_TROUBLE)).await {
             Err(Break::Again) if self.safe.login().is_some() => Ok(()),
             other => other,
         }
@@ -491,14 +477,26 @@ impl SpotifySubsystem {
 
     /// Takes the speaker out of the Spotify apps and hands back what Spotify was using.
     fn leave(&self) {
-        let _ = self
-            .links
-            .network
-            .try_send(NetworkCmd::SetSpotifyDoor(None));
-        self.links.bluetooth.set_paused(false);
-        let volume = *self.links.volume.borrow();
-        let nothing = Playback::default().status(wall_clock(), volume);
-        self.links.screen.status(nothing);
+        self.announce(None);
+        self.screen.change(|s| {
+            s.playing = Playing::default();
+            s.signed_in = false;
+        });
+    }
+
+    /// Makes the speaker show up in the Spotify apps, or not. Soloist can't do that itself, because
+    /// Encore has the port for it.
+    fn announce(&self, door: Option<Door>) {
+        let settings = self.links.settings.borrow();
+        let door = door.filter(|_| !settings.hidden);
+        let service = door.map(|door| MdnsService {
+            service_type: ANNOUNCED_AS.into(),
+            instance_name: settings.name().into(),
+            port: door.port,
+            txt: vec!["VERSION=1.0".into(), "CPath=/zc".into(), "Stack=SP".into()],
+        });
+        let announce = NetworkCmd::Announce(ANNOUNCED_AS, service);
+        let _ = self.links.network.try_send(announce);
     }
 
     async fn close_down(&self, mut room: Arc<Room>) {
@@ -529,22 +527,19 @@ impl SpotifySubsystem {
         &mut self,
         room: &Arc<Room>,
         version: (Instant, Option<&str>),
-        shutdown: &mut Shutdown,
+        stop: &mut Stop,
     ) -> Over {
         self.show(Stage::Starting, None);
         let settings = self.links.settings.borrow_and_update().clone();
-        if !settings.enabled {
-            return Over::Break(Break::Again);
-        }
         let name = settings.name().to_string();
-        self.links.screen.setup(|s| s.name = name.clone());
-        let listener = Listener::start(&room.socket(), UID, self.links.music.clone());
+        self.screen.change(|s| s.name = name.clone());
+        let listener = Listener::start(&room.socket(), UID, self.plug.sound.clone());
         let listener = match listener {
             Ok(l) => l,
             Err(e) => return e.into(),
         };
         login::tidy(&room.data());
-        let volume = *self.links.volume.borrow_and_update();
+        let volume = *self.plug.volume.level.borrow_and_update();
         let command = room.soloist(&[
             "--device-name",
             &name,
@@ -569,18 +564,17 @@ impl SpotifySubsystem {
             Err(e) => return e.into(),
         };
         let connected = connect(room.data(), &running);
-        let (control, socket) = match self.during(shutdown, connected).await {
+        let (control, socket) = match self.during(stop, connected).await {
             Ok(Some(c)) => c,
             Ok(None) => return explain(&running, "never opened its control port"),
             Err(b) => return Over::Break(b),
         };
         let interface = self.site.interface;
-        let mut session = Session::new(&self.links, listener.sound(), volume, control, interface);
+        let mut session = Session::new(&self.plug, listener.sound(), volume, control, interface);
         let run = (&settings, version);
         let over = self
-            .follow(room, run, shutdown, &mut running, socket, &mut session)
+            .follow(room, run, stop, &mut running, socket, &mut session)
             .await;
-        session.end(&self.links);
         match over {
             // It hasn't got as far as playing anything, so what it said is about the start.
             Over::Ended(end) if !session.playback.is_signed_in() => {
@@ -597,7 +591,7 @@ impl SpotifySubsystem {
         &mut self,
         room: &Arc<Room>,
         (settings, (moved_in, tag)): (&Settings, (Instant, Option<&str>)),
-        shutdown: &mut Shutdown,
+        stop: &mut Stop,
         running: &mut Running,
         mut socket: Socket,
         session: &mut Session,
@@ -617,13 +611,13 @@ impl SpotifySubsystem {
         let mut restart = false;
         loop {
             tokio::select! {
-                _ = shutdown.recv() => return Over::Break(Break::Shutdown),
+                _ = stop.wait() => return Over::Break(Break::Stop),
                 end = running.ended() => return Over::Ended(end),
                 message = socket.next() => match message {
                     Some(Ok(Message::Text(text))) => {
                         let was = session.playback.is_signed_in();
                         if let Some(event) = api::parse(&text) {
-                            session.event(event, &self.links);
+                            session.event(event, &self.plug, &self.screen);
                         }
                         if !was && session.playback.is_signed_in() {
                             info!("Spotify: signed in");
@@ -639,30 +633,32 @@ impl SpotifySubsystem {
                     Some(Ok(_)) => {}
                     _ => return explain(running, "closed its control port"),
                 },
-                Some(action) = self.links.actions.recv() => session.action(action, &self.links),
+                Some(order) = self.plug.orders.recv() => session.order(order),
                 Some(request) = self.links.setup.recv() => {
                     self.answer(request);
                     match self.safe.login() {
-                        None => return Over::Break(Break::Again),
+                        None => {
+                            // At once, although it takes a moment to clear up.
+                            self.show(Stage::NeedsKey, None);
+                            return Over::Break(Break::Again);
+                        }
                         Some(l) if l.new_key().is_some() => return Over::Restart,
                         Some(_) => {}
                     }
                 }
                 Ok(()) = self.links.settings.changed() => {
-                    let new = self.links.settings.borrow_and_update().clone();
-                    if !new.enabled {
-                        self.show(Stage::Off, None);
-                        return Over::Break(Break::Again);
+                    restart = self.links.settings.borrow_and_update().need_restart_from(settings);
+                    if !restart {
+                        self.announce(session.door);
                     }
-                    restart = new != *settings;
                 }
-                Ok(()) = self.links.volume.changed() => {
-                    let level = *self.links.volume.borrow_and_update();
-                    session.changed |= session.volume.speaker_changed(level);
+                Ok(()) = self.plug.volume.level.changed() => {
+                    let level = *self.plug.volume.level.borrow_and_update();
+                    session.volume.speaker_changed(level);
                 }
-                Ok(()) = self.links.suspend.changed() => {
-                    session.suspended = *self.links.suspend.borrow_and_update();
-                    if session.suspended {
+                Ok(()) = self.plug.following.changed() => {
+                    session.following = *self.plug.following.borrow_and_update();
+                    if session.following {
                         session.say.push_back(api::give_up_device());
                     }
                 }
@@ -673,8 +669,7 @@ impl SpotifySubsystem {
                         self.show(Stage::Ready, None);
                     }
                     session.door = found;
-                    let door = found.map(|d| (d.port, settings.name().to_string()));
-                    let _ = self.links.network.try_send(NetworkCmd::SetSpotifyDoor(door));
+                    self.announce(found);
                 }
                 Ok(newer) = result(&mut update), if update.is_some() => {
                     update = None;
@@ -687,9 +682,8 @@ impl SpotifySubsystem {
                     saving = None;
                     self.store(login, false);
                 }
-                _ = tick.tick() => session.tick(&self.links),
+                _ = tick.tick() => session.tick(&self.screen),
                 _ = check.tick() => {
-                    self.beat();
                     let free = free_memory();
                     if free < LEAST_MB {
                         warn!("Spotify: only {free} MB of memory is left, making room");
@@ -698,7 +692,7 @@ impl SpotifySubsystem {
                     if let Err(e) = room.refresh_dns() {
                         warn!("Spotify: the DNS server's address: {e}");
                     }
-                    if let Some(what) = session.look_closer(&self.links) {
+                    if let Some(what) = session.look_closer(&self.plug) {
                         return Over::Stuck(what);
                     }
                     if !session.playback.is_signed_in() {
@@ -758,13 +752,6 @@ impl SpotifySubsystem {
         self.refused += 1;
         true
     }
-
-    fn beat(&self) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        if let Some(health) = &self.health {
-            health.beat(now.unwrap_or_default().as_secs());
-        }
-    }
 }
 
 /// Puts what Soloist said last into the log and draws conclusions from it.
@@ -792,19 +779,18 @@ struct Door {
 struct Session {
     playback: Playback,
     volume: Volume,
-    focus: Focus,
     sound: Arc<Sound>,
     since: Instant,
     /// Messages for Soloist, sent as soon as possible.
     say: VecDeque<serde_json::Value>,
     /// The dashboards should hear about it.
     changed: bool,
-    was_playing: bool,
     last_music: Instant,
     /// Sound received by then, to notice when no more comes.
     received: (u64, Instant),
     asked_again: bool,
-    suspended: bool,
+    /// Another speaker of the group decides what plays.
+    following: bool,
     /// Soloist's port for Encore.
     control: u16,
     door: Option<Door>,
@@ -815,7 +801,7 @@ struct Session {
 
 impl Session {
     fn new(
-        links: &Links,
+        plug: &Plug,
         sound: Arc<Sound>,
         volume: u8,
         control: u16,
@@ -825,16 +811,14 @@ impl Session {
         let mut s = Session {
             playback: Playback::default(),
             volume: Volume::new(volume),
-            focus: Focus::default(),
             sound,
             since: now,
             say: VecDeque::new(),
             changed: true,
-            was_playing: false,
             last_music: now,
             received: (0, now),
             asked_again: false,
-            suspended: *links.suspend.borrow(),
+            following: *plug.following.borrow(),
             control,
             door: None,
             without_door: now,
@@ -844,7 +828,7 @@ impl Session {
         s
     }
 
-    fn event(&mut self, event: Event, links: &Links) {
+    fn event(&mut self, event: Event, plug: &Plug, screen: &Screen) {
         if let Event::Error { message } = &event {
             if system::LOG.take() {
                 let about = system::gist(message);
@@ -857,66 +841,34 @@ impl Session {
         }
         if let Some(level) = effect.volume {
             if let Some(level) = self.volume.spotify_reported(level, self.since.elapsed()) {
-                (links.set_volume)(level);
-                self.changed = true;
+                plug.volume.set(level);
             }
         }
         if effect.changed {
-            self.changed = true;
-            self.report(links); // at once, so that buttons feel right
+            self.report(screen); // at once, so that buttons feel right
         }
     }
 
-    fn action(&mut self, action: SpotifyAction, links: &Links) {
-        let action = match action {
-            SpotifyAction::SetVolume { level } => return (links.set_volume)(level.min(100)),
-            SpotifyAction::PlayPause if self.playback.is_playing() => SpotifyAction::Pause,
-            SpotifyAction::PlayPause if links.bluetooth.is_active() => {
-                return pause_phone(links); // the button stops whatever plays
-            }
-            SpotifyAction::PlayPause => SpotifyAction::Play,
-            other => other,
-        };
-        if !self.suspended {
-            self.say.extend(api::commands(&action));
+    fn order(&mut self, order: Order) {
+        if !self.following {
+            self.say.extend(api::commands(order));
         }
     }
 
-    fn report(&mut self, links: &Links) {
+    fn report(&mut self, screen: &Screen) {
         self.changed = false;
-        let status = self.playback.status(wall_clock(), self.volume.speaker());
-        links.screen.status(status);
-        let playing = self.playback.is_playing();
-        if playing != self.was_playing {
-            self.was_playing = playing;
-            let source = "spotify".to_string();
-            let _ = links.group.try_send(if playing {
-                GroupCmd::LocalAudioStarted { source }
-            } else {
-                GroupCmd::LocalAudioStopped { source }
-            });
-        }
+        screen.change(|s| {
+            s.playing = self.playback.status(wall_clock());
+            s.signed_in = self.playback.is_signed_in();
+        });
     }
 
-    fn tick(&mut self, links: &Links) {
-        let now = Now {
-            spotify: self.playback.is_playing(),
-            bluetooth: links.bluetooth.is_active(),
-            voice: links.voice.is_active(),
-        };
-        for order in self.focus.look(now, self.since.elapsed()) {
-            match order {
-                Order::PauseSpotify => self.say.extend(api::commands(&SpotifyAction::Pause)),
-                Order::ResumeSpotify => self.say.extend(api::commands(&SpotifyAction::Play)),
-                Order::SilenceBluetooth(on) => links.bluetooth.set_paused(on),
-                Order::PauseBluetooth => pause_phone(links),
-            }
-        }
+    fn tick(&mut self, screen: &Screen) {
         if let Some(level) = self.volume.due(self.since.elapsed()) {
             self.say.push_back(api::set_volume(level));
         }
         if self.changed {
-            self.report(links);
+            self.report(screen);
         }
     }
 
@@ -944,13 +896,13 @@ impl Session {
     }
 
     /// Notices when Soloist says that it plays while nothing comes. Returns what is wrong.
-    fn look_closer(&mut self, links: &Links) -> Option<&'static str> {
-        if self.suspended && self.playback.is_playing() {
+    fn look_closer(&mut self, plug: &Plug) -> Option<&'static str> {
+        if self.following && self.playback.is_playing() {
             self.say.push_back(api::give_up_device());
         }
         let received = self.sound.received();
         // While another sound has its turn, Soloist can't send any more either.
-        let expected = self.playback.claims_sound() && !links.music.is_waiting();
+        let expected = self.playback.claims_sound() && !plug.sound.is_waiting();
         if !expected || received != self.received.0 {
             self.received = (received, Instant::now());
             self.asked_again = false;
@@ -962,19 +914,6 @@ impl Session {
         }
         (silent > SILENT).then_some("says that it plays but sends no sound")
     }
-
-    /// Other speakers of the group shouldn't wait for more.
-    fn end(&mut self, links: &Links) {
-        if std::mem::take(&mut self.was_playing) {
-            let source = "spotify".into();
-            let _ = links.group.try_send(GroupCmd::LocalAudioStopped { source });
-        }
-    }
-}
-
-fn pause_phone(links: &Links) {
-    let key = "pause".into();
-    let _ = links.phone.try_send(BtAction::Transport { key });
 }
 
 /// The result of a task that may not be running.
@@ -1019,7 +958,7 @@ async fn fetch(room: Arc<Room>, screen: Arc<Screen>) -> Result<Option<String>, S
     let (to, pieces) = download::pipe();
     let unpack = spawn_blocking(move || room.add_soloist(pieces));
     let progress = |percent| {
-        screen.setup(|s| {
+        screen.change(|s| {
             s.percent = percent;
             s.trouble = None;
         })
@@ -1108,44 +1047,38 @@ async fn greets(address: Ipv4Addr, port: u16) -> io::Result<bool> {
 }
 
 #[async_trait::async_trait]
-impl Subsystem for SpotifySubsystem {
-    fn name(&self) -> &'static str {
-        "spotify"
+impl Plugin for Spotify {
+    fn card(&self) -> &'static Card {
+        &CARD
     }
 
-    async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
-        ctx.health.set_state(SubsystemState::Running);
-        self.health = Some(ctx.health.clone());
+    async fn run(&mut self, stop: &mut Stop) -> Result<()> {
         login::remove_librespot_login(Path::new(self.site.folder));
         loop {
-            let settings = self.links.settings.borrow_and_update().clone();
-            let name = settings.name().to_string();
-            self.links.screen.setup(|s| s.name = name);
-            let rest = std::future::pending::<()>();
-            let end = if !settings.enabled {
-                self.show(Stage::Off, None);
-                self.during(&mut ctx.shutdown, rest).await.err()
-            } else if self.site.libraries.is_empty() {
-                Some(Break::Trouble(Trouble::NotIncluded))
+            let name = self.links.settings.borrow_and_update().name().to_string();
+            self.screen.change(|s| s.name = name);
+            let mut end = if self.site.libraries.is_empty() {
+                Break::Trouble(Trouble::NotIncluded)
             } else if self.safe.login().is_none() {
                 self.show(Stage::NeedsKey, None);
-                self.during(&mut ctx.shutdown, rest).await.err()
+                self.pause(stop, Duration::MAX).await
             } else {
-                Some(self.live(&mut ctx.shutdown).await)
+                self.live(stop).await
             };
-            let end = match end {
-                Some(Break::Trouble(what)) => {
-                    warn!("Spotify: stopped: {what:?}");
-                    self.show(Stage::Stopped, Some(what));
-                    let pause = sleep(RETRY_TROUBLE);
-                    self.during(&mut ctx.shutdown, pause).await.err()
-                }
-                other => other,
-            };
-            if end == Some(Break::Shutdown) {
+            if let Break::Trouble(what) = end {
+                warn!("Spotify: stopped: {what:?}");
+                self.show(Stage::Stopped, Some(what));
+                end = self.pause(stop, RETRY_TROUBLE).await;
+            }
+            if end == Break::Stop {
                 return Ok(());
             }
         }
+    }
+
+    /// Someone may still enter a key or remove Spotify.
+    async fn rest(&mut self, stop: &mut Stop) {
+        while self.pause(stop, Duration::MAX).await != Break::Stop {}
     }
 }
 

@@ -13,19 +13,22 @@ mod avdtp;
 mod avrcp;
 mod l2cap;
 mod mgmt;
+mod phone;
 #[cfg(target_os = "linux")]
 mod sbc;
 mod sdp;
 #[cfg(target_os = "linux")]
 mod transport;
 
-use crate::audio::mixer::MixerSlot;
+use crate::plugin::settings::SettingsFile;
+use crate::plugin::Plug;
 use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::{Context, Result};
 use encore_common::protocol::SubsystemState;
+use phone::Phone;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
 
@@ -33,6 +36,7 @@ use tracing::{debug, info, warn};
 /// host-tested); re-exported here so existing `crate::bluetooth::A2dpCodec` /
 /// `super::A2dpCodec` references need no change.
 pub use encore_common::avdtp::A2dpCodec;
+pub use phone::CARD;
 
 /// Path to the bt8xxx kernel module.
 const BT_MODULE_PATH: &str =
@@ -53,17 +57,6 @@ fn save_last_device(addr: &str) {
     let tmp = format!("{}.tmp", BT_LAST_PATH);
     if std::fs::write(&tmp, addr).is_ok() {
         let _ = std::fs::rename(&tmp, BT_LAST_PATH);
-    }
-}
-
-/// Persist a new "visible as" Bluetooth name to the config so it survives reboot.
-#[cfg(target_os = "linux")]
-fn persist_device_name(name: &str) {
-    let path = std::path::Path::new("/lsync/encore/config.toml");
-    let mut cfg = encore_common::config::EncoreConfigFile::load(path).unwrap_or_default();
-    cfg.device.name = name.to_string();
-    if let Err(e) = cfg.save(path) {
-        warn!("Bluetooth: failed to persist device name: {}", e);
     }
 }
 
@@ -120,13 +113,16 @@ pub enum BtState {
 
 /// Bluetooth A2DP sink subsystem.
 pub struct BluetoothSubsystem {
-    slot: Arc<MixerSlot>,
+    plug: Plug,
+    settings: Arc<SettingsFile>,
     device_name: String,
     state: BtState,
     /// Codec negotiated for the active stream (for dashboard status).
     cur_codec: Option<A2dpCodec>,
     /// True while audio is actively streaming (false when paused).
     playing: bool,
+    /// What the source says over AVRCP, while it is connected for that.
+    remote: Option<Remote>,
     /// Bonded devices (address + persisted friendly name), mirrored from mgmt
     /// for dashboard status.
     paired: Vec<encore_common::protocol::BtPairedDevice>,
@@ -154,33 +150,37 @@ pub struct BluetoothSubsystem {
     pending_bt_name: Option<String>,
     /// Receives mesh-name updates from the group subsystem.
     bt_name_rx: Option<mpsc::Receiver<crate::group::BtMeshSignal>>,
-    /// AVRCP absolute volume: the controller (source) sets our master volume
-    /// (0..=100) through this; main.rs forwards it to the LED volume authority.
-    avrcp_vol_tx: Option<mpsc::Sender<u8>>,
-    cmd_rx: Option<mpsc::Receiver<encore_common::protocol::BtAction>>,
-    ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
-    suspend_rx: Option<watch::Receiver<bool>>,
-    group_cmd_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
+    cmd_rx: mpsc::Receiver<encore_common::protocol::BtAction>,
+    ws_tx: tokio::sync::broadcast::Sender<String>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
     latency_target_ms: u32,
 }
 
+#[derive(Default)]
+struct Remote {
+    track: avrcp::TrackMeta,
+    position_ms: u32,
+    duration_ms: u32,
+}
+
 impl BluetoothSubsystem {
     pub fn new(
-        slot: Arc<MixerSlot>,
-        device_name: Option<String>,
-        cmd_rx: Option<mpsc::Receiver<encore_common::protocol::BtAction>>,
-        ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
+        plug: Plug,
+        settings: Arc<SettingsFile>,
+        device_name: String,
+        cmd_rx: mpsc::Receiver<encore_common::protocol::BtAction>,
+        ws_tx: tokio::sync::broadcast::Sender<String>,
     ) -> Self {
-        let device_name = device_name.unwrap_or_else(|| "Encore".to_string());
         Self {
-            slot,
+            plug,
+            settings,
             applied_name: device_name.clone(),
             pending_bt_name: None,
             device_name,
             state: BtState::Off,
             cur_codec: None,
             playing: false,
+            remote: None,
             paired: Vec::new(),
             paired_names: load_paired_names(),
             auto_reconnect_retries: 0,
@@ -188,11 +188,8 @@ impl BluetoothSubsystem {
             mesh_name: None,
             mesh_discoverable_allowed: true,
             bt_name_rx: None,
-            avrcp_vol_tx: None,
             cmd_rx,
             ws_tx,
-            suspend_rx: None,
-            group_cmd_tx: None,
             latency_target_ms: transport::resolve_latency_target_ms(0),
         }
     }
@@ -207,34 +204,51 @@ impl BluetoothSubsystem {
         self.bt_name_rx = Some(rx);
     }
 
-    /// Set the channel AVRCP uses to push absolute-volume changes (0..=100).
-    pub fn set_avrcp_vol_tx(&mut self, tx: mpsc::Sender<u8>) {
-        self.avrcp_vol_tx = Some(tx);
-    }
-
-    /// Set the suspend channel for group sync (follower mode pauses BT).
-    pub fn set_suspend_rx(&mut self, rx: watch::Receiver<bool>) {
-        self.suspend_rx = Some(rx);
-    }
-
-    /// Set the group command channel for notifying the group subsystem.
-    pub fn set_group_tx(&mut self, tx: mpsc::Sender<crate::group::GroupCmd>) {
-        self.group_cmd_tx = Some(tx);
-    }
-
     fn broadcast_bt_event(&self, event: encore_common::protocol::BtEvent) {
-        if let Some(ref tx) = self.ws_tx {
-            let msg = encore_common::protocol::ServerMsg::BluetoothEvent(event);
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _ = tx.send(json);
-            }
+        let msg = encore_common::protocol::ServerMsg::BluetoothEvent(event);
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let _ = self.ws_tx.send(json);
         }
+    }
+
+    /// Tell what plays, or what to do so that something plays.
+    fn show_playing(&self) {
+        let remote = self.remote.as_ref();
+        let phone = Phone {
+            name: match &self.state {
+                BtState::Connected { name, .. } => Some(name.clone()),
+                // The stream proves that something is connected.
+                _ if self.playing => Some("Bluetooth".into()),
+                _ => None,
+            },
+            reconnecting: self.reconnecting(),
+            is_playing: self.playing,
+            codec: self.cur_codec,
+            has_remote: remote.is_some(),
+            track: remote.map(|r| r.track.clone()).unwrap_or_default(),
+            position_ms: remote.map_or(0, |r| r.position_ms),
+            duration_ms: remote.map_or(0, |r| r.duration_ms),
+        };
+        self.plug.show.playing(phone.describe(&self.applied_name));
+    }
+
+    /// The source that the speaker is looking for.
+    ///
+    /// Reconnecting = the boot-time paging window is still open and nothing
+    /// has connected. Derived from the retry budget so the four sites that
+    /// zero it (connect, cancel paths, natural exhaustion) all end the hint
+    /// without needing to clear reconnect_name.
+    fn reconnecting(&self) -> Option<String> {
+        let connected = matches!(self.state, BtState::Connected { .. });
+        let looking = self.auto_reconnect_retries > 0 && !connected;
+        self.reconnect_name.clone().filter(|_| looking)
     }
 
     /// Broadcast the current connection + streaming status to dashboards.
     /// Sent on every state change and rebroadcast periodically so a
     /// late-joining client sees the live codec/playing state, not just events.
     fn broadcast_bt_status(&self) {
+        self.show_playing();
         let connected = if let BtState::Connected { name, address } = &self.state {
             Some(encore_common::protocol::BtConnectedDevice {
                 name: name.clone(),
@@ -244,19 +258,10 @@ impl BluetoothSubsystem {
         } else {
             None
         };
-        // Reconnecting = the boot-time paging window is still open and nothing
-        // has connected. Derived from the retry budget so the four sites that
-        // zero it (connect, cancel paths, natural exhaustion) all end the hint
-        // without needing to clear reconnect_name.
-        let reconnecting = if self.auto_reconnect_retries > 0 && connected.is_none() {
-            self.reconnect_name.clone()
-        } else {
-            None
-        };
         // Buffered audio depth = how far this speaker is behind the live
         // stream; the latency servo holds it at its target while streaming.
         let latency_ms = if self.playing {
-            (self.slot.available() / 96).min(u16::MAX as usize) as u16
+            (self.plug.sound.available() / 96).min(u16::MAX as usize) as u16
         } else {
             0
         };
@@ -265,16 +270,14 @@ impl BluetoothSubsystem {
             playing: self.playing,
             paired: self.paired.clone(),
             name: self.applied_name.clone(),
-            reconnecting,
+            reconnecting: self.reconnecting(),
             // The advertised name is the group name whenever a mesh name is set.
             meshed: self.mesh_name.is_some(),
             latency_ms,
         };
-        if let Some(ref tx) = self.ws_tx {
-            let msg = encore_common::protocol::ServerMsg::BluetoothStatus(status);
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _ = tx.send(json);
-            }
+        let msg = encore_common::protocol::ServerMsg::BluetoothStatus(status);
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let _ = self.ws_tx.send(json);
         }
     }
 
@@ -425,7 +428,7 @@ impl Subsystem for BluetoothSubsystem {
 
         // ── Phase 3: Open SDP and AVDTP sockets ──
         #[cfg(target_os = "linux")]
-        let (avdtp_tx, mut avdtp_rx) = {
+        let (avdtp_tx, mut avdtp_rx, mut news_rx) = {
             // SDP server on L2CAP PSM 1
             let sdp_fd = l2cap::l2cap_socket().context("SDP: socket")?;
             l2cap::l2cap_bind(sdp_fd.as_raw_fd(), 1).context("SDP: bind PSM 1")?;
@@ -445,7 +448,7 @@ impl Subsystem for BluetoothSubsystem {
             l2cap::l2cap_listen(avdtp_fd.as_raw_fd(), 2).context("AVDTP: listen")?;
 
             let (avdtp_tx, rx) =
-                avdtp::spawn_avdtp(avdtp_fd, self.slot.clone(), self.latency_target_ms);
+                avdtp::spawn_avdtp(avdtp_fd, self.plug.sound.clone(), self.latency_target_ms);
             info!("Bluetooth: AVDTP listening on PSM 25");
 
             // AVCTP (AVRCP control) on L2CAP PSM 23. Permissive link mode for
@@ -457,11 +460,11 @@ impl Subsystem for BluetoothSubsystem {
             // AVRCP target: absolute volume -> master volume. Seed current volume
             // at mid-scale; the controller overwrites it on connect.
             let avrcp_cur_vol = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(50));
+            let (news_tx, news_rx) = mpsc::unbounded_channel();
             avrcp::spawn_avctp(
                 avctp_fd,
-                self.avrcp_vol_tx.clone(),
+                news_tx,
                 avrcp_cur_vol,
-                self.ws_tx.clone(),
                 avrcp_fd.clone(),
                 avrcp_vol_label.clone(),
                 avrcp_vol_registered.clone(),
@@ -471,7 +474,7 @@ impl Subsystem for BluetoothSubsystem {
                 avrcp::PSM_AVCTP
             );
 
-            (avdtp_tx, rx)
+            (avdtp_tx, rx, news_rx)
         };
 
         // ── Phase 4: Event loop ──
@@ -500,27 +503,10 @@ impl Subsystem for BluetoothSubsystem {
                 );
             }
 
-            let has_cmds = self.cmd_rx.is_some();
-            let (_dummy_tx, dummy_rx) = mpsc::channel::<encore_common::protocol::BtAction>(1);
-            let mut cmd_rx = self.cmd_rx.take().unwrap_or(dummy_rx);
-            let has_suspend = self.suspend_rx.is_some();
-            let (_suspend_dummy_tx, suspend_dummy_rx) = watch::channel(false);
-            let mut suspend_rx = self.suspend_rx.take().unwrap_or(suspend_dummy_rx);
-            let mut suspended = false;
             let has_bt_name = self.bt_name_rx.is_some();
             let (_btname_dummy_tx, btname_dummy_rx) =
                 mpsc::channel::<crate::group::BtMeshSignal>(1);
             let mut bt_name_rx = self.bt_name_rx.take().unwrap_or(btname_dummy_rx);
-
-            // Watch the dashboard broadcast for VolumeChanged so we can tell a
-            // registered AVRCP controller (the source) when our volume moves.
-            let has_ws = self.ws_tx.is_some();
-            let (_ws_dummy_tx, ws_dummy_rx) = tokio::sync::broadcast::channel::<String>(1);
-            let mut ws_rx = self
-                .ws_tx
-                .as_ref()
-                .map(|t| t.subscribe())
-                .unwrap_or(ws_dummy_rx);
 
             loop {
                 tokio::select! {
@@ -535,55 +521,40 @@ impl Subsystem for BluetoothSubsystem {
                     Some(event) = avdtp_rx.recv() => {
                         match event {
                             avdtp::AvdtpEvent::Streaming { codec } => {
-                                self.slot.set_active(true);
                                 self.cur_codec = Some(codec);
                                 self.playing = true;
+                                self.let_through();
                                 // A live stream proves the source is connected even
                                 // if mgmt's DeviceConnected was missed (e.g. an Encore
                                 // restart over a surviving ACL); cancel auto-reconnect.
                                 self.auto_reconnect_retries = 0;
                                 info!("Bluetooth: A2DP {} streaming", codec);
                                 self.broadcast_bt_status();
-                                if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStarted { source: "bluetooth".into() });
-                                }
                             }
                             avdtp::AvdtpEvent::Resumed { codec } => {
-                                self.slot.set_active(true);
                                 self.cur_codec = Some(codec);
                                 self.playing = true;
+                                self.let_through();
                                 self.auto_reconnect_retries = 0;
                                 info!("Bluetooth: A2DP {} resumed", codec);
                                 self.broadcast_bt_status();
-                                if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStarted { source: "bluetooth".into() });
-                                }
                             }
                             avdtp::AvdtpEvent::Paused => {
                                 // Reader stays alive for a fast resume; just mute.
-                                self.slot.set_active(false);
                                 self.playing = false;
+                                self.let_through();
                                 self.broadcast_bt_status();
-                                if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStopped { source: "bluetooth".into() });
-                                }
                             }
                             avdtp::AvdtpEvent::Stopped => {
-                                self.slot.set_active(false);
                                 self.playing = false;
+                                self.let_through();
                                 self.broadcast_bt_status();
-                                if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStopped { source: "bluetooth".into() });
-                                }
                             }
                             avdtp::AvdtpEvent::Disconnected => {
-                                self.slot.set_active(false);
-                                self.slot.clear();
                                 self.cur_codec = None;
                                 self.playing = false;
-                                if let Some(ref tx) = self.group_cmd_tx {
-                                    let _ = tx.try_send(crate::group::GroupCmd::LocalAudioStopped { source: "bluetooth".into() });
-                                }
+                                self.let_through();
+                                self.plug.sound.clear();
                                 if let BtState::Connected { address, .. } = &self.state {
                                     let addr = address.clone();
                                     info!("Bluetooth: DISCONNECTED (AVDTP)");
@@ -603,12 +574,15 @@ impl Subsystem for BluetoothSubsystem {
                     }
 
                     // Dashboard commands
-                    Some(action) = cmd_rx.recv(), if has_cmds => {
+                    Some(action) = self.cmd_rx.recv() => {
                         match action {
                             encore_common::protocol::BtAction::SetName { name } => {
                                 info!("Bluetooth: visible-as name -> {}", name);
                                 self.device_name = name.clone();
-                                persist_device_name(&name);
+                                let saved = self.settings.change(|c| c.device.name = name);
+                                if let Err(e) = saved {
+                                    warn!("Bluetooth: failed to persist device name: {}", e);
+                                }
                                 // Applies now if not meshed; if meshed, the mesh
                                 // name stays on air and this takes effect later.
                                 self.apply_bt_name(&mgmt).await;
@@ -644,30 +618,12 @@ impl Subsystem for BluetoothSubsystem {
                                     info!("Bluetooth: sink-initiated connect -> {}", addr);
                                     avdtp::spawn_initiator(
                                         bdaddr,
-                                        self.slot.clone(),
+                                        self.plug.sound.clone(),
                                         avdtp_tx.clone(),
                                         self.latency_target_ms,
                                     );
                                 } else {
                                     warn!("Bluetooth: Connect with bad addr '{}'", addr);
-                                }
-                            }
-                            encore_common::protocol::BtAction::Transport { key } => {
-                                // Clone the owning fd handle; holding the Arc keeps
-                                // the socket alive for the duration of the write.
-                                let session = avrcp_fd.lock().unwrap().clone();
-                                match (avrcp::passthrough_op(&key), session) {
-                                    (Some(op), Some(fd)) => {
-                                        info!("Bluetooth: AVRCP transport '{}'", key);
-                                        avrcp::send_passthrough(fd.as_raw_fd(), op);
-                                    }
-                                    (Some(_), None) => info!(
-                                        "Bluetooth: transport '{}' ignored (no AVRCP session)",
-                                        key
-                                    ),
-                                    (None, _) => {
-                                        info!("Bluetooth: unknown transport key '{}'", key)
-                                    }
                                 }
                             }
                             other => {
@@ -676,21 +632,33 @@ impl Subsystem for BluetoothSubsystem {
                         }
                     }
 
-                    // Group suspend/resume
-                    Ok(()) = suspend_rx.changed(), if has_suspend => {
-                        let suspend = *suspend_rx.borrow_and_update();
-                        // Follower mode mutes local BT output but keeps the
-                        // reader running, so unfollowing resumes instantly
-                        // without re-handshaking the source.
-                        if suspend && !suspended {
-                            info!("Bluetooth: suspended by group (follower mode)");
-                            suspended = true;
-                            self.slot.set_active(false);
-                        } else if !suspend && suspended {
-                            info!("Bluetooth: resumed by group");
-                            suspended = false;
-                            self.slot.set_active(true);
+                    // Play, pause and so on, from wherever
+                    Some(order) = self.plug.orders.recv() => {
+                        // Clone the owning fd handle; holding the Arc keeps
+                        // the socket alive for the duration of the write.
+                        let session = avrcp_fd.lock().unwrap().clone();
+                        match (avrcp::passthrough_op(order), session) {
+                            (Some(op), Some(fd)) => {
+                                info!("Bluetooth: AVRCP {order:?}");
+                                avrcp::send_passthrough(fd.as_raw_fd(), op);
+                            }
+                            (Some(_), None) => {
+                                info!("Bluetooth: {order:?} ignored (no AVRCP session)")
+                            }
+                            (None, _) => {}
                         }
+                    }
+
+                    // What the source has to say over AVRCP
+                    Some(news) = news_rx.recv() => {
+                        self.take_news(news);
+                    }
+
+                    // Another speaker of the group takes over, or stops. The
+                    // reader keeps running meanwhile, so this resumes instantly
+                    // without re-handshaking the source.
+                    Ok(()) = self.plug.following.changed() => {
+                        self.let_through();
                     }
 
                     // Mesh name + discoverability updates from the group subsystem.
@@ -710,25 +678,18 @@ impl Subsystem for BluetoothSubsystem {
                     }
 
                     // Local volume changed → tell a registered AVRCP controller.
-                    res = ws_rx.recv(), if has_ws => {
-                        if let Ok(json) = res {
-                            if json.contains("VolumeChanged") {
-                                if let Ok(encore_common::protocol::ServerMsg::VolumeChanged { level, .. }) =
-                                    serde_json::from_str::<encore_common::protocol::ServerMsg>(&json)
-                                {
-                                    use std::sync::atomic::Ordering;
-                                    if avrcp_vol_registered.swap(false, Ordering::Relaxed) {
-                                        // Clone the owning fd handle so it stays
-                                        // alive across the write (no use-after-close).
-                                        if let Some(fd) = avrcp_fd.lock().unwrap().clone() {
-                                            let label = avrcp_vol_label.load(Ordering::Relaxed);
-                                            let _ = l2cap::raw_write(
-                                                fd.as_raw_fd(),
-                                                &avrcp::build_volume_changed(label, level),
-                                            );
-                                        }
-                                    }
-                                }
+                    Ok(()) = self.plug.volume.level.changed() => {
+                        let level = *self.plug.volume.level.borrow_and_update();
+                        use std::sync::atomic::Ordering;
+                        if avrcp_vol_registered.swap(false, Ordering::Relaxed) {
+                            // Clone the owning fd handle so it stays
+                            // alive across the write (no use-after-close).
+                            if let Some(fd) = avrcp_fd.lock().unwrap().clone() {
+                                let label = avrcp_vol_label.load(Ordering::Relaxed);
+                                let _ = l2cap::raw_write(
+                                    fd.as_raw_fd(),
+                                    &avrcp::build_volume_changed(label, level),
+                                );
                             }
                         }
                     }
@@ -776,7 +737,7 @@ impl Subsystem for BluetoothSubsystem {
 
             // Clean shutdown — the detached AVDTP thread and its reader exit
             // with the process; just silence the slot here.
-            self.slot.set_active(false);
+            self.plug.sound.set_active(false);
         }
 
         // Non-Linux: nothing to do (module is cfg-gated but this compiles)
@@ -791,6 +752,30 @@ impl Subsystem for BluetoothSubsystem {
 
 #[cfg(target_os = "linux")]
 impl BluetoothSubsystem {
+    /// Lets the sound through while there is some and no other speaker leads.
+    fn let_through(&self) {
+        let following = *self.plug.following.borrow();
+        self.plug.sound.set_active(self.playing && !following);
+    }
+
+    fn take_news(&mut self, news: avrcp::News) {
+        match (news, &mut self.remote) {
+            (avrcp::News::Connected, remote) => *remote = Some(Remote::default()),
+            (avrcp::News::Disconnected, remote) => *remote = None,
+            (avrcp::News::Volume(level), _) => return self.plug.volume.set(level),
+            (avrcp::News::Track(track), Some(remote)) => remote.track = track,
+            (
+                avrcp::News::Position {
+                    position_ms,
+                    duration_ms,
+                },
+                Some(remote),
+            ) => (remote.position_ms, remote.duration_ms) = (position_ms, duration_ms),
+            (_, None) => return,
+        }
+        self.show_playing();
+    }
+
     /// Process a management event.
     async fn handle_mgmt_event(&mut self, mgmt: &mut mgmt::MgmtSocket, event: mgmt::MgmtEvent) {
         match event {

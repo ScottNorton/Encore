@@ -228,12 +228,13 @@ impl ElectionState {
     /// Fire a deferred trigger once we are clear to run. `cooldown_elapsed` is
     /// the caller's authoritative view of whether the cooldown has passed; the
     /// deferred election starts only if it has elapsed and no election is
-    /// already active.
-    pub fn poll_pending(&mut self, cooldown_elapsed: bool) -> ElectionAction {
+    /// already active. It is dropped if nothing plays here any more: a leader without sound
+    /// is of no use to anyone.
+    pub fn poll_pending(&mut self, cooldown_elapsed: bool, has_audio: bool) -> ElectionAction {
         if self.active.is_some() || !cooldown_elapsed {
             return ElectionAction::None;
         }
-        let Some(p) = self.pending.take() else {
+        let Some(p) = self.pending.take().filter(|_| has_audio) else {
             return ElectionAction::None;
         };
         // We are committing to a fresh election; clear any lingering cooldown.
@@ -571,9 +572,20 @@ mod tests {
         );
 
         // Once the cooldown has elapsed, the deferred change fires.
-        let fired = es.poll_pending(/*cooldown_elapsed*/ true);
+        let fired = es.poll_pending(/*cooldown_elapsed*/ true, /*has_audio*/ true);
         assert!(matches!(fired, ElectionAction::StartElection { .. }));
         assert!(!es.has_pending(), "pending consumed once fired");
+    }
+
+    #[test]
+    fn a_deferred_election_is_dropped_once_it_is_silent() {
+        let mut es = ElectionState::new();
+        let _ = es.trigger("src", "me", 100, 0);
+        let _ = es.resolve("me");
+        let _ = es.trigger("src", "me", 100, 1);
+        assert!(es.has_pending());
+        assert!(matches!(es.poll_pending(true, false), ElectionAction::None));
+        assert!(!es.has_pending() && !es.is_active());
     }
 
     #[test]

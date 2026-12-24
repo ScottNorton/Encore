@@ -18,7 +18,7 @@ use std::time::Duration;
 const BRIEF: Duration = Duration::from_millis(400);
 /// A phone's notification sound is over by then. Longer means music. The sound itself is short, but
 /// Android keeps the stream open for about three seconds after it.
-const CHIME: Duration = Duration::from_secs(5);
+pub const CHIME: Duration = Duration::from_secs(5);
 /// A phone that moves its own music from Bluetooth to Spotify Connect ends the Bluetooth stream
 /// by then. Asking it to pause any sooner would stop the music that was just started.
 const HAND_OVER: Duration = Duration::from_secs(5);

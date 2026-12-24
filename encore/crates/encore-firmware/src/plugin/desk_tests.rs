@@ -227,9 +227,11 @@ fn only_news_is_sent() {
     stream.show.playing(a_jump);
     assert_eq!(room.news().len(), 1);
     // The group only wants to know whether something plays.
+    room.desk.look(false, Duration::ZERO);
     let told: Vec<_> = std::iter::from_fn(|| room.group.try_recv().ok()).collect();
     assert!(matches!(&told[..], [GroupCmd::LocalAudioStarted { source }] if source == "stream"));
     stream.show.playing(paused("Song"));
+    room.desk.look(false, Duration::ZERO);
     assert!(matches!(
         room.group.try_recv(),
         Ok(GroupCmd::LocalAudioStopped { .. })
@@ -431,6 +433,7 @@ fn a_follower_leaves_the_music_to_its_leader() {
     let mut room = Room::new("group");
     let mut stream = room.desk.join(&STREAM, MixerSlot::new());
     stream.show.playing(plays("Tune"));
+    room.desk.look(false, Duration::ZERO);
     room.group.try_recv().unwrap();
     room.following.send(true).unwrap();
     room.desk.press();
@@ -544,11 +547,71 @@ fn a_service_with_its_own_speakers_stays_out_of_the_group() {
         .unwrap();
     for playing in [plays("Song"), paused("Song")] {
         multiroom.show.playing(playing);
+        room.desk.look(false, Duration::ZERO);
     }
     for expected in [true, false] {
         let told = room.group.try_recv();
         assert!(matches!(told, Ok(GroupCmd::PlaysAlone(on)) if on == expected));
     }
+}
+
+/// What the group was told since the last time: what starts, and what stops.
+fn told(room: &mut Room) -> Vec<(String, bool)> {
+    std::iter::from_fn(|| room.group.try_recv().ok())
+        .filter_map(|told| match told {
+            GroupCmd::LocalAudioStarted { source } => Some((source, true)),
+            GroupCmd::LocalAudioStopped { source } => Some((source, false)),
+            GroupCmd::PlaysAlone(on) => Some(("alone".into(), on)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_phone_that_had_to_make_way_no_longer_leads_the_group() {
+    let mut room = Room::new("group-way");
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    let multiroom = room.desk.join(&MULTIROOM, MixerSlot::new());
+    room.change("multiroom", Change::POWER, Value::Switch(true))
+        .unwrap();
+    let look = |room: &mut Room, ms| {
+        room.desk.look(false, Duration::from_millis(ms));
+        told(room)
+    };
+    phone.show.playing(plays("Song"));
+    look(&mut room, 0);
+    look(&mut room, 5_000);
+    // It takes a while to stop, or never does.
+    multiroom.show.playing(plays("Tune"));
+    let expected = [("phone".into(), false), ("alone".into(), true)];
+    assert_eq!(look(&mut room, 5_100), expected);
+    multiroom.show.playing(paused("Tune"));
+    let expected = [("phone".into(), true), ("alone".into(), false)];
+    assert_eq!(look(&mut room, 5_200), expected, "it is heard again");
+}
+
+#[test]
+fn a_notification_does_not_stop_the_music_in_other_rooms() {
+    let mut room = Room::new("group-ding");
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    let look = |room: &mut Room, ms| {
+        room.desk.look(false, Duration::from_millis(ms));
+        told(room)
+    };
+    room.following.send(true).unwrap();
+    phone.show.playing(plays("Ding"));
+    assert_eq!(look(&mut room, 0), []);
+    assert_eq!(look(&mut room, 4_500), []);
+    phone.show.playing(paused("Ding"));
+    assert_eq!(look(&mut room, 4_600), []);
+    phone.show.playing(plays("Song"));
+    assert_eq!(look(&mut room, 5_000), []);
+    let starts = [("phone".into(), true)];
+    assert_eq!(look(&mut room, 10_000), starts);
+    // From now on, this speaker leads, and nothing changes.
+    room.following.send(false).unwrap();
+    assert_eq!(look(&mut room, 10_100), []);
+    assert_eq!(look(&mut room, 16_000), []);
 }
 
 #[test]

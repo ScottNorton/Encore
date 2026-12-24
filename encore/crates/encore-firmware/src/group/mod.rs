@@ -1573,6 +1573,12 @@ impl Subsystem for GroupSubsystem {
 
                 // ── Election timeout check ──
                 _ = election_check_interval.tick() => {
+                    // The sound may have ended before this speaker won the election.
+                    if role == GroupRole::Leader && active_sources.is_empty() && release_leadership_at.is_none() {
+                        let grace = if plays_alone { Duration::ZERO } else { LEADERSHIP_RELEASE_GRACE };
+                        release_leadership_at = Some(Instant::now() + grace);
+                    }
+
                     // Debounced leadership release: if the grace has elapsed and
                     // audio is still stopped while we are leader, release now.
                     if let Some(deadline) = release_leadership_at {
@@ -1594,7 +1600,7 @@ impl Subsystem for GroupSubsystem {
                     // A trigger suppressed during cooldown/active election is not
                     // dropped: fire it now that the cooldown has elapsed.
                     if election_state.has_pending() {
-                        let pending = election_state.poll_pending(election_state.cooldown_elapsed());
+                        let pending = election_state.poll_pending(election_state.cooldown_elapsed(), !active_sources.is_empty());
                         if matches!(pending, ElectionAction::StartElection { .. }) {
                             let avg_rtt = Self::compute_avg_rtt(&peers);
                             let our_score = election::election_score(avg_rtt, uptime_start.elapsed().as_secs(), &self.peer_id, !active_sources.is_empty());

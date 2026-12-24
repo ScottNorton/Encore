@@ -5,7 +5,7 @@
 
 use super::card::Card;
 use super::settings::SettingsFile;
-use super::turns::{Manners, Step, Turns};
+use super::turns::{Manners, Step, Turns, CHIME};
 use super::{lock, Cover, Plug, Show, Volume};
 use crate::audio::mixer::MixerSlot;
 use crate::group::GroupCmd;
@@ -91,6 +91,10 @@ struct Seat {
     playing: Playing,
     /// When `playing` was reported.
     since: Instant,
+    /// Since when it has played without a break, by the clock of [`Desk::look`].
+    plays_since: Option<Duration>,
+    /// Whether the group counts it among what plays here.
+    in_group: bool,
     /// The picture that it holds itself, and how many there have been.
     cover: Option<Arc<Cover>>,
     covers: u32,
@@ -222,6 +226,8 @@ impl Desk {
             runs: is_on,
             playing: if is_on { card.starting() } else { card.off() },
             since: Instant::now(),
+            plays_since: None,
+            in_group: false,
             cover: None,
             covers: 0,
         });
@@ -295,21 +301,40 @@ impl Desk {
         if expected.position_ms.abs_diff(playing.position_ms) < DRIFT_MS {
             expected.position_ms = playing.position_ms;
         }
-        let (is_news, was_playing) = (expected != playing, seat.playing.is_playing);
+        let is_news = expected != playing;
         seat.playing = playing;
         seat.since = Instant::now();
         if is_news {
             self.tell(&seat.message());
         }
-        if was_playing != seat.playing.is_playing {
+    }
+
+    /// Tells the group what plays here. Whoever had to make way doesn't, even if it takes a while
+    /// to stop.
+    fn tell_group(&self, now: &mut Now, following: bool, at: Duration) {
+        let Now { seats, turns, .. } = now;
+        for (i, seat) in seats.iter_mut().enumerate() {
+            seat.plays_since = (seat.playing.is_playing).then(|| seat.plays_since.unwrap_or(at));
+            // Whatever starts here ends what another speaker plays for the group. A phone's
+            // notification isn't worth that.
+            let wait = following && seat.card.manners == Manners::Phone;
+            let wait = if wait { CHIME } else { Duration::ZERO };
+            let plays = seat.plays_since.is_some_and(|since| at >= since + wait);
+            let plays = plays && !turns.is_leaving(i);
+            if plays == seat.in_group {
+                continue;
+            }
             let source = seat.card.id.to_string();
-            let _ = self
+            let sent = self
                 .group
-                .try_send(match (seat.card.shared_in_group, was_playing) {
-                    (true, false) => GroupCmd::LocalAudioStarted { source },
-                    (true, true) => GroupCmd::LocalAudioStopped { source },
-                    (false, _) => GroupCmd::PlaysAlone(!was_playing),
+                .try_send(match (seat.card.shared_in_group, plays) {
+                    (true, true) => GroupCmd::LocalAudioStarted { source },
+                    (true, false) => GroupCmd::LocalAudioStopped { source },
+                    (false, _) => GroupCmd::PlaysAlone(plays),
                 });
+            if sent.is_ok() {
+                seat.in_group = plays; // or it is told again the next time
+            }
         }
     }
 
@@ -507,6 +532,7 @@ impl Desk {
                 Step::Silence(i, on) => now.seats[i].sound.set_paused(on),
             }
         }
+        self.tell_group(&mut now, following, at);
         self.check_front(&mut now);
     }
 }

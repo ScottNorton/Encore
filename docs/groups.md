@@ -43,6 +43,9 @@ When a speaker starts producing audio (Spotify, Bluetooth, etc.) and has at
 least one connected peer, it triggers a leader election. Elections also
 happen when the current leader disconnects or times out.
 
+[Music Assistant](sendspin.md) is the exception. It keeps its speakers together
+by itself, so what it plays on one of them isn't passed on to the group.
+
 Each speaker computes an election score based on:
 
 1. **Playing audio**: a speaker that is playing something always beats one that

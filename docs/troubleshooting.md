@@ -160,6 +160,11 @@ wpa_cli -i wlan0 scan && sleep 3 && wpa_cli -i wlan0 scan_results
 The Stage in the dashboard says how far Spotify is, and what to do if something is wrong.
 [Spotify](spotify.md#when-it-doesnt-work) explains each message.
 
+### The speaker doesn't show up in Music Assistant
+
+It is off at first. Switch it on under **Settings > Services**. The Stage then says what is missing,
+and [Music Assistant](sendspin.md#when-it-doesnt-work) explains it.
+
 ### Web dashboard not loading
 
 1. Check Encore log: `cat /lsync/encore/encore.log`

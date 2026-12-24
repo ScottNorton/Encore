@@ -46,6 +46,7 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `watchdog.rs` | SoC `/dev/watchdog` (10s pet) — MCU has no watchdog | yes |
 | `plugin/` | The socket every music service plugs into: whose turn it is, orders, what the dashboard shows ([details](plugins.md)) | yes |
 | `spotify/` | Plugin: downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
+| `sendspin/` | Plugin: lets Music Assistant play here, in time with other speakers ([details](sendspin.md)) | no |
 | `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ). Uses the same socket | no |
 | `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
@@ -137,6 +138,7 @@ rejected, and CORS is limited to that same allowlist.
 | `/api/setup` | GET | Check setup mode status |
 | `/api/setup/complete` | POST | Finalize first-boot setup |
 | `/api/services/{id}` | POST | Change a setting of a service, or switch it on or off. See [plugins.md](plugins.md) |
+| `/api/services/{id}/cover` | GET | The cover of what a service plays, if the service got the picture itself |
 | `/api/spotify` | POST, DELETE | Set Spotify up with a key, or remove it. See [spotify.md](spotify.md) |
 | `/ca.crt` | GET | Download TLS CA certificate |
 | `/ws` | GET | WebSocket upgrade for real-time telemetry |
@@ -218,7 +220,7 @@ For cross-subnet discovery (where mDNS doesn't reach), static bootstrap peers ca
 
 ### Leader Election
 
-When audio starts playing on a speaker, it triggers a leader election. A speaker that is playing something always beats one that isn't. Between speakers that are both playing, the one with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Every music service triggers elections. The assistant's voice does not.
+When audio starts playing on a speaker, it triggers a leader election. A speaker that is playing something always beats one that isn't. Between speakers that are both playing, the one with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Every music service triggers elections, except for Music Assistant, which keeps its speakers together by itself. The assistant's voice does not.
 
 ### Audio Streaming
 

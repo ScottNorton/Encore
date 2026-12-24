@@ -61,6 +61,12 @@ bands = []
 enabled = true
 loudness = "auto"
 
+[sendspin]
+enabled = false
+port = 8928
+unpaired_access = false
+output_delay_ms = 0
+
 [bluetooth]
 enabled = true
 mesh_enabled = false
@@ -250,6 +256,22 @@ Spotify Connect through Spotify's own player. See [Spotify](spotify.md) for how 
 Switching it on or off takes effect at once, a different loudness once the music has stopped. The key isn't in this file:
 the dashboard hands it over, and it is kept with the login in `/lsync/encore/spotify/`. Settings
 of earlier versions, such as `bitrate`, are ignored. Quality is set in the Spotify app.
+
+---
+
+### `[sendspin]`
+
+The player for Music Assistant. See [Music Assistant](sendspin.md) for how to set it up.
+
+| Field             | Type   | Default | Description |
+|-------------------|--------|---------|-------------|
+| `enabled`         | bool   | `false` | Announce the speaker to Music Assistant and let it play here. |
+| `port`            | u16    | `8928`  | Where Music Assistant connects to. |
+| `unpaired_access` | bool   | `false` | Allow it without pairing. Nothing plays without this, because pairing isn't there yet. |
+| `output_delay_ms` | u32    | `0`     | How much earlier to play than asked for, up to `5000`. The dashboard and Music Assistant change it, too. |
+| `last_server`     | string | none    | Which server has played here last. Encore sets it by itself. |
+
+Everything takes effect at once, a different port or name of the speaker once the music has stopped.
 
 ---
 

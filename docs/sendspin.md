@@ -1,119 +1,112 @@
-# Music Assistant (Sendspin)
+# Music Assistant
 
-Encore implements a native [Sendspin](https://www.sendspin-audio.com/) RC1 audio player
-for [Music Assistant](https://www.music-assistant.io/) (Music Assistant 2.10+ and newer).
-Once enabled, your Invoke is discovered automatically on the LAN and accepts
-server-initiated encrypted WebSocket connections for synchronized multi-room audio.
+The Invoke shows up in [Music Assistant](https://www.music-assistant.io/) by itself and plays in
+time with your other speakers there. It speaks [Sendspin](https://www.sendspin-audio.com/), the
+protocol that Music Assistant uses for its own speakers.
 
-## How It Works
+## Setting it up
 
-- **Discovery:** Advertises `_sendspin._tcp.local.` via mDNS with TXT records
-  `path=/sendspin` and `name=<device name>` (default TCP port `8928`).
-- **Transport & Encryption:** Server-initiated incoming WebSocket listener at
-  `ws://<device-ip>:8928/sendspin` (no outbound server URL connections). Connections use
-  Sendspin RC1 end-to-end `Noise_KKpsk2_25519_ChaChaPoly_SHA256` encryption with a
-  persistent Curve25519 device identity stored at `/lsync/encore/sendspin_key` (`0600`
-  permissions). WebSocket upgrades carrying a browser `Origin` header are rejected
-  (`403 Forbidden`), and WebSocket frames/messages are capped at 64 KiB.
-- **Opt-In & Guest Access:** Both `enabled` and `unpaired_access` default to `false`.
-  When `unpaired_access = true`, Music Assistant servers on your LAN can connect using
-  the Sendspin Sentinel PSK without manual pairing. Turning `unpaired_access` off
-  immediately disconnects active unpaired guest sessions.
-- **Audio & Clock Sync:** Supports uncompressed PCM only (`48 kHz` and `44.1 kHz`,
-  `16-bit` and `24-bit`, stereo and mono), validated strictly against the advertised
-  format list and synchronized to the server clock with a 2D Kalman filter and smooth
-  adaptive resampling (ASRC) for drift correction.
-- **Roles:** Advertises `player@v1`, `controller@v1`, `metadata@v1`, and `artwork@v1`.
-  Album artwork is received exclusively inside the encrypted `artwork@v1` binary channel
-  (up to 512×512 JPEG/PNG, magic-byte validated, served in-memory at
-  `/api/sendspin/artwork` with `X-Content-Type-Options: nosniff`). Encore does not fetch
-  external `artwork_url` links.
+You need Music Assistant 2.10 or newer, on the same network as the speaker.
 
-## Setup
+1. Open the dashboard, go to **Settings**, **Services**, and switch on **Music Assistant**.
+2. Switch on **Allow it without pairing**. The next section says why.
+3. Open Music Assistant. The speaker is there under its name. Choose it and play something.
 
-Sendspin is **off by default**. To enable it for an unpaired Music Assistant server on
-your LAN:
+## Pairing isn't there yet
 
-1. Open **Settings › Integrations** (or **Settings › System › Advanced**) and enable
-   both **Enabled** and **Allow Unpaired Access**, then click **Save** (or set both in
-   `/lsync/encore/config.toml`).
-2. Ensure your Invoke is on the same WiFi network/VLAN as your Music Assistant server.
-3. Open Music Assistant — the Invoke appears automatically as a Sendspin player under
-   its configured device name.
-4. Select the Invoke in Music Assistant and start playing.
+Everything between Music Assistant and the speaker is encrypted, so nobody can listen in. But the
+speaker can't be paired yet, and without that neither side can be sure who the other one is. That is
+why it plays for nobody unless you allow it. While you do, any device on your home network can play
+on this speaker, much like anyone there can already open its dashboard.
 
-## Web Dashboard
+Music Assistant may offer to pair the speaker. Choose to connect it unpaired instead.
 
-Sendspin is integrated across the Encore web dashboard:
+## Good to know
 
-- **Stage (Source Tuner & Now-Playing Card):**
-  - **Sendspin** appears on the Stage Source Tuner alongside Spotify, Bluetooth, and Voice.
-    Active Music Assistant playback automatically focuses the Sendspin card and glides the
-    tuner needle; when idle, Stage stays on Spotify unless you tap **Sendspin** on the
-    Source Tuner (or Spotify is disabled).
-  - Displays encrypted in-band album artwork (`artwork@v1`), track title, artist, album,
-    live progress/seek bar, full transport controls (shuffle, previous, play/pause, next,
-    repeat), volume slider, independent mute toggle, active PCM format badge, and clock
-    sync status.
-  - Includes a collapsible **Sendspin settings** drawer for live **Output sync delay**
-    adjustment. Applying a sync delay keeps the dashboard's in-memory config in sync so
-    subsequent saves do not overwrite it.
-- **Mini Now-Playing Bar:** Displays the active Music Assistant track and play/pause
-  control from any dashboard tab.
-- **Settings › Integrations & Settings › System › Advanced:**
-  - Toggle Sendspin on/off, toggle **Allow Unpaired Access**, change the **Listen Port**,
-    or set **Output Sync Delay (ms)**.
-  - Changes apply live without rebooting — disabling Sendspin closes active sessions,
-    stops the listener, and withdraws the `_sendspin._tcp` mDNS advertisement immediately.
-    Disabling **Allow Unpaired Access** immediately disconnects active unpaired guest
-    sessions.
+- **It gives way.** When something else starts to play on this speaker, it leaves its group in Music
+  Assistant, and the other speakers there play on. The other way around, music from Music Assistant
+  stops whatever plays here.
+- **The volume is shared.** The ring, the dashboard and Music Assistant all move the same one. If
+  the speaker is muted in Music Assistant, turning the ring ends that.
+- **Groups are up to Music Assistant.** It keeps speakers together itself, so what it plays isn't
+  passed on to an [Encore group](groups.md). While this speaker follows another one in such a group,
+  Music Assistant shows it as not available.
+- **One server at a time.** If you have two, the one that plays last gets the speaker.
+- **The assistant can be heard.** The music gets quieter while it speaks.
+- **Sync delay** is for a speaker that is behind the others, for example because of an amplifier. It
+  makes this one play earlier. You can also set it in Music Assistant.
+- **The sound isn't compressed**, which takes 2.3 Mbit/s: 48 kHz with 24 bit if there is a choice.
 
-## Hardware & Subsystem Behavior
+## When it doesn't work
 
-- **Volume & Mute:** Volume syncs bidirectionally between Music Assistant, the Invoke's
-  physical volume ring, and the web dashboard. Sendspin mute is tracked independently of
-  the volume level per the RC1 specification.
-- **Top Touch Surface:** Short-tapping the top touch surface routes play/pause
-  exclusively to whichever source is active (or last played when idle), never sending
-  to both Sendspin and Spotify at once.
-- **Voice Ducking:** Sendspin uses its own lock-free mixer slot and automatically ducks
-  when Wyoming voice TTS plays.
-- **Multi-Speaker Groups:** Music Assistant synchronizes multiple Sendspin players
-  natively, so Sendspin playback does not trigger Encore's local group leader election.
-  If the speaker is acting as a follower in an Encore local group, Sendspin reports
-  `available: false` until follower mode ends.
+| The Stage says | What it means |
+|----------------|---------------|
+| One more step | **Allow it without pairing** is off. |
+| Waiting for Music Assistant | The speaker is there for everyone to see, but no server has come. |
+| Connected to ... | Everything is ready. Choose the speaker there and play something. |
+| Music Assistant has stopped | Maybe something else uses its port. The log says what is wrong. |
 
-## Configuration
+If Music Assistant doesn't find the speaker, check that both are on the same network, and that the
+router passes on what devices announce there (*multicast* or *mDNS*). If Music Assistant runs in a
+container, it needs the network of its host.
 
-See [`[sendspin]`](config-reference.md#sendspin) in `/lsync/encore/config.toml`:
+If the speaker is out of step with others, change **Sync delay** until the echo is gone. Speakers
+that Music Assistant reaches in another way than Sendspin can't be in time with this one.
 
-```toml
-[sendspin]
-enabled = false
-port = 8928
-unpaired_access = false
-output_delay_ms = 0
+The log is on the Logs page, or in `/lsync/encore/encore.log`. Everything about this begins with
+`Sendspin:`. It never contains what you play.
+
+## How it works
+
+```
+Music Assistant ──► WebSocket ──► encrypted messages ──► session ──► player ──► mixer
+      ▲             port 8928     (link.rs, noise.rs)       │        (in time)
+      │ finds the speaker                                   └──► dashboard, ring, Home Assistant
+      └── mDNS, by Encore
 ```
 
-| Field             | Type | Default | Description |
-|-------------------|------|---------|-------------|
-| `enabled`         | bool | `false` | Enable the Sendspin listener and `_sendspin._tcp` mDNS service. |
-| `port`            | u16  | `8928`  | TCP port for the `/sendspin` WebSocket listener. |
-| `unpaired_access` | bool | `false` | Allow Music Assistant servers to connect without pairing (Sentinel PSK). |
-| `output_delay_ms` | u16  | `0`     | Output sync delay offset in milliseconds (`0–5000`), persisted when adjusted from Music Assistant or the dashboard. |
+To the rest of Encore, this is a [plugin](plugins.md) like any other service. The code is in
+`encore-firmware/src/sendspin/`, and the messages are those of the
+[Sendspin specification](https://github.com/Sendspin/spec), as of its first release candidate.
 
-## Troubleshooting
+### Who gets in
 
-- Check Sendspin logs on the speaker:
-  ```sh
-  grep -i sendspin /lsync/encore/encore.log | tail -n 50
-  ```
-- Confirm both **Enabled** and **Allow Unpaired Access** are turned on in
-  **Settings › Integrations** (or `[sendspin]` in `/lsync/encore/config.toml`) for
-  unpaired Music Assistant servers.
-- Confirm the `sendspin` subsystem shows `Running` in **Settings › System › Health**.
-- Ensure your Invoke and Music Assistant server are on the same LAN/VLAN so mDNS
-  (`_sendspin._tcp.local.`) discovery can reach the speaker.
-- If grouped speakers sound slightly out of phase with other brands of Sendspin players,
-  adjust **Output sync delay** in the Stage **Sendspin settings** drawer or in Music
-  Assistant's player settings.
+The speaker announces `_sendspin._tcp` on the network, and servers connect to it at
+`ws://<speaker>:8928/sendspin`. Anyone can do that, so a stranger gets very little:
+
+- Eight at a time may be on their way in or out, and no address gets more than three connections.
+  They have 10 seconds to introduce themselves, and messages of no more than 64 KiB.
+- Whoever sends too much has to wait, and whoever stops reading or answering is dropped.
+- A page in a browser is turned away, because browsers say which page a connection comes from.
+- Both sides agree on keys with Noise (`KKpsk2`, Curve25519, ChaCha20-Poly1305, SHA-256). The
+  speaker's own key is in `/lsync/encore/sendspin_key`. Servers know the speaker by it, and a
+  factory reset removes it.
+- After that, the server says what it wants, and gets in or hears why not. Among several, the one
+  that wants to play goes first.
+
+A server that is in can play sound, set the volume, the mute and the delay, and show a title and a
+cover. It can't do anything else, and none of it is trusted: every number has limits, only JPEG and
+PNG are accepted as covers, and titles are only ever shown as text. If someone presses pause here and
+the server plays on, the speaker is silent all the same, and leaves its group.
+
+Switching it off ends everything at once: the connections, the open port and the announcement.
+
+### In time
+
+Every piece of sound says when it is to be heard, by the clock of the server. So the speaker keeps
+asking for the time, eight times in a row every few seconds, and works out how far the clocks are
+apart and how they drift. The mixer notes when it comes for sound, so the player knows exactly when
+the next sample will leave the sound card, and puts each beginning in its place.
+
+After that, sound with 48 kHz is passed on as it is. But no two clocks run equally fast, so every now
+and then the speaker is off by half a millisecond. Then it plays up to 0.4 percent slower or faster
+for a moment, which nobody can hear. It only skips or waits where the server has left a gap, when
+nothing came for a while, or if it is off by more than 25 milliseconds.
+
+What can't be known here is how long an amplifier or the loudspeaker's own electronics take. That is
+what **Sync delay** is for.
+
+## Settings
+
+They are on the Services page, and in the section [`[sendspin]`](config-reference.md#sendspin) of
+the settings file, where you can also change the port.

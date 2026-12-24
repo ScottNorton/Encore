@@ -115,18 +115,28 @@ listed below.
 - **It offers no button that doesn't work** (`Can`).
 - **It checks everything that comes over the network**, and refuses what it doesn't understand. There
   is no login on the home network, so assume that anyone can send anything.
-- **It doesn't log what people listen to.**
+- **It doesn't log what people listen to**, and what others can write to the log has a limit
+  (`plugin/quota.rs`), because the log is on flash.
 - **It limits its memory.** The speaker has 512 MB for everything. Limit every buffer that someone
   else fills.
 - **It is silent while another speaker of the group leads** (`plug.following`).
 - **It can fail.** After an error or a panic it goes silent and is started again. If that happens three
   times, it waits until someone uses its switch. The other services don't notice.
 
-Spotify (`spotify/life.rs`) is the example to follow. Bluetooth is older than the socket: it has a card
-and a `Plug`, but runs by itself, so its switch only takes effect after a restart.
+Spotify (`spotify/life.rs`) is the example to follow for a service that has a program of its own, and
+Music Assistant (`sendspin/mod.rs`) for one that others connect to. Bluetooth is older than the
+socket: it has a card and a `Plug`, but runs by itself, so its switch only takes effect after a
+restart.
 
 Music services get no access to the microphones. A `Plug` has none, and a pull request that adds one
 to a music service won't be merged.
+
+## The sound
+
+`plug.sound` takes 48 kHz stereo, and the mixer comes for 256 frames every 5.3 ms. Keep a little more
+than that in it, call `set_active` for as long as you play, and `clear` it to be silent at once. If
+something has to be heard at a certain moment, `latency` says how long the next sample will take, to
+a fraction of a millisecond.
 
 ## Who may play
 

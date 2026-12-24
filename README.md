@@ -21,9 +21,9 @@ hardware underneath is still good: three drivers, a 7-microphone array, a SHARC 
 dual-core ARM SoC.
 
 Encore replaces the stock software with a single open-source Rust binary. It adds Spotify
-Connect, Bluetooth with aptX HD, multi-room playback, Home Assistant integration, optional
-WireGuard remote access, and a web dashboard served from the speaker itself. All of it runs
-on the speaker; there is no companion cloud service.
+Connect, Bluetooth with aptX HD, Music Assistant, multi-room playback, Home Assistant
+integration, optional WireGuard remote access, and a web dashboard served from the speaker
+itself. All of it runs on the speaker; there is no companion cloud service.
 
 > By flashing this firmware you accept the risks and terms described in [LEGAL.md](LEGAL.md),
 > which also covers trademarks, reverse engineering disclosures, and your rights as a device owner.
@@ -40,7 +40,7 @@ the device works and pick up where the current work stops.
 | Area | Status |
 |------|--------|
 | Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware |
-| Multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
+| Music Assistant, multi-speaker groups, WireGuard VPN, desktop/Android app | Implemented, lightly tested |
 | Home Assistant (MQTT) | Proof of concept: tested against a live Home Assistant instance with a single speaker. Group entities untested |
 | Wyoming voice satellite | Implemented, **not yet validated end-to-end against a live instance** |
 | Wake word detection | Framework only. The built-in detector is a stub that never triggers; it needs a real engine |
@@ -80,6 +80,12 @@ everything else. Nothing but your login is written to the flash, so it doesn't w
 
 Stream from any Bluetooth device. Encore supports aptX HD, aptX, and SBC. The Bluetooth stack
 talks to the kernel directly over raw HCI/L2CAP sockets, with no BlueZ daemon on the device.
+
+### Music Assistant
+
+The speaker shows up in [Music Assistant](https://www.music-assistant.io/) by itself and plays in
+time with other speakers there, over [Sendspin](https://www.sendspin-audio.com/). It is off until
+you switch it on. See [Music Assistant](docs/sendspin.md).
 
 ### Web Dashboard
 
@@ -191,6 +197,7 @@ on top of that while Spotify is set up.
 | Watchdog | SoC hardware watchdog, 10 s pet interval (the MCU has no watchdog of its own) | Yes |
 | Spotify | Spotify Connect through Spotify's own player, run from RAM in a sandbox | |
 | Bluetooth | A2DP sink: aptX HD, aptX, SBC over raw kernel sockets | |
+| Sendspin | Player for Music Assistant, in time with other speakers | |
 | Wyoming | Voice satellite (TCP port 10700), mic streaming | |
 | Home Assistant | MQTT bridge with auto-discovery | |
 | VPN | WireGuard tunnel via boringtun | |
@@ -200,7 +207,7 @@ on top of that while Spotify is set up.
 | Sense | Optional: reports to Home Assistant whether the room is quiet, active, or loud | |
 
 Subsystems marked auto-restart recover from crashes automatically. The audio mixer is
-lock-free (ring buffers, no mutexes on the real-time path) and mixes four sources with
+lock-free (ring buffers, no mutexes on the real-time path) and mixes all sources with
 automatic ducking during voice playback.
 
 ```
@@ -305,6 +312,7 @@ Guides for using and building Encore:
 | [USB Access](docs/usb-access.md) | Reach the speaker over USB at `10.55.55.1` (dashboard, SSH, recovery) |
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
 | [Spotify](docs/spotify.md) | Setup, what to do when it doesn't work, how it works |
+| [Music Assistant](docs/sendspin.md) | The same for Music Assistant |
 | [Home Assistant](docs/home-assistant.md) | MQTT setup, entities, example automations |
 | [Adding a service](docs/plugins.md) | How music services plug in, and how to add one |
 | [Groups](docs/groups.md) | Multi-speaker playback setup |
@@ -344,8 +352,8 @@ Thanks to everyone who has sent in fixes and features:
 
 - [SoyG](https://github.com/SoyG): Bluetooth sound over SBC, Wi-Fi at boot, and Home Assistant
   settings that survive a restart
-- [Coasterfreak212](https://github.com/Coasterfreak212): live Health and Logs pages, the version
-  check before an update, and the smooth volume ring
+- [Coasterfreak212](https://github.com/Coasterfreak212): the player for Music Assistant, live
+  Health and Logs pages, the version check before an update, and the smooth volume ring
 - [sp45m](https://github.com/sp45m): the firmware update page, and Wi-Fi at boot in images built
   on Linux
 - [Saied Tahaghoghi](https://github.com/saiedtahaghoghi): found and fixed the Home Assistant

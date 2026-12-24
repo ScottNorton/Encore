@@ -33,6 +33,7 @@ mod network;
 mod noise;
 mod plugin;
 mod press;
+#[cfg(target_os = "linux")]
 mod restart;
 mod sendspin;
 #[cfg(target_os = "linux")]
@@ -298,12 +299,12 @@ async fn main() -> anyhow::Result<()> {
         // can broadcast from the very first event.
         let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (spotify_setup_tx, spotify_setup_rx) = mpsc::channel(4);
-        let voice_key = voice::key::KeyStore::open(voice::key::FILE.into(), &press::PRESS);
+        let voice_access = voice::access::Access::open("/lsync/encore".as_ref(), &press::PRESS);
         let services = web::Services {
             desk: desk.clone(),
             settings: settings.clone(),
             spotify: spotify_setup_tx,
-            voice_key: voice_key.clone(),
+            voice_access: voice_access.clone(),
         };
         let mut web = web::WebSubsystem::new(None, services);
         web.set_ws_tx(ws_tx.clone());
@@ -623,7 +624,7 @@ async fn main() -> anyhow::Result<()> {
                 assistant: Arc::new(wyoming::Wyoming),
                 announce: announcer(&network_cmd_tx, wyoming::ANNOUNCED_AS, |_| vec![]),
             },
-            key: voice_key.follow(),
+            allowed: voice_access.follow(),
         };
         mgr.start(Box::new(
             voice_plug.runner(|plug| voice::Voice::new(plug, &settings, parts)),

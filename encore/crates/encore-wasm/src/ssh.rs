@@ -3,7 +3,7 @@
 //! The speaker only makes a change after a long press of its Bluetooth button. See `press.rs`.
 
 use crate::dom;
-use crate::press::{call, confirm_with_button, message_line, say, LIMIT};
+use crate::press::{call, confirm_with_button, message_line, say, Wish, LIMIT};
 use serde::Deserialize;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
@@ -118,8 +118,13 @@ fn password_form(container: &Element, host_key: HostKey, done: impl Fn() + 'stat
         let (input, line, buttons, done) =
             (input.clone(), line.clone(), buttons.clone(), done.clone());
         spawn_local(async move {
-            let body = serde_json::json!({ "password": input.value() });
-            confirm_with_button(API, "/password", body, &line, &buttons, |_| {
+            let wish = Wish {
+                api: API,
+                path: "/password",
+                body: serde_json::json!({ "password": input.value() }),
+                why: "to set this SSH password".into(),
+            };
+            confirm_with_button(wish, &line, &buttons, |_| {
                 let text = match host_key {
                     HostKey::Own => "Saved",
                     // The new host key only counts from then on.
@@ -143,17 +148,16 @@ fn remove_button(container: &Element, done: impl Fn() + 'static) {
     dom::on_click(&button, move || {
         let (line, buttons, done) = (line.clone(), buttons.clone(), done.clone());
         spawn_local(async move {
-            confirm_with_button(
-                API,
-                "/close",
-                serde_json::json!({}),
-                &line,
-                &buttons,
-                |_| {
-                    say(&line, "var(--green)", "Closed");
-                    done();
-                },
-            )
+            let wish = Wish {
+                api: API,
+                path: "/close",
+                body: serde_json::json!({}),
+                why: "to close SSH".into(),
+            };
+            confirm_with_button(wish, &line, &buttons, |_| {
+                say(&line, "var(--green)", "Closed");
+                done();
+            })
             .await;
         });
     });

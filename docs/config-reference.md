@@ -329,8 +329,8 @@ doesn't know the new one, so if you go back, set up voice there again.
 | `classic_ring` | bool   | `false` | Encore's own ring animations instead of Harman's. |
 
 Only one of the ports is open, and only while `enabled` is `true`. Wyoming needs a valid address in
-`allowed_ip`. ESPHome needs a key, which isn't in this file: you [make it in the
-dashboard](voice-assistant.md#setting-it-up). If there is something in `allowed_ip` that isn't a valid
+`allowed_ip`, and ESPHome needs a key. This file isn't enough for either: somebody has to [confirm the
+address, or a new key,](voice-assistant.md#setting-it-up) with the button on the speaker. If there is something in `allowed_ip` that isn't a valid
 address, the port stays closed as well. Changes in the
 dashboard take effect at once, edits to the file after a restart.
 

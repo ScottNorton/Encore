@@ -152,6 +152,7 @@ for networks with an unusual name.
 | `/api/voice/key` | POST | Ask for a new key for the voice assistant (made after a long press of the Bluetooth button) |
 | `/api/voice/key/progress` | POST | How that is going. The page that asked gets the key here, once |
 | `/api/voice/key/cancel` | POST | Stop waiting for the press |
+| `/api/voice/address` | POST | Ask to let an address use the voice assistant without a key (the same press confirms it). It has `/progress` and `/cancel`, too |
 | `/api/crashes` | GET | All crash reports |
 | `/api/crashes/{subsystem}` | GET | Last crash for a subsystem |
 | `/api/wifi/scan` | GET | Trigger WiFi scan |

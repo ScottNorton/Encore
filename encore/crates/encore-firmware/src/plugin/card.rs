@@ -6,6 +6,7 @@ use super::turns::Manners;
 use encore_common::config::{parse_client_ip, EncoreConfigFile as Config};
 use encore_common::service::{Change, Choice, Control, Playing, Press, Prompt};
 use encore_common::service::{Service, Setting, Value};
+use std::net::Ipv4Addr;
 
 pub struct Card {
     /// Short and fixed, such as "spotify". It is part of addresses and file names.
@@ -73,6 +74,11 @@ pub enum Kind {
     },
     /// A key that the speaker makes. It isn't in the settings file.
     Key { is_needed: fn(&Config) -> bool },
+    /// An address that somebody has to confirm at the speaker, if there is one. That isn't in the
+    /// settings file either.
+    Confirm {
+        address: fn(&Config) -> Option<Ipv4Addr>,
+    },
 }
 
 impl Card {
@@ -202,6 +208,9 @@ impl Field {
                 is_needed(config).then_some(())?;
                 Control::Key
             }
+            Kind::Confirm { address } => Control::Confirm {
+                address: address(config)?.to_string(),
+            },
         };
         Some(Setting {
             key: self.key.into(),
@@ -248,9 +257,12 @@ pub fn check(card: &Card) {
         assert_eq!(card.describe(&config).on, on);
     }
     for field in card.fields {
-        if let Kind::Key { .. } = field.kind {
-            // It isn't a setting, and nobody can bring one along.
-            for value in [Value::Choice("AAAA".into()), Value::Switch(true)] {
+        if let Kind::Key { .. } | Kind::Confirm { .. } = field.kind {
+            // It isn't a setting: that takes somebody at the speaker.
+            for value in ["AAAA", "192.168.1.10"].map(|v| Value::Choice(v.into())) {
+                assert!(!tried(&mut config, field.key, value));
+            }
+            for value in [Value::Switch(true), Value::Number(1)] {
                 assert!(!tried(&mut config, field.key, value));
             }
             continue;
@@ -322,7 +334,9 @@ pub fn check(card: &Card) {
                     );
                 }
             }
-            Control::Key | Control::Unknown => panic!("{} can't be changed", field.key),
+            Control::Key | Control::Confirm { .. } | Control::Unknown => {
+                panic!("{} can't be changed", field.key)
+            }
         }
     }
     let before = toml::to_string(&config).unwrap();

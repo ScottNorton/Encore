@@ -59,7 +59,7 @@ pub static CARD: Card = Card {
 | `manners` | How it shares the speaker. A `Player` pauses when it loses its turn, and only gets quieter while the assistant speaks. `NeverMixed` is a player whose music is never heard together with anything else, so it pauses for the assistant, too. A `Phone` also brings short sounds, such as notifications, and only longer ones take the turn. |
 | `never_spoken` | What someone says to the assistant doesn't reach it. |
 | `shared_in_group` | The other speakers of a [group](groups.md) play the same. `false` is for a service that brings speakers together itself. |
-| `fields` | Its settings: a switch, a choice from a list, a number, or the address of a device. A key is there, too, but only the voice assistant has one so far. |
+| `fields` | Its settings: a switch, a choice from a list, a number, or the address of a device. There are also a key, and an address that somebody has to confirm at the speaker, but only the voice assistant has those so far. |
 | `has_logo` | Its logo goes with everything it plays. The files are `branding/<id>-logo-white.svg`, `-logo-black`, `-icon-white` and `-icon-black`. |
 | `has_page` | A switch isn't enough, so the dashboard has a page for it. That is the only case in which you change the dashboard. |
 | `power.at_once` | The switch works without restarting the speaker. |

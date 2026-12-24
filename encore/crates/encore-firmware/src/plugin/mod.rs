@@ -19,9 +19,11 @@
 //! - [`desk`]: what all services are doing, and which one gets an order.
 //! - [`turns`]: who may play.
 //! - [`settings`]: the settings file, and everyone who has to know when it changes.
+//! - [`quota`]: how much others may write to the log.
 
 pub mod card;
 pub mod desk;
+pub mod quota;
 pub mod settings;
 pub mod turns;
 
@@ -106,6 +108,7 @@ impl Show {
 }
 
 /// A picture that a service has received itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cover {
     /// Its type, such as "image/png".
     pub kind: &'static str,

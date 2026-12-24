@@ -128,14 +128,12 @@ impl Firewall {
         }
 
         // If someone else was at work in the meantime, this isn't how it should be.
-        let expected = [
-            ("INPUT", accepts.unwrap_or(usize::MAX)),
-            ("OUTPUT", 3 + HOME.len()),
-            ("away", SERVICES.len() + 1),
-        ];
         self.rules = Rules::now().filter(|now| {
-            let is_there = |(chain, least): &(&str, usize)| now.of(&[chain]).0.len() > *least;
-            is_blocked && expected.iter().all(is_there)
+            let has = |chain, least| now.of(&[chain]).0.len() > least;
+            is_blocked
+                && accepts.is_some_and(|accepts| now.let_in(&accepts))
+                && has("OUTPUT", 3 + HOME.len())
+                && has("away", SERVICES.len() + 1)
         });
     }
 }
@@ -180,6 +178,14 @@ impl Rules {
         Rules(these.cloned().collect())
     }
 
+    /// Whether all of `accepts` are let in, and what comes from this speaker itself. That rule looks
+    /// like one for everything, so it can only be counted, together with the policy.
+    fn let_in(&self, accepts: &[&str]) -> bool {
+        let input = self.of(&["INPUT"]).0;
+        let is_in = |what: &&str| input.iter().any(|(_, rule)| rule.contains(*what));
+        accepts.iter().all(is_in) && input.len() >= accepts.len() + 2
+    }
+
     /// Those that `other` doesn't have. Rules can be there more than once.
     fn without(&self, other: &Rules) -> Rules {
         let mut others = other.0.clone();
@@ -195,11 +201,14 @@ impl Rules {
     }
 }
 
-/// Lets in what comes from home, and nothing else. Returns how many rules that takes, or `None` if
-/// one that matters couldn't be set.
-fn accept_home() -> Option<usize> {
-    // Start with safe defaults — INPUT=ACCEPT until all rules are in place
-    iptables_run(&["-P", "INPUT", "ACCEPT"]);
+/// Lets in what comes from home, and nothing else. Returns what `iptables` shows for each of these
+/// rules, or `None` if one that matters couldn't be set.
+fn accept_home() -> Option<Vec<&'static str>> {
+    // Start with safe defaults — INPUT=ACCEPT until all rules are in place. If not even that works,
+    // the rules that are there have to stay, or nobody might get in any more.
+    if !iptables_ok(&["-P", "INPUT", "ACCEPT"]) {
+        return None;
+    }
     iptables_run(&["-P", "FORWARD", "DROP"]);
     iptables_run(&["-P", "OUTPUT", "ACCEPT"]);
 
@@ -266,8 +275,17 @@ fn accept_home() -> Option<usize> {
         warn!("Firewall: critical ACCEPT rules failed, leaving INPUT=ACCEPT for safety");
     }
 
-    let others = [answers_ok, dhcp_ok, multicast_ok];
-    accepts_ok.then(|| 1 + HOME.len() + others.into_iter().filter(|ok| *ok).count())
+    let others = [
+        (answers_ok, "ESTABLISHED"),
+        (dhcp_ok, "dpts:67:68"),
+        (multicast_ok, "224.0.0.0/4"),
+    ];
+    let others = others.into_iter().filter(|(ok, _)| *ok);
+    accepts_ok.then(|| {
+        HOME.into_iter()
+            .chain(others.map(|(_, what)| what))
+            .collect()
+    })
 }
 
 fn clear_block() {
@@ -426,6 +444,23 @@ mod tests {
         let fewer = list.replace("ACCEPT     all  --  192.168.0.0/16       0.0.0.0/0\n", "");
         assert_eq!(missing(&fewer).len(), 1);
         assert_eq!(missing("").len(), 4);
+    }
+
+    #[test]
+    fn a_mix_of_rules_without_home_is_not_complete() {
+        let list = |sources: &[&str]| {
+            let head =
+                "Chain INPUT (policy DROP)\ntarget     prot opt source               destination\n";
+            let rule = |from: &&str| format!("ACCEPT     all  --  {from:<20} 0.0.0.0/0\n");
+            Rules::read(&(head.to_string() + &sources.iter().map(rule).collect::<String>()))
+        };
+        let [home, .., other] = HOME;
+        assert!(list(&["0.0.0.0/0", home, other]).let_in(&[home, other]));
+        assert!(!list(&["0.0.0.0/0", other, other]).let_in(&[home, other]));
+        assert!(
+            !list(&[home, other]).let_in(&[home, other]),
+            "nothing from here"
+        );
     }
 
     /// How a new connection ends, coming from port `from`, or from any.

@@ -26,6 +26,9 @@ const MAX_BATCH: usize = 50;
 /// Maximum entries kept in the persistent history ring buffer.
 const MAX_HISTORY: usize = 1000;
 
+/// Maximum length of a message in bytes. The history stays in memory.
+const MAX_LENGTH: usize = 2000;
+
 /// In-memory ring buffer of recent log entries for the REST API.
 static LOG_HISTORY: LazyLock<Mutex<VecDeque<LogEntry>>> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MAX_HISTORY)));
@@ -99,12 +102,14 @@ impl<S: Subscriber> Layer<S> for WsBroadcastLayer {
 
         let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
+        let mut message = visitor.message;
+        message.truncate(message.floor_char_boundary(MAX_LENGTH));
 
         let entry = LogEntry {
             timestamp_ms,
             level,
             target,
-            message: visitor.message,
+            message,
         };
 
         // Non-blocking: drop the entry if the channel is full

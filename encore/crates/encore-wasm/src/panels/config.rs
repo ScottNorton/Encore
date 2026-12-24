@@ -288,6 +288,7 @@ fn get_checkbox(id: &str) -> bool {
 
 fn save_config() {
     let config = EncoreConfig {
+        format: EncoreConfig::FORMAT,
         device_name: get_input_value("cfg-name"),
         master_volume: get_input_value("cfg-master-vol").parse().unwrap_or(70),
         spotify_volume: get_input_value("cfg-spotify-vol").parse().unwrap_or(70),

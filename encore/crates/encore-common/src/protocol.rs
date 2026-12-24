@@ -903,6 +903,9 @@ pub enum ClientMsg {
 /// Full config mirror for dashboard editor
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncoreConfig {
+    /// See [`EncoreConfig::FORMAT`]. Pages and apps from before it leave it out.
+    #[serde(default)]
+    pub format: u8,
     pub device_name: String,
     pub master_volume: u8,
     pub spotify_volume: u8,
@@ -963,9 +966,22 @@ impl Default for EncoreConfig {
 }
 
 impl EncoreConfig {
+    /// Goes up whenever a field is removed or a new one has no default. An app from before
+    /// that can't read the settings any more, and it doesn't say so.
+    pub const FORMAT: u8 = 1;
+
+    /// Whether these settings come from a page or app that could read the speaker's own.
+    ///
+    /// The others start from factory settings when somebody changes one of them. Saving that
+    /// would cost the owner everything else.
+    pub fn can_be_saved(&self) -> bool {
+        self.format == Self::FORMAT
+    }
+
     /// Convert from EncoreConfigFile to protocol EncoreConfig
     pub fn from_file(cfg: &EncoreConfigFile) -> Self {
         Self {
+            format: Self::FORMAT,
             device_name: cfg.device.name.clone(),
             master_volume: cfg.audio.master_volume,
             spotify_volume: cfg.audio.spotify_volume,
@@ -2509,6 +2525,21 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_an_older_app_are_not_saved() {
+        let ours = EncoreConfig::from_file(&EncoreConfigFile::default());
+        assert!(ours.can_be_saved());
+
+        // What an app from before the format sends, with a field that is gone by now. It has
+        // to stay readable, or nobody finds out why nothing was saved.
+        let mut json = serde_json::to_value(&ours).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("format");
+        fields.insert("spotify_bitrate".into(), "320".into());
+        let older: EncoreConfig = serde_json::from_value(json).unwrap();
+        assert!(!older.can_be_saved());
+    }
+
+    #[test]
     fn every_editable_field_survives_proto_file_proto_round_trip() {
         // EncoreConfig <-> EncoreConfigFile is 40+ fields hand-wired through both
         // from_file and to_file_merge. Forgetting either side silently drops a
@@ -2517,6 +2548,7 @@ mod tests {
         // identity: merging onto EncoreConfigFile::default() means any field that
         // either function fails to carry reverts to its default and mismatches.
         let proto = EncoreConfig {
+            format: EncoreConfig::FORMAT,
             device_name: "RoundTrip-Dev".into(),
             master_volume: 11,
             spotify_volume: 22,

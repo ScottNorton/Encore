@@ -944,6 +944,14 @@ async fn main() -> anyhow::Result<()> {
                                 let _ = tx.try_send(led::LedCmd::Animate(anim));
                             }
                         }
+                        // keep: see `can_be_saved`. An older app would reset the settings.
+                        ClientMsg::SaveConfig(config) if !config.can_be_saved() => {
+                            warn!(
+                                "ClientMsg: settings refused, the app or page is from another \
+                                 version. Nothing has changed."
+                            );
+                            broadcast_config(&ws_tx_route);
+                        }
                         ClientMsg::SaveConfig(config) => {
                             let vol_step = config.volume_ring_step;
                             let device_name = config.device_name.clone();

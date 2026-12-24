@@ -273,6 +273,7 @@ fn get_checkbox(id: &str) -> bool {
 
 fn save_config() {
     let config = EncoreConfig {
+        format: EncoreConfig::FORMAT,
         device_name: get_input_value("cfg-name"),
         tts_duck_percent: get_input_value("cfg-tts-duck").parse().unwrap_or(80),
         max_volume_reg: limit_to_save(

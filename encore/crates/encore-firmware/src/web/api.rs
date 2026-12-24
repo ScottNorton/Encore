@@ -52,7 +52,7 @@ pub async fn setup_complete_handler(
     );
 
     // The file may already have WiFi creds from SetWifi during setup.
-    let saved = state.services.settings.change(|cfg| {
+    let saved = state.services.settings.replace(|cfg| {
         cfg.device.name = device_name;
         cfg.network.ap_keep_alive = ap_keep_alive;
     });
@@ -109,6 +109,15 @@ fn keep_existing_secret(incoming: &mut Option<String>, existing: &Option<String>
     }
 }
 
+/// The config without its secrets. Only settings Encore knows are included: a table or
+/// key it doesn't expect, such as a misspelled password field, would get past the
+/// redaction.
+fn readable_config(path: &std::path::Path) -> anyhow::Result<toml::Value> {
+    let mut val = toml::Value::try_from(EncoreConfigFile::load(path)?)?;
+    redact_secrets(&mut val);
+    Ok(val)
+}
+
 /// GET /api/config — read config file, with secrets redacted.
 ///
 /// The API has no auth, so the WiFi/AP/MQTT passwords and VPN keys must never
@@ -117,22 +126,11 @@ fn keep_existing_secret(incoming: &mut Option<String>, existing: &Option<String>
 /// secret field comes back absent or blank.
 pub async fn config_handler() -> Json<Value> {
     debug!("API: /api/config");
-    match std::fs::read_to_string(CONFIG_PATH) {
-        Ok(content) => match toml::from_str::<toml::Value>(&content) {
-            Ok(mut val) => {
-                redact_secrets(&mut val);
-                Json(json!({ "config": val }))
-            }
-            Err(e) => {
-                // Don't echo the parse error: toml renders a snippet of the
-                // offending line, which could be a password line.
-                warn!("API: config parse error: {}", e);
-                Json(json!({ "error": "config parse error (see log)" }))
-            }
-        },
-        Err(_) => {
-            // No config file yet — return defaults
-            Json(json!({ "config": {} }))
+    match readable_config(std::path::Path::new(CONFIG_PATH)) {
+        Ok(val) => Json(json!({ "config": val })),
+        Err(e) => {
+            warn!("API: config can't be read: {}", e);
+            Json(json!({ "error": "config parse error (see log)" }))
         }
     }
 }
@@ -1153,7 +1151,9 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
 
 #[cfg(test)]
 mod tests {
-    use super::{cover_response, keep_existing_secret, redact_secrets, validate_arm_elf};
+    use super::{
+        cover_response, keep_existing_secret, readable_config, redact_secrets, validate_arm_elf,
+    };
     use crate::plugin::Cover;
 
     #[test]
@@ -1169,6 +1169,34 @@ mod tests {
         ] {
             assert_eq!(response.headers()[name], value);
         }
+    }
+
+    #[test]
+    fn readable_config_never_shows_a_password() {
+        let path = std::env::temp_dir().join("encore_test_readable_config.toml");
+        for (content, readable) in [
+            (
+                "[network]\nwifi_ssid = \"Home\"\nwifi_password = \"hunter2\"\n",
+                true,
+            ),
+            (
+                "[network]\nwifi_ssid = \"Home\"\nwifi_pasword = \"hunter2\"\n",
+                true,
+            ),
+            ("[netwrok]\nwifi_password = \"hunter2\"\n", true),
+            ("[[network]]\nwifi_password = \"hunter2\"\n", false),
+            ("[network]\nwifi_password = \"hunter2\n", false),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            let result = readable_config(&path);
+            assert_eq!(result.is_ok(), readable, "{content}");
+            assert!(!format!("{result:?}").contains("hunter2"), "{content}");
+            if let Ok(val) = result {
+                let ssid = val["network"].get("wifi_ssid").and_then(|v| v.as_str());
+                assert_eq!(ssid, content.contains("Home").then_some("Home"));
+            }
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

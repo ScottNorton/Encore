@@ -27,8 +27,13 @@ impl SettingsFile {
         })
     }
 
+    /// The settings, or the defaults if the file can't be read.
     pub fn read(&self) -> EncoreConfigFile {
-        EncoreConfigFile::load(&self.path).unwrap_or_default()
+        self.try_read().unwrap_or_default()
+    }
+
+    pub fn try_read(&self) -> Result<EncoreConfigFile> {
+        EncoreConfigFile::load(&self.path)
     }
 
     /// Changes something, saves it, and tells everyone.
@@ -44,7 +49,7 @@ impl SettingsFile {
     }
 
     /// The same for what has to be saved in any case. If the old settings can't be read, this
-    /// starts over with the defaults.
+    /// starts over with the defaults, and the old file is kept under another name.
     pub fn replace(&self, how: impl FnOnce(&mut EncoreConfigFile)) -> Result<()> {
         self.save(|old| {
             let mut config = old.unwrap_or_default();
@@ -59,7 +64,7 @@ impl SettingsFile {
     ) -> Result<()> {
         let erased = lock(&self.changing);
         ensure!(!*erased, "the settings have been erased");
-        let config = make(EncoreConfigFile::load(&self.path))?;
+        let config = make(self.try_read())?;
         config.save(&self.path)?;
         for tell in lock(&self.listeners).iter() {
             tell(&config);
@@ -67,12 +72,20 @@ impl SettingsFile {
         Ok(())
     }
 
-    /// Removes the file, with everything in it. From then on nothing is saved until the speaker has
-    /// restarted, because it only asks its next owner for everything if there is no file.
+    /// Removes the file, with everything in it, and damaged ones that were kept. From then on
+    /// nothing is saved until the speaker has restarted, because it only asks its next owner for
+    /// everything if there is no file.
     pub fn erase(&self) {
         let mut erased = lock(&self.changing);
         *erased = true;
+        self.remove();
+    }
+
+    fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
+        for copy in EncoreConfigFile::damaged_copies(&self.path) {
+            let _ = std::fs::remove_file(copy);
+        }
     }
 
     /// Calls `tell` whenever the settings are saved, whether they are different or not.
@@ -111,15 +124,15 @@ pub mod tests {
     impl Scratch {
         pub fn new(name: &str) -> Scratch {
             let name = format!("encore-settings-{name}-{}.toml", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            let _ = std::fs::remove_file(&path);
-            Scratch(SettingsFile::at(path))
+            let file = SettingsFile::at(std::env::temp_dir().join(name));
+            file.remove();
+            Scratch(file)
         }
     }
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0.path);
+            self.0.remove();
         }
     }
 
@@ -154,6 +167,12 @@ pub mod tests {
             .replace(|c| c.device.name = "Kitchen".into())
             .unwrap();
         assert_eq!(file.0.read().device.name, "Kitchen");
+        // Nothing in it is lost, until everything has to go.
+        let [kept, ..] = EncoreConfigFile::damaged_copies(&file.0.path);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), damaged);
+        file.0.erase();
+        assert_eq!(file.0.read().device.name, "Encore");
+        assert!(!kept.exists());
     }
 
     #[test]

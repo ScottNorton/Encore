@@ -3,7 +3,7 @@
 use super::*;
 use crate::subsystem::SubsystemHealth;
 use encore_common::protocol::{
-    BtTrack, GroupStatus, LogEntry, NetworkState, ServerMsg, SourceId, SpotifyStatus, TrackInfo,
+    BtTrack, GroupStatus, LogEntry, NetworkState, ServerMsg, SourceId, TrackInfo,
 };
 use rumqttc::mqttbytes::v4::{read, ConnAck, ConnectReturnCode, Packet, PubAck, Publish};
 use rumqttc::mqttbytes::Error as MqttError;
@@ -305,17 +305,22 @@ async fn song_details_never_reach_the_broker() {
     };
     room.say_volume(10);
     room.say(group(20));
-    room.say(ServerMsg::SpotifyStatus(SpotifyStatus {
-        is_playing: true,
-        shuffle: false,
-        repeat_context: false,
-        repeat_track: false,
-        volume: 77,
-        position_ms: 0,
-        duration_ms: 1000,
-        track: Some(track.clone()),
-        connected_user: Some("SONG listener".into()),
-    }));
+    // From JSON, so that this fits with and without Spotify's own player (#43), which changes
+    // the fields of this message.
+    let status = json!({
+        "is_playing": true,
+        "shuffle": false,
+        "repeat_context": false,
+        "repeat_track": false,
+        "volume": 77,
+        "position_ms": 0,
+        "duration_ms": 1000,
+        "track": track,
+        "connected_user": "SONG listener",
+    });
+    room.say(ServerMsg::SpotifyStatus(
+        serde_json::from_value(status).unwrap(),
+    ));
     room.say(ServerMsg::TrackChanged(track));
     room.say(ServerMsg::BluetoothTrack(BtTrack {
         title: "SONG".into(),

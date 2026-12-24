@@ -955,6 +955,8 @@ impl EncoreConfig {
                     .mqtt_password
                     .clone()
                     .or_else(|| existing.homeassistant.mqtt_password.clone()),
+                // Config-file-only: no dashboard field, so keep it.
+                speaker_id: existing.homeassistant.speaker_id.clone(),
             },
             wyoming: WyomingConfig {
                 enabled: self.wyoming_enabled,
@@ -1707,6 +1709,7 @@ mod tests {
                 mqtt_port: Some(1883),
                 mqtt_user: Some("user".into()),
                 mqtt_password: Some("pass".into()),
+                speaker_id: None,
             },
             wyoming: crate::config::WyomingConfig {
                 enabled: true,
@@ -2301,6 +2304,10 @@ mod tests {
                 overrides: [("audio".to_string(), "trace".to_string())].into(),
                 ..Default::default()
             },
+            homeassistant: HomeAssistantConfig {
+                speaker_id: Some("kitchen".into()),
+                ..Default::default()
+            },
             ..Default::default()
         };
         // The dashboard config does not touch these fields.
@@ -2319,6 +2326,8 @@ mod tests {
         // Group peer_id and party_mode are preserved from existing.
         assert_eq!(merged.group.peer_id.as_deref(), Some("uuid-abc-123"));
         assert!(merged.group.party_mode);
+        // Losing the speaker ID would rename every entity in Home Assistant.
+        assert_eq!(merged.homeassistant.speaker_id.as_deref(), Some("kitchen"));
         // Debug overrides are preserved from existing.
         assert_eq!(
             merged.debug.overrides.get("audio").map(|s| s.as_str()),

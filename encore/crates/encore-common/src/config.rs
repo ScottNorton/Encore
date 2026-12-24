@@ -347,6 +347,9 @@ pub struct HomeAssistantConfig {
     pub mqtt_port: Option<u16>,
     pub mqtt_user: Option<String>,
     pub mqtt_password: Option<String>,
+    /// Gives this speaker its own MQTT topics and entity IDs, so that several can share a
+    /// broker. Unset keeps the names every speaker has used so far.
+    pub speaker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -752,6 +755,7 @@ mqtt_port = 1883
                 mqtt_port: Some(1883),
                 mqtt_user: Some("user".into()),
                 mqtt_password: Some("pass".into()),
+                speaker_id: Some("kitchen".into()),
             },
             wyoming: WyomingConfig {
                 enabled: true,

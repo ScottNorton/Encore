@@ -305,8 +305,7 @@ echo "USB boot:  build/firmware/83_IMAGE ($IMGSIZE bytes)"
 echo "  Flash:   tftp2nand -d $IMGSIZE 0x7000000"
 echo ''
 echo "Web UI:    build/firmware/rootfs.squashfs ($SQFSSIZE bytes)"
-echo "  Upload via web dashboard Update tab, or:"
-echo "  scp build/firmware/rootfs.squashfs root@encore.local:/run/"
-echo "  ssh root@encore.local flash_image rootfs /run/rootfs.squashfs"
+echo "  Upload it in the dashboard under Settings > System > Firmware update."
+echo "  For SSH, see \"OTA Updates\" in docs/flashing.md (scp doesn't work on the speaker)."
 echo ''
 echo 'ALL CHECKS PASSED'

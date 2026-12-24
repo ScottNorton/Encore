@@ -34,7 +34,7 @@ packaging the rootfs.
 | `make app-icons` | Any (Rust, Tauri) | — | `encore/crates/encore-app/icons/` | Generate platform icons from branding source |
 | `make lint-app` | Any (Rust, Tauri) | — | — | Clippy on the desktop app, warnings denied (`make lint` skips it because Tauri needs system packages). Needs `build/app-dist/`, so run `make app-dist` first |
 
-`make app` stops WebView2 in every running program and clears the app's WebView2 cache (`%LOCALAPPDATA%/com.encore.speaker/`) before
+`make app` stops the Encore app's own WebView2 processes and clears its WebView2 cache (`%LOCALAPPDATA%/com.encore.speaker/`) before
 building to prevent stale frontend content.
 
 ### Kernel & Kexec

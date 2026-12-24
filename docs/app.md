@@ -63,8 +63,7 @@ make app-dev       # Dev mode with hot reload
 ```
 
 Build output goes to `build/desktop/` (MSI and NSIS installer on Windows, DMG on macOS,
-deb/AppImage on Linux). On Windows, `make app` first stops WebView2 in every running program,
-so save your work before you start it.
+deb/AppImage on Linux).
 
 ### Android
 

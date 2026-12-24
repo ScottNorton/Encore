@@ -177,6 +177,10 @@ async fn a_crowd_cant_take_over() {
             let here = Ipv4Addr::LOCALHOST;
             assert!(TcpStream::connect((here, GROUP_PORT)).await.is_err());
             assert!(UdpSocket::bind((here, GROUP_AUDIO_PORT)).await.is_err());
+            #[cfg(target_os = "linux")]
+            assert!(tokio::net::TcpListener::bind((here, GROUP_PORT))
+                .await
+                .is_err());
             tx.send(GroupCmd::SetEnabled(true)).await.unwrap();
             join(1, &GroupPacket::Heartbeat).await;
             stop.send(()).unwrap();

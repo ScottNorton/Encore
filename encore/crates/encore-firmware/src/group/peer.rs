@@ -344,13 +344,17 @@ impl Ports {
     pub async fn hold() -> Ports {
         let tcp = || {
             let tcp = TcpSocket::new_v4()?;
+            // Old connections may keep the port for another minute, but nobody else may share it.
+            tcp.set_reuseaddr(true)?;
             tcp.bind((HERE, GROUP_PORT).into())?;
+            tcp.set_reuseaddr(false)?;
             Ok(tcp)
         };
         let warn = |e: &io::Error| warn!("Group: could not hold a port: {e}");
+        let (tcp, udp) = tokio::join!(patiently(tcp), patiently(sound_port));
         Ports {
-            tcp: patiently(tcp).await.inspect_err(warn).ok(),
-            udp: patiently(sound_port).await.inspect_err(warn).ok(),
+            tcp: tcp.inspect_err(warn).ok(),
+            udp: udp.inspect_err(warn).ok(),
         }
     }
 
@@ -364,8 +368,11 @@ impl Ports {
     }
 
     async fn control(&mut self) -> TcpListener {
-        if let Some(Ok(listener)) = self.tcp.take().map(|held| held.listen(128)) {
-            return listener;
+        if let Some(held) = self.tcp.take() {
+            let _ = held.set_reuseaddr(true);
+            if let Ok(listener) = held.listen(128) {
+                return listener;
+            }
         }
         let mut has_failed = false;
         loop {

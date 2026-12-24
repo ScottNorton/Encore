@@ -305,6 +305,7 @@ Guides for using and building Encore:
 | [Configuration](docs/config-reference.md) | Complete config.toml reference |
 | [Spotify](docs/spotify.md) | Setup, what to do when it doesn't work, how it works |
 | [Home Assistant](docs/home-assistant.md) | MQTT setup, entities, example automations |
+| [Adding a service](docs/plugins.md) | How music services plug in, and how to add one |
 | [Groups](docs/groups.md) | Multi-speaker playback setup |
 | [Desktop & Mobile App](docs/app.md) | App usage and builds |
 | [Troubleshooting](docs/troubleshooting.md) | Common issues, crash diagnostics, recovery |

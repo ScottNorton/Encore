@@ -162,7 +162,7 @@ fn a_dashboard_that_connects_later_knows_everything() {
     let all: Vec<ServerMsg> = (room.desk.greeting().iter())
         .map(|json| serde_json::from_str(json).unwrap())
         .collect();
-    let [ServerMsg::Services(services), ServerMsg::Playing { service, playing }, ServerMsg::Playing { .. }, ServerMsg::InFront(front)] =
+    let [ServerMsg::Services(services), ServerMsg::VolumeChanged { level: 30 }, ServerMsg::Playing { service, playing }, ServerMsg::Playing { .. }, ServerMsg::InFront(front)] =
         &all[..]
     else {
         panic!("{all:?}");
@@ -408,5 +408,5 @@ fn nothing_breaks_without_any_service() {
     room.desk.order(None, Order::Play, Asker::HomeAssistant);
     room.desk.order(Some("nobody"), Order::Play, Asker::Person);
     room.desk.look(true, Duration::ZERO);
-    assert_eq!(room.desk.greeting().len(), 1);
+    assert_eq!(room.desk.greeting().len(), 2);
 }

@@ -83,7 +83,7 @@ For advanced use or custom automations:
 | `encore/number/volume/set` | ← HA | Volume control (integer 0-100) |
 | `encore/number/volume/state` | → HA | Current volume |
 | `encore/select/effect/set` | ← HA | LED effect selection |
-| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous) |
+| `encore/media/command` | ← HA | Playback commands (JSON: play, pause, next, previous), for whatever plays or played last |
 | `encore/sensor/cpu/state` | → HA | CPU usage percentage |
 | `encore/sensor/memory/state` | → HA | Memory usage percentage |
 | `encore/sensor/wifi/state` | → HA | WiFi signal strength (dBm) |

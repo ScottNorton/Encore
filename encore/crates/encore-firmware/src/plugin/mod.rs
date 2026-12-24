@@ -32,8 +32,13 @@ use card::Card;
 use desk::Desk;
 use encore_common::protocol::SubsystemState;
 use encore_common::service::{Order, Playing};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{mpsc, watch};
+
+/// What is behind the lock stays usable, even if someone has panicked while holding it.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Everything that connects a service with the rest of Encore.
 pub struct Plug {

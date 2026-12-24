@@ -57,8 +57,6 @@ impl Default for DeviceConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioConfig {
-    #[serde(default = "default_volume")]
-    pub master_volume: u8,
     #[serde(default = "default_duck")]
     pub tts_duck_percent: u8,
     #[serde(default = "default_vol_step")]
@@ -87,9 +85,6 @@ pub struct AudioConfig {
     pub max_volume_reg: u8,
 }
 
-fn default_volume() -> u8 {
-    70
-}
 fn default_duck() -> u8 {
     80
 }
@@ -112,7 +107,6 @@ pub fn default_max_volume_reg() -> u8 {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            master_volume: default_volume(),
             tts_duck_percent: default_duck(),
             volume_ring_step: default_vol_step(),
             idle_timeout_secs: default_idle_timeout(),
@@ -673,7 +667,7 @@ mod tests {
     fn defaults_are_sane() {
         let cfg = EncoreConfigFile::default();
         assert_eq!(cfg.device.name, "Encore");
-        assert_eq!(cfg.audio.master_volume, 70);
+        assert_eq!(cfg.audio.tts_duck_percent, 80);
         assert_eq!(cfg.audio.tts_duck_percent, 80);
         assert_eq!(cfg.audio.volume_ring_step, 2);
         assert!(cfg.spotify.enabled);
@@ -691,7 +685,7 @@ mod tests {
     fn parse_empty_toml_uses_defaults() {
         let cfg: EncoreConfigFile = toml::from_str("").unwrap();
         assert_eq!(cfg.device.name, "Encore");
-        assert_eq!(cfg.audio.master_volume, 70);
+        assert_eq!(cfg.audio.tts_duck_percent, 80);
         // Spotify defaults to enabled=true whether section is present or not.
         assert!(cfg.spotify.enabled);
     }
@@ -703,7 +697,7 @@ mod tests {
 name = "Living Room"
 
 [audio]
-master_volume = 50
+volume_ring_step = 5
 
 [homeassistant]
 enabled = true
@@ -712,7 +706,7 @@ mqtt_port = 1883
 "#;
         let cfg: EncoreConfigFile = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.device.name, "Living Room");
-        assert_eq!(cfg.audio.master_volume, 50);
+        assert_eq!(cfg.audio.volume_ring_step, 5);
         // Unspecified audio fields keep defaults
         assert_eq!(cfg.audio.tts_duck_percent, 80);
         // HA is enabled with config
@@ -734,7 +728,6 @@ mqtt_port = 1883
                 name: "Test Speaker".into(),
             },
             audio: AudioConfig {
-                master_volume: 42,
                 tts_duck_percent: 50,
                 volume_ring_step: 3,
                 idle_timeout_secs: 10,
@@ -786,7 +779,7 @@ mqtt_port = 1883
         let parsed: EncoreConfigFile = toml::from_str(&toml_str).unwrap();
 
         assert_eq!(parsed.device.name, "Test Speaker");
-        assert_eq!(parsed.audio.master_volume, 42);
+        assert_eq!(parsed.audio.tts_duck_percent, 50);
         assert!(!parsed.spotify.enabled);
         assert_eq!(parsed.spotify.loudness(), "quiet");
         assert!(parsed.homeassistant.enabled);
@@ -810,7 +803,7 @@ mqtt_port = 1883
     fn load_nonexistent_file_returns_defaults() {
         let cfg = EncoreConfigFile::load(std::path::Path::new("/nonexistent/config.toml")).unwrap();
         assert_eq!(cfg.device.name, "Encore");
-        assert_eq!(cfg.audio.master_volume, 70);
+        assert_eq!(cfg.audio.tts_duck_percent, 80);
     }
 
     #[test]

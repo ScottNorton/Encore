@@ -194,7 +194,7 @@ mod tests {
     fn settings_are_only_passed_on_when_they_change() {
         let mut config = EncoreConfigFile::default();
         let (tx, mut rx) = watch::channel(Settings::from(&config));
-        config.audio.master_volume = 3;
+        config.audio.volume_ring_step = 3;
         publish_settings(&tx, &config);
         assert!(!rx.has_changed().unwrap());
         config.spotify.loudness = "quiet".into();

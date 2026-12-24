@@ -45,8 +45,9 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `network/` | wpa_supplicant control, firewall, AP mode, mDNS (`encore.local`), NTP, DNS management, RPS | yes |
 | `web/` | Axum HTTPS server, REST API, WebSocket, embedded WASM dashboard | yes |
 | `watchdog.rs` | SoC `/dev/watchdog` (10s pet) — MCU has no watchdog | yes |
-| `spotify/` | Downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
-| `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ) | no |
+| `plugin/` | The socket every music service plugs into: whose turn it is, orders, what the dashboard shows ([details](plugins.md)) | no |
+| `spotify/` | Plugin: downloads Spotify's player into RAM, runs it in a sandbox, plays its sound ([details](spotify.md)) | no |
+| `bluetooth/` | A2DP sink (aptX HD + aptX + SBC), raw kernel sockets (no BlueZ). Uses the same socket | no |
 | `wyoming/` | Wyoming voice satellite (TCP port 10700) | no |
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
 | `vpn/` | WireGuard via boringtun (userspace TUN) | no |
@@ -140,10 +141,10 @@ Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](t
 The WebSocket at `/api/ws` carries bidirectional messages:
 
 - **ServerMsg** (firmware → dashboard): system status, subsystem health, audio levels,
-  spectrum/waveform data, track changes, Bluetooth events, LED state, crash reports,
+  spectrum/waveform data, music services and what they play, Bluetooth events, LED state, crash reports,
   EQ/DRC state, DSP info, group sync status, boot mode, WiFi connect results,
   time sync status, network info with signal quality
-- **ClientMsg** (dashboard → firmware): volume control, Spotify playback, Bluetooth
+- **ClientMsg** (dashboard → firmware): volume control, orders for whatever plays, Bluetooth
   management, LED animations, WiFi config, EQ/DRC parameters, DSP register access,
   speaker group settings, group channel assignment, debug mode, subsystem restart
 

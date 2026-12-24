@@ -1,0 +1,138 @@
+# Adding a service
+
+Everything that plays music on the speaker (Spotify, a phone over Bluetooth, and whatever comes next)
+plugs into the same socket. Encore does the rest once for all of them: the player on the Stage, the
+button on top, the volume, who may play, groups, Home Assistant, and switching it on and off.
+
+```
+                 ┌───────────── card: who it is, its switch, its settings
+                 │
+ service ──► plugin ──► sound ────────► mixer
+ (Spotify,      │  ◄─── orders ◄──┐
+  a phone,      │  ───► playing ──┴── desk ◄──► dashboards, button, Home Assistant, group
+  ...)          │  ◄──► volume         │
+                │                      └── turns: who may play
+                └── anything else is its own business
+```
+
+The code is in `encore/crates/encore-firmware/src/plugin/`. What the dashboard gets to see is in
+`encore/crates/encore-common/src/service.rs`.
+
+## Built in, not installed
+
+A plugin is part of Encore. There is no way to add one to a running speaker, and that is on purpose:
+Encore runs as root on a device with microphones, and code from anywhere else would have both. A
+program that isn't ours, such as Spotify's Soloist, runs in a locked folder of its own
+(`spotify/room.rs`), and only the part that looks after it is a plugin.
+
+## Five steps
+
+Say you want to add a radio.
+
+**1. Settings.** Add a section to `EncoreConfigFile` in `encore-common/src/config.rs`. Something new
+starts switched off.
+
+**2. A card.** It says who the service is. The dashboard draws its row on the Services page and its
+station on the tuner from it, so there is nothing to add there.
+
+```rust
+pub static CARD: Card = Card {
+    id: "radio",
+    name: "Radio",
+    about: "Plays stations from the internet.",
+    has_logo: false,
+    has_page: false,
+    manners: Manners { never_mixed: false, from_phone: false },
+    never_spoken: false,
+    power: Power {
+        get: |c| c.radio.enabled,
+        set: |c, on| c.radio.enabled = on,
+        at_once: true,
+    },
+    fields: &[/* its settings */],
+};
+```
+
+| On the card | Means |
+|---|---|
+| `manners.never_mixed` | Its music is never heard together with anything else. It pauses while the assistant speaks, instead of getting quieter. |
+| `manners.from_phone` | It also brings short sounds, such as notifications. Only longer ones take the turn. |
+| `never_spoken` | What someone says to the assistant doesn't reach it. |
+| `has_logo` | Its logo goes with everything it plays. The files are `branding/<id>-logo-white.svg`, `-logo-black`, `-icon-white` and `-icon-black`. |
+| `has_page` | A switch isn't enough, so the dashboard has a page for it. That is the only case in which you change the dashboard. |
+| `power.at_once` | The switch works without restarting the speaker. |
+
+**3. The plugin.** It implements `Plugin` and gets a `Plug`:
+
+```rust
+#[async_trait::async_trait]
+impl Plugin for Radio {
+    fn card(&self) -> &'static Card {
+        &CARD
+    }
+
+    async fn run(&mut self, stop: &mut Stop) -> Result<()> {
+        loop {
+            tokio::select! {
+                _ = stop.wait() => return Ok(()),
+                Some(order) = self.plug.orders.recv() => self.obey(order),
+                // ...the work, with sound going to self.plug.sound
+            }
+            self.plug.show.playing(self.playing());
+        }
+    }
+}
+```
+
+`Playing` says what plays and which orders work right now. While nothing plays, its `prompt` says what
+to do next, for example "Choose a station". Call `show.playing` as often as you like: only news is
+sent on.
+
+**4. One line in `main.rs`**, next to the others:
+
+```rust
+let plug = desk.join(&radio::CARD, audio.add_source().slot);
+mgr.start(Box::new(plug.runner(|plug| radio::Radio::new(plug))));
+```
+
+**5. Tests.** `plugin::card::check(&CARD)` goes through the card and every setting on it. The rest is
+listed below.
+
+## What every plugin promises
+
+- **Off means off.** Switched off, it runs nothing, opens no port, and doesn't show up on the network.
+  `run` is only called while the switch is on.
+- **It stops when it is told to**, within five seconds, also in the middle of a download or while it
+  connects, and leaves nothing behind: no process, no open port, no name on the network
+  (`NetworkCmd::Announce(kind, None)`).
+- **"Pause" makes it silent**, and `is_playing` says so soon after. When it loses its turn it gets the
+  same order as when someone presses pause, so there is no second way to implement.
+- **It never starts by itself.** Only because someone wants it, here or in its own app.
+- **It offers no button that doesn't work** (`Can`).
+- **It checks everything that comes over the network**, and refuses what it doesn't understand. There
+  is no login on the home network, so assume that anyone can send anything.
+- **It doesn't log what people listen to.**
+- **It keeps to its memory.** The speaker has about 250 MB for everything. Limit every buffer that
+  someone else fills.
+- **It can fail.** After an error or a panic it goes silent and is started again, three times at
+  most. The other services don't notice.
+
+Music services get no access to the microphones. A `Plug` has none, and a pull request that adds one
+to a music service won't be merged.
+
+## Who may play
+
+Whoever started last. The others are silenced and asked to pause. The details, such as what happens
+when a phone moves its own music from Bluetooth to Spotify, are in `plugin/turns.rs` with a test for
+each.
+
+The button on top belongs to whoever plays, or else to whoever played last. In a
+[group](groups.md), it belongs to the speaker that leads.
+
+## What the dashboard and others send
+
+| | |
+|---|---|
+| `POST /api/services/<id>` with `{"key": "enabled", "value": true}` | Switches a service on or off. Any setting on its card works the same way. Whatever isn't on the card is refused. |
+| WebSocket: `Order` with a `service` and an `order` | Play, pause and so on, for one service or, without a `service`, for the one in front. |
+| WebSocket: `Services`, `Playing`, `InFront` | What the speaker tells the dashboards: which services there are, what each one is doing, and which one the button belongs to. |

@@ -19,8 +19,8 @@ You need Spotify Premium and about two minutes, once per speaker.
 
 The key is only for you. Everyone else who sets up a speaker needs a key of their own.
 
-To stop using it, open **Spotify settings** on the Stage and press **Remove Spotify from this
-speaker**. That deletes the key and the login from the speaker.
+To stop using it, open **Settings**, **Services**, and either switch Spotify off or open its page
+and press **Remove Spotify from this speaker**. That deletes the key and the login from the speaker.
 
 ## Good to know
 
@@ -42,7 +42,7 @@ speaker**. That deletes the key and the login from the speaker.
 - **Update the apps too.** The desktop and mobile apps only show the setup if they are as new as the
   speaker's software. The dashboard in the browser always is.
 - **Sound quality** is a setting of the Spotify app, under *Media quality*. **Even out loudness** is
-  in the Spotify settings on the Stage.
+  on the Services page.
 
 ## When it doesn't work
 
@@ -77,7 +77,8 @@ Spotify app ──Wi-Fi──► Soloist, locked into a folder in RAM
 
 ### Starting
 
-`spotify/life.rs` goes through these steps, and starts over when something goes wrong:
+To the rest of Encore, Spotify is a [plugin](plugins.md) like any other service. `spotify/life.rs`
+goes through these steps, and starts over when something goes wrong:
 
 1. Wait for the network and the clock, without which no encrypted connection works.
 2. Make a RAM disk and put in the libraries from the Encore binary.
@@ -146,11 +147,9 @@ light, and never changed, animated, covered or next to another brand's logo.
 |---------|------|
 | `POST /api/spotify` with `{"key": "...", "agreed": true}` | Sets Spotify up, or replaces the key |
 | `DELETE /api/spotify` | Removes the key and the login |
-| `POST /api/spotify/retry` | Tries again now |
 
 `agreed` means that the owner has accepted the terms the dashboard shows. Nothing ever returns the
-key. How far the setup is comes over the WebSocket as `SpotifySetup`, what plays as
-`SpotifyStatus`.
+key. Everything else works as for [all services](plugins.md#what-the-dashboard-and-others-send).
 
 ### Testing
 

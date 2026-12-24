@@ -1,9 +1,11 @@
 //! The settings file, and everyone who has to know when it changes.
 
+use super::lock;
 use anyhow::Result;
+
 use encore_common::config::EncoreConfigFile;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 type Listener = Box<dyn Fn(&EncoreConfigFile) + Send + Sync>;
@@ -30,16 +32,11 @@ impl SettingsFile {
 
     /// Changes something, saves it, and tells everyone.
     pub fn change(&self, how: impl FnOnce(&mut EncoreConfigFile)) -> Result<EncoreConfigFile> {
-        let _one_at_a_time = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one_at_a_time = lock(&self.changing);
         let mut config = self.read();
         how(&mut config);
         config.save(&self.path)?;
-        for tell in self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-        {
+        for tell in lock(&self.listeners).iter() {
             tell(&config);
         }
         Ok(config)
@@ -47,11 +44,7 @@ impl SettingsFile {
 
     /// Calls `tell` whenever the settings are saved, whether they are different or not.
     pub fn on_change(&self, tell: impl Fn(&EncoreConfigFile) + Send + Sync + 'static) {
-        let mut listeners = self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        listeners.push(Box::new(tell));
+        lock(&self.listeners).push(Box::new(tell));
     }
 
     /// The part of the settings that `pick` returns, now and whenever it is different.
@@ -59,7 +52,10 @@ impl SettingsFile {
     where
         T: PartialEq + Send + Sync + 'static,
     {
+        // Nothing may be saved between looking and listening.
+        let _wait = lock(&self.changing);
         let (tx, rx) = watch::channel(pick(&self.read()));
+
         self.on_change(move |config| {
             let new = pick(config);
             tx.send_if_modified(|old| {
@@ -115,12 +111,12 @@ pub mod tests {
     #[test]
     fn changes_at_the_same_time_all_count() {
         let file = Scratch::new("race");
-        let raise = || (0..20).for_each(|_| drop(file.0.change(|c| c.audio.master_volume += 1)));
-        let before = file.0.read().audio.master_volume;
+        let raise = || (0..20).for_each(|_| drop(file.0.change(|c| c.audio.volume_ring_step += 1)));
+        let before = file.0.read().audio.volume_ring_step;
         std::thread::scope(|s| {
             s.spawn(raise);
             s.spawn(raise);
         });
-        assert_eq!(file.0.read().audio.master_volume, before + 40);
+        assert_eq!(file.0.read().audio.volume_ring_step, before + 40);
     }
 }

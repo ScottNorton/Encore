@@ -6,7 +6,7 @@
 use super::card::Card;
 use super::settings::SettingsFile;
 use super::turns::{Step, Turns};
-use super::{Plug, Show, Volume};
+use super::{lock, Plug, Show, Volume};
 use crate::audio::mixer::MixerSlot;
 use crate::group::GroupCmd;
 use crate::subsystem::{Subsystem, SubsystemContext};
@@ -14,7 +14,7 @@ use anyhow::Result;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::ServerMsg;
 use encore_common::service::{Change, Order, Playing, Service};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, MissedTickBehavior};
@@ -151,7 +151,7 @@ impl Desk {
     }
 
     fn now(&self) -> MutexGuard<'_, Now> {
-        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.now)
     }
 
     fn tell(&self, message: &ServerMsg) {
@@ -268,7 +268,11 @@ impl Desk {
     /// Everything a dashboard needs to know when it connects.
     pub fn greeting(&self) -> Vec<String> {
         let now = self.now();
-        let mut all = vec![ServerMsg::Services(now.services.clone())];
+        let level = *self.volume.level.borrow();
+        let mut all = vec![
+            ServerMsg::Services(now.services.clone()),
+            ServerMsg::VolumeChanged { level },
+        ];
         all.extend(now.seats.iter().map(Seat::message));
         let front = now.seats.get(now.in_front);
         all.extend(front.map(|seat| ServerMsg::InFront(seat.card.id.into())));

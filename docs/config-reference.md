@@ -27,9 +27,6 @@ This file shows every section with its default values:
 name = "Encore"
 
 [audio]
-master_volume = 70
-spotify_volume = 70
-bluetooth_volume = 70
 tts_duck_percent = 80
 volume_ring_step = 2
 idle_timeout_secs = 5
@@ -52,7 +49,8 @@ loudness = "auto"
 
 [bluetooth]
 enabled = true
-discoverable = true
+mesh_enabled = false
+latency_target_ms = 0
 
 [homeassistant]
 enabled = false
@@ -113,21 +111,19 @@ Changes take effect on reboot, except for Spotify, which takes a new name once t
 
 ### `[audio]`
 
-Volume levels and mixing behavior. All volumes are 0-100 (percent).
+Volume levels and mixing behavior. All volumes are 0-100 (percent). There is one volume for
+everything that plays. It isn't a setting: the speaker starts at 30, and the ring, the dashboard and
+the apps change it. Older settings such as `master_volume` and `spotify_volume` are ignored.
 
 | Field              | Type | Default | Description |
 |--------------------|------|---------|-------------|
-| `master_volume`    | u8   | `70`    | Master output volume applied after all source mixing. |
-| `spotify_volume`   | u8   | `70`    | Spotify Connect source volume. |
-| `bluetooth_volume` | u8   | `70`    | Bluetooth A2DP source volume. |
 | `tts_duck_percent` | u8   | `80`    | How much to duck music volume during TTS playback (percent of current volume). |
 | `volume_ring_step` | u8   | `2`     | Volume change per MCU volume ring tick. |
 | `idle_timeout_secs` | u32 | `5`     | Seconds of silence before muting the amp (Active to Idle). |
 | `standby_timeout_secs` | u32 | `60` | Seconds in Idle before DAC standby and mixer park (Idle to Standby). |
 | `dsp_power_gate` | bool | `false` | Power-gate the DSP in Standby. Saves ~500 mW-1W but adds ~3.5s to resume. |
 
-Volume changes take effect immediately (the mixer reads these at runtime). Values are
-persisted to config on change so they survive reboot.
+A new `volume_ring_step` from the dashboard takes effect at once, everything else after a restart.
 
 ---
 
@@ -225,7 +221,7 @@ Spotify Connect through Spotify's own player. See [Spotify](spotify.md) for how 
 | `enabled`                  | bool           | `true`    | Load and run Spotify's player once a key has been entered. |
 | `loudness`                 | string         | `"auto"`  | Evens out quiet and loud songs: `"off"`, `"quiet"`, `"normal"`, `"loud"`, or `"auto"` for what Spotify suggests. |
 
-Changes from the dashboard take effect once the music has stopped. The key isn't in this file:
+Switching it on or off takes effect at once, a different loudness once the music has stopped. The key isn't in this file:
 the dashboard hands it over, and it is kept with the login in `/lsync/encore/spotify/`. Settings
 of earlier versions, such as `bitrate`, are ignored. Quality is set in the Spotify app.
 
@@ -235,12 +231,14 @@ of earlier versions, such as `bitrate`, are ignored. Quality is set in the Spoti
 
 Bluetooth A2DP sink (aptX HD, aptX, SBC). Uses raw kernel sockets.
 
-| Field          | Type | Default | Description |
-|----------------|------|---------|-------------|
-| `enabled`      | bool | `true`  | Enable Bluetooth A2DP sink. |
-| `discoverable` | bool | `true`  | Whether the device is visible for Bluetooth pairing. |
+| Field               | Type | Default | Description |
+|---------------------|------|---------|-------------|
+| `enabled`           | bool | `true`  | Enable Bluetooth A2DP sink. Takes effect after a restart. |
+| `mesh_enabled`      | bool | `false` | Speakers in a [group](groups.md) appear as a single Bluetooth device. Takes effect immediately. |
+| `latency_target_ms` | u16  | `0`     | How far the sound may be behind the phone, in milliseconds. `0` = built-in default. Takes effect after a restart. |
 
-Bluetooth changes take effect immediately.
+The speaker can be found while no device is connected. An older setting, `discoverable`, never
+had an effect and is ignored.
 
 ---
 

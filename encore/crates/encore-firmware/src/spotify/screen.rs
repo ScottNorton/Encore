@@ -1,8 +1,8 @@
 //! What the dashboard shows about Spotify: what plays, or else how far it is and what to do next.
 
-use crate::plugin::Show;
+use crate::plugin::{lock, Show};
 use encore_common::service::{Button, Playing, Press, Prompt};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 /// How far Spotify has got on this speaker, from the first setup to being ready to play.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,7 +62,7 @@ impl Screen {
     }
 
     pub fn change(&self, how: impl FnOnce(&mut Shown)) {
-        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut now = lock(&self.now);
         how(&mut now);
         let mut playing = now.playing.clone();
         if playing.track.is_none() {

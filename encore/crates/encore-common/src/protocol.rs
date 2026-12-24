@@ -656,7 +656,6 @@ pub enum ClientMsg {
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncoreConfig {
     pub device_name: String,
-    pub master_volume: u8,
     pub tts_duck_percent: u8,
     pub volume_ring_step: u8,
     /// Loudness cap: the loudest permitted DAC digital-volume register (lower =
@@ -711,7 +710,6 @@ impl EncoreConfig {
     pub fn from_file(cfg: &EncoreConfigFile) -> Self {
         Self {
             device_name: cfg.device.name.clone(),
-            master_volume: cfg.audio.master_volume,
             tts_duck_percent: cfg.audio.tts_duck_percent,
             volume_ring_step: cfg.audio.volume_ring_step,
             max_volume_reg: cfg.audio.max_volume_reg,
@@ -775,7 +773,6 @@ impl EncoreConfig {
                 name: self.device_name.clone(),
             },
             audio: AudioConfig {
-                master_volume: self.master_volume,
                 tts_duck_percent: self.tts_duck_percent,
                 volume_ring_step: self.volume_ring_step,
                 // Preserve power management config (not dashboard-editable)
@@ -1371,7 +1368,6 @@ mod tests {
         // EncoreConfig::default() must match from_file() for consistency
         assert_eq!(cfg.device_name, from_file.device_name);
         assert_eq!(cfg.device_name, "Encore");
-        assert_eq!(cfg.master_volume, 70);
         assert!(cfg.ap_keep_alive);
         assert_eq!(cfg.debug_mode, "production");
         // Round-trip through rkyv and JSON
@@ -1388,7 +1384,6 @@ mod tests {
                 name: "Test".into(),
             },
             audio: crate::config::AudioConfig {
-                master_volume: 50,
                 tts_duck_percent: 40,
                 volume_ring_step: 3,
                 idle_timeout_secs: 10,
@@ -1441,7 +1436,7 @@ mod tests {
 
         let proto = EncoreConfig::from_file(&file_cfg);
         assert_eq!(proto.device_name, "Test");
-        assert_eq!(proto.master_volume, 50);
+        assert_eq!(proto.tts_duck_percent, 40);
         assert_eq!(proto.mqtt_host.as_deref(), Some("mqtt.local"));
         assert_eq!(proto.wyoming_port, Some(10300));
         assert!(!proto.ap_keep_alive);
@@ -1449,7 +1444,7 @@ mod tests {
 
         let back = proto.to_file();
         assert_eq!(back.device.name, "Test");
-        assert_eq!(back.audio.master_volume, 50);
+        assert_eq!(back.audio.tts_duck_percent, 40);
         assert!(back.spotify.enabled);
         assert_eq!(back.homeassistant.mqtt_host.as_deref(), Some("mqtt.local"));
         assert_eq!(back.wyoming.server_port, Some(10300));
@@ -2068,7 +2063,6 @@ mod tests {
         // either function fails to carry reverts to its default and mismatches.
         let proto = EncoreConfig {
             device_name: "RoundTrip-Dev".into(),
-            master_volume: 11,
             tts_duck_percent: 44,
             volume_ring_step: 5,
             max_volume_reg: 0x28,

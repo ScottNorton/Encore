@@ -11,7 +11,7 @@
 
 use crate::plugin::lock;
 use crate::press::{new_id, Id, Press, Progress, Refusal};
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use encore_common::config::{remove_private, write_private};
@@ -67,7 +67,15 @@ pub struct KeyStore {
     file: PathBuf,
     press: &'static Press,
     key: watch::Sender<Option<Key>>,
-    fresh: Mutex<Option<Fresh>>,
+    /// Whoever changes the file holds this.
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    fresh: Option<Fresh>,
+    /// After a factory reset, no key is made until the speaker has started again.
+    erased: bool,
 }
 
 impl KeyStore {
@@ -78,7 +86,7 @@ impl KeyStore {
             file,
             press,
             key: watch::Sender::new(key),
-            fresh: Mutex::default(),
+            state: Mutex::default(),
         })
     }
 
@@ -115,17 +123,21 @@ impl KeyStore {
             };
             me.press.finish(Instant::now(), result);
             tokio::time::sleep(FRESH).await;
-            lock(&me.fresh).take_if(|fresh| Instant::now() >= fresh.until);
+            lock(&me.state)
+                .fresh
+                .take_if(|fresh| Instant::now() >= fresh.until);
         });
         Ok(Ok(id))
     }
 
     fn replace(&self, id: Id) -> Result<()> {
         let key = Key::random()?;
+        let mut state = lock(&self.state);
+        ensure!(!state.erased, "the speaker is being reset");
         write_private(&self.file, key.bytes())?;
         self.key.send_replace(Some(key.clone()));
         let until = Instant::now() + FRESH;
-        *lock(&self.fresh) = Some(Fresh { id, key, until });
+        state.fresh = Some(Fresh { id, key, until });
         Ok(())
     }
 
@@ -136,7 +148,7 @@ impl KeyStore {
     /// The new key, for the page that has asked for it. It works only once.
     pub fn collect(&self, id: &str) -> Option<Key> {
         let mine = |fresh: &mut Fresh| fresh.id == id && Instant::now() < fresh.until;
-        lock(&self.fresh).take_if(mine).map(|fresh| fresh.key)
+        lock(&self.state).fresh.take_if(mine).map(|fresh| fresh.key)
     }
 
     pub fn cancel(&self, id: &str) {
@@ -145,7 +157,9 @@ impl KeyStore {
 
     /// For a factory reset: the last owner's Home Assistant must not hear the next one.
     pub fn forget(&self) -> std::io::Result<()> {
-        lock(&self.fresh).take();
+        let mut state = lock(&self.state);
+        state.erased = true;
+        state.fresh = None;
         self.key.send_replace(None);
         remove_private(&self.file)
     }
@@ -209,6 +223,9 @@ pub mod tests {
         }
         store.forget().unwrap();
         assert!(!store.file.exists() && follow.borrow_and_update().is_none());
+        // Somebody presses the button just then.
+        assert!(store.replace("late".into()).is_err());
+        assert!(!store.file.exists() && store.collect("late").is_none());
     }
 
     #[tokio::test]
@@ -227,7 +244,7 @@ pub mod tests {
     fn whoever_comes_too_late_gets_nothing() {
         let store = store("late");
         store.replace("id".into()).unwrap();
-        lock(&store.fresh).as_mut().unwrap().until = Instant::now();
+        lock(&store.state).fresh.as_mut().unwrap().until = Instant::now();
         assert!(store.collect("id").is_none());
     }
 

@@ -358,9 +358,9 @@ pub struct HomeAssistantConfig {
 #[serde(default)]
 pub struct VoiceConfig {
     pub enabled: bool,
-    /// How it talks to Home Assistant: "esphome" or "wyoming". Where this is missing, there was only
-    /// Wyoming.
-    #[serde(default = "VoiceConfig::wyoming")]
+    /// How it talks to Home Assistant: "esphome" or "wyoming". If it is missing, it stays empty until
+    /// [`EncoreConfigFile::keep_voice`] knows what that means.
+    #[serde(default)]
     pub protocol: String,
     /// IPv4 address of the Home Assistant that may use it. With Wyoming, it is the one thing about
     /// Home Assistant that the speaker can check, so without a valid one, nothing can connect. With
@@ -644,7 +644,13 @@ impl EncoreConfigFile {
     /// its old name. What isn't in there stays as it is in `stored`.
     pub fn keep_voice(&mut self, stored: Option<&VoiceConfig>) {
         let old = self.wyoming.take();
-        if self.voice_section.is_some() {
+        if let Some(voice) = &mut self.voice_section {
+            if voice.protocol.is_empty() {
+                // Whoever doesn't know that there is a choice must not make one. A file from before
+                // there was one can only mean Wyoming.
+                let now = stored.map(|stored| stored.protocol.clone());
+                voice.protocol = now.unwrap_or_else(VoiceConfig::wyoming);
+            }
             return;
         }
         self.voice_section = stored.cloned();
@@ -1429,6 +1435,20 @@ channels = "both"
         let mut cfg: EncoreConfigFile = serde_json::from_str("{}").unwrap();
         cfg.keep_voice(Some(&stored));
         assert_eq!(cfg.voice(), &stored);
+    }
+
+    #[test]
+    fn who_doesnt_know_the_choice_cant_switch_off_the_encryption() {
+        let old = r#"{"voice":{"enabled":true,"allowed_ip":"192.168.1.10"}}"#;
+        for protocol in [VoiceConfig::ESPHOME, VoiceConfig::WYOMING] {
+            let stored = VoiceConfig {
+                protocol: protocol.into(),
+                ..Default::default()
+            };
+            let mut cfg: EncoreConfigFile = serde_json::from_str(old).unwrap();
+            cfg.keep_voice(Some(&stored));
+            assert_eq!(cfg.voice().protocol, protocol);
+        }
     }
 
     #[test]

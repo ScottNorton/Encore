@@ -37,6 +37,10 @@ A factory reset deletes it.
 speaker can check is the address of your Home Assistant, which is not a password: everyone who can open
 the dashboard can change it. So only use that in a network that you trust.
 
+**What the key can't do:** everyone who can open the dashboard can also switch the speaker from ESPHome
+to Wyoming, with an address of their own. You would see the light on the ring, and Home Assistant would
+lose the connection. The mute button on the back works in any case.
+
 ## Setting It Up
 
 **1. In Home Assistant,** under **Settings > Voice assistants**, open your assistant and choose what
@@ -51,8 +55,8 @@ open: it shows the key only this once.
 **ESPHome**. If it doesn't, add that integration by hand, with the speaker's IP address and port 6053.
 Home Assistant then asks for the key.
 
-If you like, also enter the IP address of your Home Assistant on the speaker. Then nothing else can
-connect, even with the key. Give Home Assistant a fixed address in your router in that case, because
+Better still, also enter the IP address of your Home Assistant on the speaker. Then nothing else can
+connect, even with the key, and no other device can get in the way by trying. Give Home Assistant a fixed address in your router in that case, because
 this stops working if it changes.
 
 The card on the speaker's Services page then says **Ready for the wake word**.

@@ -211,7 +211,7 @@ const PIECE: usize = 16_000 * 2 * 40 / 1000;
 /// If an answer stops coming for this long, there is no more.
 const BROKEN_OFF: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Home Assistant decides how much there is to tell.
-static LOG: Quota = Quota::of("Voice", 60);
+pub static LOG: Quota = Quota::of("Voice", 60);
 
 pub static CARD: Card = Card {
     id: "voice",
@@ -231,7 +231,7 @@ pub static CARD: Card = Card {
         Field {
             key: "protocol",
             name: "Connection",
-            hint: "Home Assistant knows both. ESPHome is encrypted, sets the volume, and can ask something back. Wyoming is simpler, and not encrypted.",
+            hint: "ESPHome is encrypted, and Home Assistant can ask something back and set the volume. Wyoming can do neither.",
             kind: Kind::Choice {
                 options: &[(VoiceConfig::ESPHOME, "ESPHome"), (VoiceConfig::WYOMING, "Wyoming")],
                 get: |c| if c.voice().is_wyoming() { VoiceConfig::WYOMING } else { VoiceConfig::ESPHOME },

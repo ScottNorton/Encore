@@ -273,7 +273,7 @@ fn services() -> Vec<Service> {
                 Setting {
                     key: "protocol".into(),
                     name: "Connection".into(),
-                    hint: "Home Assistant knows both. ESPHome is encrypted, sets the volume, and can ask something back. Wyoming is simpler, and not encrypted.".into(),
+                    hint: "ESPHome is encrypted, and Home Assistant can ask something back and set the volume. Wyoming can do neither.".into(),
                     control: Control::Choice {
                         value: "esphome".into(),
                         options: vec![choice("esphome", "ESPHome"), choice("wyoming", "Wyoming")],

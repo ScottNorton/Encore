@@ -27,7 +27,7 @@ mod sound;
 #[cfg(test)]
 mod tests;
 
-use crate::voice::{Assistant, Connection, Host, Line, News, Order, Timers, INTRODUCTION};
+use crate::voice::{Assistant, Connection, Host, Line, News, Order, Timers, INTRODUCTION, LOG};
 use anyhow::{bail, ensure, Context, Result};
 use noise::{NoiseReader, NoiseWriter};
 use proto::{command, event, kind, timer, Message, PLAYER};
@@ -110,7 +110,7 @@ type Writer = NoiseWriter<OwnedWriteHalf>;
 #[async_trait::async_trait]
 impl Assistant for Esphome {
     fn patience(&self) -> Duration {
-        INTRODUCTION + SETUP
+        INTRODUCTION * 2 + SETUP
     }
 
     async fn greet(&self, stream: TcpStream, host: &Host) -> Result<Option<Box<dyn Connection>>> {
@@ -126,7 +126,11 @@ impl Assistant for Esphome {
         let accept = noise::accept(reader, writer, key.bytes(), &me.node, &me.mac);
         let accepted = timeout(INTRODUCTION, accept).await;
         let (mut reader, mut writer) = accepted.context("it didn't say who it is in time")??;
-        while let Some((kind, message)) = reader.next().await? {
+        // Somebody could repeat a greeting that they have overheard. Only the first message shows that
+        // they really have the key.
+        let first = timeout(INTRODUCTION, reader.next()).await;
+        let mut next = first.context("it didn't say who it is in time")??;
+        while let Some((kind, message)) = next {
             for (kind, answer) in me.answers(kind) {
                 writer.send(kind, &answer).await?;
             }
@@ -142,6 +146,7 @@ impl Assistant for Esphome {
                 }
                 _ => {}
             }
+            next = reader.next().await?;
         }
         // Home Assistant does this to find out what is here.
         Ok(None)
@@ -491,7 +496,7 @@ impl Translator {
         if message.is(6) {
             if message.is(8) && message.is(9) {
                 self.fetch(&[message.text(7)], false, false).await?;
-            } else {
+            } else if LOG.take() {
                 info!("Voice: this only plays announcements, music has its own services");
             }
         }

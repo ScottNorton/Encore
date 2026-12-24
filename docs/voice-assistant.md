@@ -65,9 +65,9 @@ be [controlled by voice](spotify.md#good-to-know).
 
 You can choose between two looks:
 
-- **Harman's lights.** Harman's last firmware no longer has the files for listening, thinking,
+- **Harman's.** Harman's last firmware no longer has the files for listening, thinking,
   speaking and the timer. If yours doesn't, you see the classic ring instead.
-- **Classic ring.** Blue lights that breathe while it listens, circle while it thinks, and follow the
+- **Classic.** Blue lights that breathe while it listens, circle while it thinks, and follow the
   voice while it speaks. The Lights page shows them.
 
 However dark you have set the ring, this never gets completely dark.

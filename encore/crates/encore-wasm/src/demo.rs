@@ -291,8 +291,8 @@ fn services() -> Vec<Service> {
                     control: Control::Choice {
                         value: "stock".into(),
                         options: vec![
-                            choice("stock", "Harman\u{2019}s lights"),
-                            choice("classic", "Classic ring"),
+                            choice("stock", "Harman\u{2019}s"),
+                            choice("classic", "Classic"),
                         ],
                     },
                 },

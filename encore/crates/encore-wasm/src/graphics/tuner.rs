@@ -102,7 +102,7 @@ fn draw(all: &[Station]) {
         let button = dom::el("button", "", Some(&name));
         button.set_id(&format!("tuner-station-{i}"));
         dom::on_click(&button, move || match id.as_str() {
-            "" => dom::go_to("settings/services"),
+            "" => crate::pages::services::open("voice"),
             id => crate::pages::home::show_service(id),
         });
         dom::append(&names, &button);

@@ -171,7 +171,7 @@ pub static CARD: Card = Card {
             name: "Ring",
             hint: "What it looks like while you talk. One dim light means that Home Assistant waits for the wake word.",
             kind: Kind::Choice {
-                options: &[("stock", "Harman's lights"), ("classic", "Classic ring")],
+                options: &[("stock", "Harman's"), ("classic", "Classic")],
                 get: |c| if c.voice.classic_ring { "classic" } else { "stock" },
                 set: |c, ring| c.voice.classic_ring = ring == "classic",
             },

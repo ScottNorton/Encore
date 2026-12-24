@@ -82,16 +82,16 @@ pub enum LedAnimation {
     Custom {
         frames: Vec<LedFrame>,
     },
-    /// Cortana listening halo (electric cyan/azure breathing ring + pulsing center).
-    CortanaListening,
-    /// Cortana thinking orbital dual-arc spin (cobalt/cyan arcs + pulsing core).
-    CortanaThinking,
-    /// Cortana voice-reactive speaking bloom (`level` 0..=100 from live TTS envelope).
-    CortanaSpeaking {
+    /// The classic ring, while the assistant listens (electric cyan/azure breathing ring + pulsing center).
+    ClassicListening,
+    /// The same, while it thinks: orbital dual-arc spin (cobalt/cyan arcs + pulsing core).
+    ClassicThinking,
+    /// The same, while it speaks: a bloom that follows the voice (`level` 0..=100 from live TTS envelope).
+    ClassicSpeaking {
         level: u8,
     },
-    /// Cortana error double-pulse (warm coral/violet flash).
-    CortanaError,
+    /// The same, if something went wrong: double pulse (warm coral/violet flash).
+    ClassicError,
 }
 
 /// Biquad filter shape for parametric EQ

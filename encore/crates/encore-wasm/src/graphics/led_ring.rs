@@ -199,8 +199,8 @@ fn compute_frame(anim: &LedAnimation, t_ms: f64) -> [(u8, u8, u8); NUM_TOTAL] {
             };
             colors
         }
-        LedAnimation::CortanaListening => {
-            // Iconic Cortana electric cyan/azure breathing halo + bright pulsing center.
+        LedAnimation::ClassicListening => {
+            // Electric cyan/azure breathing halo + bright pulsing center.
             let breath = (std::f64::consts::TAU * t_ms / 1800.0).sin() * 0.5 + 0.5;
             let wave_phase = std::f64::consts::TAU * t_ms / 2400.0;
             let mut colors = [(0u8, 0u8, 0u8); NUM_TOTAL];
@@ -222,8 +222,8 @@ fn compute_frame(anim: &LedAnimation, t_ms: f64) -> [(u8, u8, u8); NUM_TOTAL] {
             );
             colors
         }
-        LedAnimation::CortanaThinking => {
-            // Signature Cortana dual-arc orbital spin in cyan/cobalt.
+        LedAnimation::ClassicThinking => {
+            // Dual-arc orbital spin in cyan/cobalt.
             let pos = (t_ms / 800.0 * NUM_RING as f64) % NUM_RING as f64;
             let opp = (pos + (NUM_RING as f64 / 2.0)) % NUM_RING as f64;
             let mut colors = [(0u8, 0u8, 0u8); NUM_TOTAL];
@@ -253,8 +253,8 @@ fn compute_frame(anim: &LedAnimation, t_ms: f64) -> [(u8, u8, u8); NUM_TOTAL] {
             );
             colors
         }
-        LedAnimation::CortanaSpeaking { level } => {
-            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level.
+        LedAnimation::ClassicSpeaking { level } => {
+            // Bloom that follows the voice: expands from azure to ice-white with speech level.
             let env = (*level as f64 / 100.0).clamp(0.0, 1.0);
             let idle_wave = (std::f64::consts::TAU * t_ms / 750.0).sin() * 0.5 + 0.5;
             let energy = (env * 0.85 + idle_wave * 0.25).clamp(0.15, 1.0);
@@ -273,7 +273,7 @@ fn compute_frame(anim: &LedAnimation, t_ms: f64) -> [(u8, u8, u8); NUM_TOTAL] {
             );
             colors
         }
-        LedAnimation::CortanaError => {
+        LedAnimation::ClassicError => {
             // Warm coral/violet double pulse.
             let phase = (t_ms % 900.0) / 900.0;
             let pulse = if phase < 0.22 {

@@ -232,10 +232,10 @@ impl Shown {
             LedAnimation::BootSurge
             | LedAnimation::SafeMode
             | LedAnimation::Custom { .. }
-            | LedAnimation::CortanaListening
-            | LedAnimation::CortanaThinking
-            | LedAnimation::CortanaSpeaking { .. }
-            | LedAnimation::CortanaError => ("None", None),
+            | LedAnimation::ClassicListening
+            | LedAnimation::ClassicThinking
+            | LedAnimation::ClassicSpeaking { .. }
+            | LedAnimation::ClassicError => ("None", None),
         };
         let look = match color {
             Some(color) if color != self.look.on_ring() => match Look::from_ring(color) {

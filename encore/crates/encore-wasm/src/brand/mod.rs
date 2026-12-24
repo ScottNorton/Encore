@@ -92,10 +92,10 @@ pub fn led_dominant_color(anim: &LedAnimation) -> String {
         LedAnimation::VolumeArc { .. } => palette::LED_VOLUME.to_string(),
         LedAnimation::BootSurge => palette::LED_BOOT.to_string(),
         LedAnimation::SafeMode => palette::LED_SAFE.to_string(),
-        LedAnimation::CortanaListening => "#00c3ff".to_string(),
-        LedAnimation::CortanaThinking => "#1e6eff".to_string(),
-        LedAnimation::CortanaSpeaking { .. } => "#5ce1ff".to_string(),
-        LedAnimation::CortanaError => "#ff465f".to_string(),
+        LedAnimation::ClassicListening => "#00c3ff".to_string(),
+        LedAnimation::ClassicThinking => "#1e6eff".to_string(),
+        LedAnimation::ClassicSpeaking { .. } => "#5ce1ff".to_string(),
+        LedAnimation::ClassicError => "#ff465f".to_string(),
         LedAnimation::Custom { frames } => {
             if let Some(frame) = frames.first() {
                 let (r, g, b) = frame.colors[0];

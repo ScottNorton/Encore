@@ -741,8 +741,8 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             }
         }
 
-        LedAnimation::CortanaListening => {
-            // Iconic Cortana electric cyan/azure breathing halo + bright pulsing center.
+        LedAnimation::ClassicListening => {
+            // Electric cyan/azure breathing halo + bright pulsing center.
             // Scaled to 45% PWM to avoid thermal drift on the Invoke's capacitive dome.
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
@@ -762,8 +762,8 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             frame[12 * 3 + 2] = scale_byte(255, cscale);
         }
 
-        LedAnimation::CortanaThinking => {
-            // Signature Cortana dual-arc orbital spin in cyan/cobalt (45% PWM cap).
+        LedAnimation::ClassicThinking => {
+            // Dual-arc orbital spin in cyan/cobalt (45% PWM cap).
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let pos = (t_ms / 800.0 * 12.0) % 12.0;
@@ -791,8 +791,8 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             frame[12 * 3 + 2] = scale_byte((200.0 + 55.0 * core) as u8, cscale);
         }
 
-        LedAnimation::CortanaSpeaking { level } => {
-            // Voice-reactive Cortana bloom: expands from azure to ice-white with speech level (45% PWM cap).
+        LedAnimation::ClassicSpeaking { level } => {
+            // Bloom that follows the voice: expands from azure to ice-white with speech level (45% PWM cap).
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);
             let env = (*level as f32 / 100.0).clamp(0.0, 1.0);
@@ -812,7 +812,7 @@ fn render_frame(animation: &LedAnimation, frame_num: u32, brightness: u8) -> [u8
             frame[12 * 3 + 2] = scale_byte(255, cscale);
         }
 
-        LedAnimation::CortanaError => {
+        LedAnimation::ClassicError => {
             // Warm coral/violet double pulse over 900ms (45% PWM cap).
             let cscale = scale * 0.45;
             let t_ms = frame_num as f32 * (1000.0 / FPS as f32);

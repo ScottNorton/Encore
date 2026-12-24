@@ -218,6 +218,28 @@ async fn an_outage_with_many_changes_does_not_block_the_bridge() {
 }
 
 #[tokio::test]
+async fn nothing_piles_up_while_the_broker_drops_every_connection() {
+    let mut room = Room::new(None).await;
+    for _ in 0..30 {
+        // Hang up as soon as the bridge has started to send. The rest is left over.
+        room.connection().await.packet().await;
+    }
+    let mut broker = room.connection().await;
+    room.say_volume(42);
+    broker.until("encore/number/volume/state", "42").await;
+    // At most what one more connect had queued, not that of all thirty.
+    let online = broker
+        .published
+        .iter()
+        .filter(|(t, _)| t == "encore/status");
+    let online = online.count();
+    assert!((1..=3).contains(&online), "announced {online} times");
+    broker.send("encore/number/volume/set", "25", false).await;
+    let command = room.command().await;
+    assert!(matches!(command, ClientMsg::SetMasterVolume(25)));
+}
+
+#[tokio::test]
 async fn a_stored_command_is_not_run_again_after_a_reconnect() {
     let mut room = Room::new(None).await;
     let mut broker = room.connection().await;

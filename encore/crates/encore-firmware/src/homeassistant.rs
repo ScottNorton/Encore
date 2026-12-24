@@ -642,6 +642,10 @@ async fn keep_connected(
             Err(e) => {
                 warn!("HA: MQTT error: {}", e);
                 link.send_modify(|l| l.up = false);
+                // rumqttc keeps what it couldn't send, without a limit. The next connect sends
+                // every value anew, so drop it. A leftover collision would hold up all that.
+                eventloop.pending.clear();
+                eventloop.state.collision = None;
                 tokio::time::sleep(RETRY_DELAY).await;
             }
         }

@@ -1588,7 +1588,7 @@ canvas {
 /* Active station: gold + brighter + a soft glow, so the active source is
    signalled by more than position (WCAG 1.4.1). */
 .tuner-station.active {
-    color: var(--accent-glow);
+    color: var(--accent);
     text-shadow: var(--glow-sm);
 }
 @media (prefers-reduced-motion: reduce) {

@@ -277,6 +277,7 @@ setup instructions.
 | `mqtt_port`     | u16 or null    | *unset*  | MQTT broker port (typically `1883`). |
 | `mqtt_user`     | string or null | *unset*  | MQTT username for authentication. |
 | `mqtt_password` | string or null | *unset*  | MQTT password for authentication. |
+| `speaker_id`    | string or null | *unset*  | Own topics and entities for this speaker, needed when several share a broker. See [home-assistant.md](home-assistant.md#more-than-one-speaker). |
 
 If the file has a `[homeassistant]` section, it must contain `enabled`. The same goes for `[wyoming]`.
 

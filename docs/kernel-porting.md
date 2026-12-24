@@ -220,10 +220,9 @@ Physical Address    Size        Description
 0x12000000          0x0D600000  SHM region 1 (214 MB) — Marvell inter-processor shared memory
 0x1F600000          0x00900000  SHM region 2 (9 MB) — Marvell inter-processor shared memory
 
-Linux can use most of the 512 MB: a speaker measured in December 2026 reports 451 MB
-(MemTotal: 462308 kB). An older reading showed 248 MB (MemTotal: 253952 kB), as if the two SHM
-regions (214 + 9 MB, Galois SHM driver, AMP/fusion IPC) were held back completely.
-The 6.1 kernel does not use SHM and can reclaim this memory.
+A speaker running Encore on the stock kernel reports 451 MB to Linux (MemTotal: 462308 kB,
+measured in December 2026). An earlier version of this page gave 248 MB (MemTotal: 253952 kB).
+The source of that number isn't known.
 
 MMIO Regions (from /proc/iomem):
 0xF7AB0000          0x200       mmc1 (SDHCI)

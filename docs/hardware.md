@@ -432,19 +432,13 @@ from `/dev/mtd1` and creates MTD sub-partitions in userspace.
 | SHM region 1 | 0x12000000 | 214 MB | Galois SHM driver — AMP/fusion IPC |
 | SHM region 2 | 0x1F600000 | 9 MB | Galois SHM driver — AMP/fusion IPC |
 
-The speaker has **512 MB** of RAM, and Linux can use most of it: a speaker measured in December 2026
-reports 451 MB (MemTotal: 462308 kB). An older reading showed only 248 MB (MemTotal: 253952 kB), as if
-all of the SHM regions (214 + 9 = 223 MB) were held back. Check yours with `grep MemTotal /proc/meminfo`.
+The speaker has **512 MB** of RAM. A speaker running Encore reports **451 MB** to Linux
+(MemTotal: 462308 kB, measured in December 2026). An earlier version of this page gave 248 MB
+(MemTotal: 253952 kB). The source of that number isn't known. Check yours with
+`grep MemTotal /proc/meminfo`.
 
-Nobody knows for sure what the rest is for. One guess is that it is shared with the GPU, which Encore
-never starts.
-
-The SHM regions are meant for Marvell's AMP framework and IPC with the **ZSP media co-processor** (Xtensa-based, MMIO
-0xF7C00000). The ZSP handles video decode/post-processing on Berlin media players via ICC
-(Inter-CPU Communication) message queues through shared memory. On the Invoke (no display),
-the ZSP is almost certainly idle, so any memory held back for it is wasted. The stock `ampservice`
-process (438 MB VSIZE) maps these regions. The 6.1 kernel does not need them and can reclaim
-the full 512 MB. 
+The SoC also has a **ZSP** co-processor (MMIO 0xF7C00000), which is separate from the ADSP-21489
+on the amplifier board.
 
 >**TODO:** test RAM continuity over time at high addresses to see if memory is being shared with hardware. e.g. through the backplane connector to the AMP or if the co-processor always uses memory.
 

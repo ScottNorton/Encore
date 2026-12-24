@@ -52,10 +52,19 @@ pub fn render(container: &web_sys::Element) {
     dom::set_style(&spacer, "flex", "1");
     dom::append(&filter_bar, &spacer);
 
+    // Refresh button (re-fetches /api/logs without reloading the browser)
+    let refresh_btn = dom::el("button", "btn btn-sm", Some("Refresh"));
+    dom::on_click(&refresh_btn, || {
+        HISTORY_LOADED.with(|loaded| loaded.set(false));
+        fetch_log_history();
+    });
+    dom::append(&filter_bar, &refresh_btn);
+
     // Clear button
     let clear_btn = dom::el("button", "btn btn-sm", Some("Clear"));
     dom::on_click(&clear_btn, || {
         LOG_BUFFER.with(|b| b.borrow_mut().clear());
+        HISTORY_LOADED.with(|loaded| loaded.set(false));
         if let Some(el) = dom::get_el("log-output") {
             dom::clear(&el);
         }
@@ -77,16 +86,15 @@ pub fn render(container: &web_sys::Element) {
     dom::set_class(&stats, "flex gap-12 mt-8 text-sm text-muted");
     dom::append(container, &stats);
 
-    // Render existing buffer
-    render_log_output();
+    // Render existing buffer directly into `output` (works even before container is mounted)
+    render_log_output_into(&output);
 
-    // Fetch log history from server on first render
-    HISTORY_LOADED.with(|loaded| {
-        if !loaded.get() {
-            loaded.set(true);
-            fetch_log_history();
-        }
-    });
+    // Fetch log history from server if not yet loaded (or if buffer is empty)
+    let should_fetch =
+        HISTORY_LOADED.with(|loaded| !loaded.get()) || LOG_BUFFER.with(|b| b.borrow().is_empty());
+    if should_fetch {
+        fetch_log_history();
+    }
 }
 
 fn is_level_enabled(level: &str) -> bool {
@@ -109,36 +117,40 @@ fn level_class(level: &str) -> &'static str {
 
 fn render_log_output() {
     if let Some(el) = dom::get_el("log-output") {
-        dom::clear(&el);
-        LOG_BUFFER.with(|b| {
-            let buf = b.borrow();
-            if buf.is_empty() {
-                let placeholder = dom::el("span", "text-muted", Some("Waiting for log entries..."));
-                dom::append(&el, &placeholder);
-                return;
-            }
-            for line in buf.iter() {
-                if !is_level_enabled(&line.level) {
-                    continue;
-                }
-                let entry = dom::create_div();
-                let cls = level_class(&line.level);
-                if !cls.is_empty() {
-                    dom::set_class(&entry, cls);
-                }
-                let ts = format_timestamp(line.timestamp_ms);
-                let text = format!(
-                    "{} {:>5} {} \u{2014} {}",
-                    ts, line.level, line.target, line.message
-                );
-                dom::set_text(&entry, &text);
-                dom::append(&el, &entry);
-            }
-        });
-        // Auto-scroll to bottom
-        let scroll_height = el.scroll_height();
-        el.set_scroll_top(scroll_height);
+        render_log_output_into(&el);
     }
+}
+
+fn render_log_output_into(el: &web_sys::Element) {
+    dom::clear(el);
+    LOG_BUFFER.with(|b| {
+        let buf = b.borrow();
+        if buf.is_empty() {
+            let placeholder = dom::el("span", "text-muted", Some("Waiting for log entries..."));
+            dom::append(el, &placeholder);
+            return;
+        }
+        for line in buf.iter() {
+            if !is_level_enabled(&line.level) {
+                continue;
+            }
+            let entry = dom::create_div();
+            let cls = level_class(&line.level);
+            if !cls.is_empty() {
+                dom::set_class(&entry, cls);
+            }
+            let ts = format_timestamp(line.timestamp_ms);
+            let text = format!(
+                "{} {:>5} {} \u{2014} {}",
+                ts, line.level, line.target, line.message
+            );
+            dom::set_text(&entry, &text);
+            dom::append(el, &entry);
+        }
+    });
+    // Auto-scroll to bottom
+    let scroll_height = el.scroll_height();
+    el.set_scroll_top(scroll_height);
 }
 
 /// Format epoch millis as local time HH:MM:SS.
@@ -202,11 +214,13 @@ fn fetch_log_history() {
             }
         };
         let resp: web_sys::Response = resp_val.unchecked_into();
+        if !resp.ok() {
+            show_history_error();
+            return;
+        }
         // Body-read failures (a WiFi drop mid-transfer rejects the text()
         // promise) must render the retryable error card like the other error
-        // paths — a bare `return` here left the viewer stuck on the "Waiting for
-        // log entries…" placeholder with no retry (HISTORY_LOADED is latched, so
-        // re-navigating never re-fetches).
+        // paths.
         let text_val = match resp.text() {
             Ok(promise) => match JsFuture::from(promise).await {
                 Ok(v) => v,
@@ -232,6 +246,7 @@ fn fetch_log_history() {
             if entries.is_empty() {
                 return;
             }
+            HISTORY_LOADED.with(|loaded| loaded.set(true));
             LOG_BUFFER.with(|b| {
                 let mut buf = b.borrow_mut();
                 // Only prepend history entries older than what WS already delivered

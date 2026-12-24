@@ -1181,8 +1181,7 @@ impl Subsystem for GroupSubsystem {
                                     // Anti-loop: don't apply if we originated this
                                     if originator != self.peer_id {
                                         info!("Group: volume sync from {}: {}", originator, master_volume);
-                                                                                self.volume.set_here(master_volume);
-
+                                        self.volume.set_here(master_volume);
                                     }
                                 }
                                 GroupPacket::PlayPause { source: _, action } => {
@@ -1325,7 +1324,7 @@ impl Subsystem for GroupSubsystem {
                                 release_leadership_at = Some(Instant::now() + LEADERSHIP_RELEASE_GRACE);
                             }
                         }
-                                                GroupCmd::ShareVolume(vol) => {
+                        GroupCmd::ShareVolume(vol) => {
                             // Broadcast to all peers (with originator for anti-loop)
                             let sync_pkt = GroupPacket::VolumeSync {
                                 master_volume: vol,
@@ -1368,8 +1367,7 @@ impl Subsystem for GroupSubsystem {
                         GroupCmd::SetPartyMode(enabled) => {
                             info!("Group: SetPartyMode({})", enabled);
                             self.party_mode = enabled;
-                                                        let _ = self.settings.change(|c| c.group.party_mode = enabled);
-
+                            let _ = self.settings.change(|c| c.group.party_mode = enabled);
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetMeshEnabled(enabled) => {

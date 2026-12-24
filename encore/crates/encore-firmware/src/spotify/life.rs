@@ -655,13 +655,12 @@ impl Spotify {
                     }
                 }
                 Ok(()) = self.links.settings.changed() => {
-                                        let new = self.links.settings.borrow_and_update().clone();
+                    let new = self.links.settings.borrow_and_update().clone();
                     restart = new.need_restart_from(settings);
                     // A new name has to wait for the restart, but hiding doesn't.
                     if !restart || new.hidden {
                         self.announce(session.door);
                     }
-
                 }
                 Ok(()) = self.plug.volume.level.changed() => {
                     let level = *self.plug.volume.level.borrow_and_update();

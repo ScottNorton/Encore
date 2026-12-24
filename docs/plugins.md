@@ -112,10 +112,11 @@ listed below.
 - **It checks everything that comes over the network**, and refuses what it doesn't understand. There
   is no login on the home network, so assume that anyone can send anything.
 - **It doesn't log what people listen to.**
-- **It limits its memory.** The speaker has 512 MB for everything. Limit every buffer
-  that someone else fills.
-- **It can fail.** After an error or a panic it goes silent and is started again, three times at
-  most. The other services don't notice.
+- **It limits its memory.** The speaker has 512 MB for everything. Limit every buffer that someone
+  else fills.
+- **It is silent while another speaker of the group leads** (`plug.following`).
+- **It can fail.** After an error or a panic it goes silent and is started again. If that happens three
+  times, it waits until someone uses its switch. The other services don't notice.
 
 Music services get no access to the microphones. A `Plug` has none, and a pull request that adds one
 to a music service won't be merged.
@@ -128,6 +129,16 @@ each.
 
 The button on top belongs to whoever plays, or else to whoever played last. In a
 [group](groups.md), it belongs to the speaker that leads.
+
+## The volume
+
+There is one for the whole speaker. A service whose app has a volume slider follows
+`plug.volume.level`, and passes on what someone does there:
+
+- `volume.set` also changes the other speakers of the group. That is right for a slider that someone
+  moves for the music.
+- `volume.set_here` only changes this speaker. That is right for something that also sends its volume
+  by itself, like a phone when it connects.
 
 ## What the dashboard and others send
 

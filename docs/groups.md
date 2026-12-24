@@ -59,7 +59,7 @@ current leader's score is within 20% of the best candidate.
 |------|----------|
 | **Standalone** | Normal operation |
 | **Leader** | Taps the audio mixer, sends 10ms audio chunks (480 stereo frames at 48 kHz) to all followers with a `play_at` timestamp. |
-| **Follower** | Receives audio chunks, buffers them in a jitter buffer, and feeds them to the local mixer. Local sources (Spotify, Bluetooth) continue playing alongside group audio -- they are not suspended. |
+| **Follower** | Receives audio chunks, buffers them in a jitter buffer, and feeds them to the local mixer. Its own [music services](plugins.md) are silent. Starting music on a follower makes that speaker the leader. |
 
 The leader sets each chunk's `play_at` timestamp by adding a playout lead to
 the current clock. This lead gives followers time to receive, buffer, and

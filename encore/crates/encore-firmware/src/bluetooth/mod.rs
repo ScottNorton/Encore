@@ -809,7 +809,6 @@ impl BluetoothSubsystem {
                 remote.set_position(position_ms);
                 remote.duration_ms = duration_ms;
             }
-
             (_, None) => return,
         }
         self.show_playing();

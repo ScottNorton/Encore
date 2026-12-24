@@ -101,9 +101,10 @@ everything else on the speaker runs as root. So Encore trusts it with as little 
 - Its processes, open files and folders have limits. Encore ends it when the speaker gets short of
   memory, and if the memory runs out all at once, it is the first to go.
 - It can't use the dashboard's API, which trusts everyone on the home network.
-- Nothing can keep it from connecting to other services on the speaker, such as SSH, whose password
-  is public. But a guard looks for that ten times a second for as long as the player's folder
-  exists, and ends the player at once.
+- Nothing can keep it from connecting to other services on the speaker, such as SSH, and a speaker
+  without a password of its own may still accept the old one, which is public. But a guard looks for
+  such connections ten times a second for as long as the player's folder exists, and ends the player
+  at once.
 - Ending it ends every process of its user at the same moment, whatever they do to hide.
 - Its own messages only reach the log when they are about a problem, without anything in quotes,
   and not more than a dozen in five minutes. Once someone has signed in, only known technical words

@@ -321,8 +321,9 @@ pub fn hand_over(file: &fs::File) -> io::Result<()> {
 }
 
 /// Watches Soloist for as long as its room exists. Connections to other parts of this speaker
-/// can't be prevented, and everyone knows the SSH password. But they can be noticed and cut off
-/// before they are of any use. This has a thread of its own, so that nothing can hold it up.
+/// can't be prevented, and without an SSH password of its own it may still accept the old one, which
+/// everyone knows. But they can be noticed and cut off before they are of any use. This has a thread
+/// of its own, so that nothing can hold it up.
 struct Guard {
     watch: Arc<Watch>,
     thread: Option<JoinHandle<()>>,

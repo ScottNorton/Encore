@@ -471,10 +471,11 @@ anyone wants to recreate the original behavior.
 |-----------|--------|
 | TouchShortPress | Play/pause |
 | TouchLongPress | Voice trigger (push-to-talk) |
-| BluetoothShort | Toggle Bluetooth pairing |
+| BluetoothShort | Logged only |
 | BluetoothLong | Logged only (reserved) |
 | MicShort | Toggle mic mute |
 | MicLong | Enter WiFi setup / AP mode |
+| BtMicCombo (Bluetooth + mic held) | Logged only |
 | ResetShort / ResetLong | Logged only (the reset itself is handled in hardware) |
 | VolumeUp(n) / VolumeDown(n) | Adjust volume by `volume_ring_step` (default 2) per step, show LED arc |
 

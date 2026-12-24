@@ -22,7 +22,6 @@ Power on
     → /sbin/mount_partition.sh  — OUR MAIN ENTRY POINT
       → mount /factory_setting and /lsync (persistent storage)
       → wpa_supplicant_setup.sh (stock WiFi init)
-      → start_ap.sh &             (backgrounded — always-on AP: Invoke-XXXX)
       → auto_wifi_firewall.sh &   (backgrounded — connect WiFi + activate firewall)
       → usb_gadget.sh &           (backgrounded — USB RNDIS gadget: usb0 at 10.55.55.1)
       → encore_supervisor.sh      (foreground — watchdog + crash monitor + Encore launch)
@@ -53,15 +52,16 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `led.rs` | LED animation (13 of 15 LEDs controlled, 30fps), MCU events | no |
 | `group/` | Multi-speaker sync: mDNS discovery, leader/follower, clock sync, jitter buffer | no |
 | `wakeword/` | Wake word framework (pluggable detector trait, stub currently) | no |
+| `sense.rs` | Optional: watches the microphone level and reports quiet, activity, and loud sounds over MQTT | no |
 
 ### Hardware Constraints
 
 The Marvell 88W8887 wireless module (inside a Libre Wireless LS9AD combo module) is a **single-radio chip** shared between WiFi station (STA) mode and the access point (AP). This creates a fundamental constraint:
 
 - **Band conflict**: If the WiFi STA connects on 5 GHz, the 2.4 GHz AP dies after approximately 35 seconds. The radio cannot simultaneously operate on two different frequency bands.
-- **Auto band matching**: The AP startup script (`start_ap.sh`) detects which band the STA is connected on and starts the AP on the same frequency range. If WiFi is on 5 GHz, the AP also uses 5 GHz (same channel range), avoiding the cross-band conflict.
-- **AP-only mode**: When no WiFi STA is connected (first boot or no saved credentials), the AP runs on 2.4 GHz by default for maximum client compatibility.
-- **Practical impact**: Clients that only support 2.4 GHz cannot reach the AP while the speaker is connected to a 5 GHz WiFi network. Use a 2.4 GHz WiFi network if you need the AP accessible from all devices.
+- **Auto band matching**: Encore, and the recovery script `start_ap.sh`, detect which band the STA is connected on and start the AP on the same frequency range. If WiFi is on 5 GHz, the AP also uses 5 GHz (same channel range), avoiding the cross-band conflict.
+- **When the AP is up**: Encore runs it when there is no WiFi connection (first boot, no saved network, or the connection is lost), on 2.4 GHz so every client can join. Once the speaker is on your WiFi, Encore switches the AP off. `start_ap.sh` brings it up in safe mode, when Encore isn't running.
+- **Practical impact**: Clients that only support 2.4 GHz cannot reach an AP that runs next to a 5 GHz WiFi connection.
 
 ### USB Network Gadget
 
@@ -78,10 +78,12 @@ The supervisor (`encore_supervisor.sh`) manages Encore's lifecycle:
 1. Opens `/dev/watchdog` immediately (prevents reboot from prior crash)
 2. 5-second safety delay (SSH window for emergency disable)
 3. Releases watchdog to Encore (magic close)
-4. Runs primary binary (staged OTA → dev binary → rootfs binary)
+4. Runs the primary binary: `/lsync/encore/encore` (installed by an OTA update) if there is one, otherwise the rootfs binary `/usr/bin/encore`
 5. If primary crashes fast (<5 min) → quarantine it, try fallback (rootfs binary)
 6. If fallback also crashes fast → **safe mode** (supervisor pets watchdog, device stays alive for AP SSH recovery)
-7. If Encore runs 5+ minutes → stable run, auto-restart on exit, promote staged OTA binary
+7. If Encore runs 5+ minutes → stable run, auto-restart on exit
+
+A staged update (`/lsync/encore/encore_next`) is put in place by `mount_partition.sh` at the next boot, before the supervisor starts. If it crashes fast, step 5 takes it out again.
 
 Safe mode keeps the device accessible via SSH so you can upload a new binary or investigate logs.
 The AP is kept active for remote access.
@@ -100,10 +102,12 @@ Configuration: `/lsync/encore/config.toml` (TOML format, read by Encore at start
 
 The firewall (`S01firewall` + Encore's `network/firewall.rs`) implements:
 - **Outbound**: ALLOW ALL — needed for Spotify CDN, MQTT broker, NTP
-- **Inbound**: DROP by default, ACCEPT from LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+- **Inbound**: DROP by default, ACCEPT from LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x, 169.254.x.x) and for replies to connections the speaker opened
 - **DHCP and mDNS**: Always allowed (Spotify Connect discovery)
 
-**Note**: The `iptables` binary is missing from the stock rootfs. Firewall rules in `S01firewall` and Encore's `firewall.rs` silently fail if iptables is not present. The device still benefits from having no listening services on non-LAN ports, but active packet filtering is not enforced without iptables.
+`iptables` is part of the stock rootfs, and the rules have been checked on a real speaker. The stock kernel has no `conntrack` module, so Encore uses the older `state` module to let replies in. If one of the LAN rules can't be set, Encore leaves inbound traffic open instead of locking you out, and writes a warning to the log.
+
+The firewall only keeps out connections from outside your network. Every device on your own network can reach the dashboard.
 
 ## REST API
 
@@ -127,16 +131,17 @@ rejected, and CORS is limited to that same allowlist.
 | `/api/update` | POST | Upload Encore binary (staged to `/lsync/encore/encore_next`) |
 | `/api/firmware/flash` | POST | Upload SquashFS rootfs and flash to NAND |
 | `/api/reboot` | POST | Sync filesystems and reboot |
+| `/api/factory-reset` | POST | Delete the settings and the saved WiFi network, then reboot into setup mode |
 | `/api/setup` | GET | Check setup mode status |
 | `/api/setup/complete` | POST | Finalize first-boot setup |
 | `/ca.crt` | GET | Download TLS CA certificate |
-| `/api/ws` | GET | WebSocket upgrade for real-time telemetry |
+| `/ws` | GET | WebSocket upgrade for real-time telemetry |
 
 Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](troubleshooting.md).
 
 ## WebSocket Protocol
 
-The WebSocket at `/api/ws` carries bidirectional messages:
+The WebSocket at `/ws` carries bidirectional messages:
 
 - **ServerMsg** (firmware → dashboard): system status, subsystem health, audio levels,
   spectrum/waveform data, track changes, Bluetooth events, LED state, crash reports,
@@ -153,10 +158,10 @@ type definitions.
 
 The web dashboard is a single-page WASM application (`encore-wasm` crate) embedded in the Encore binary via `rust-embed`. It provides:
 
-- 8 tab pages: dashboard, assistant, spotify, audio, lights, bluetooth, speakers, network — the spotify, bluetooth, and speakers tabs are hidden when their subsystems are disabled in config. Setup is a separate full-screen mode (hides tab navigation) shown on first boot.
-- 7 gear-menu panels: config, health, crashes, logs, update, reboot, about
+- 5 pages: Stage, Sound, Lights, Groups, Settings. Setup is a separate full-screen mode (hides the navigation) shown on first boot.
+- Settings holds Network, Devices (Bluetooth), Integrations (Home Assistant and voice), and System. System holds Status, Health, Logs, Crash log, Firmware update, Reboot, About, Appearance, and Advanced (the full configuration editor).
 - Canvas 2D graphics: LED ring visualization, VU meter, EQ curve, sparkline, knob
-- Real-time telemetry via WebSocket (`/api/ws`)
+- Real-time telemetry via WebSocket (`/ws`)
 - PWA with offline support
 
 ## Wake Word Framework
@@ -205,15 +210,15 @@ The `group/` subsystem enables synchronized audio playback across multiple Encor
 
 Speakers advertise and browse for `_encore-group._tcp.local.` mDNS services. TXT records carry the peer ID, group name, and channel assignment. The mDNS responder parses response packets for PTR, SRV, TXT, and A/AAAA records, with DNS name compression (0xC0 pointer) support. Active PTR queries are sent every 30 seconds. Speakers filter out their own advertisements.
 
-For cross-subnet discovery (where mDNS doesn't reach), static bootstrap peers can be listed in `config.toml` under `[group] peers = ["ip:port", ...]`. These are reconnected automatically using a gossip protocol that propagates peer lists.
+For cross-subnet discovery (where mDNS doesn't reach), static bootstrap peers can be listed in `config.toml` under `[group] peers = ["192.168.2.50", ...]` (IP addresses only, no port). These are reconnected automatically using a gossip protocol that propagates peer lists.
 
 ### Leader Election
 
-When audio starts playing on a speaker, it triggers a leader election. The election uses RTT-based scoring — the speaker with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Only Spotify and Bluetooth audio sources trigger elections; Wyoming TTS playback does not.
+When audio starts playing on a speaker, it triggers a leader election. A speaker that is playing something always beats one that isn't. Between speakers that are both playing, the one with the lowest network latency to its peers wins. Uptime and stability bonuses prevent unnecessary failover. Elections have a cooldown period to avoid rapid re-elections. Only Spotify and Bluetooth audio sources trigger elections; Wyoming TTS playback does not.
 
 ### Audio Streaming
 
-The leader captures audio from the mixer and sends it as `AudioChunk` packets (480 samples per chunk, 48kHz stereo S32_LE) to all followers via TCP port 48200. Followers use a jitter buffer with channel routing (stereo, left-only, or right-only). On packet loss the follower fills the gap with exact-length silence so the beat never slips, and chunks are de-duplicated and stale ones rejected by sequence number. There is no audio time-stretching. Clocks are kept in sync with a min-RTT plus skew estimator (offset and RTT smoothed across samples), so playback timing tracks the leader without resampling. A relay tree is present in the wire protocol but inactive in v1: the leader does not currently compute or send relay assignments.
+The leader captures audio from the mixer and sends it as `AudioChunk` packets (144 stereo frames, 3 ms per chunk, 48kHz S32_LE) to all followers via UDP port 48201. Control messages use TCP port 48200. Followers use a jitter buffer with channel routing (stereo, left-only, or right-only). On packet loss the follower fills the gap with exact-length silence so the beat never slips, and chunks are de-duplicated and stale ones rejected. The clocks are matched over UDP, and also through the time counter of the WiFi access point when both speakers can read it. If playback drifts by more than a few milliseconds, the follower drops or repeats single frames to catch up. A relay tree is present in the wire protocol but inactive in v1: the leader does not currently compute or send relay assignments.
 
 ### Limitations
 

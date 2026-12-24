@@ -371,10 +371,11 @@ impl Watch {
                 ours = own_addresses().unwrap_or(ours);
             }
             round += 1;
-            let breach = match tcp_tables() {
-                Ok(tables) => {
+            let breach = match tcp_tables().and_then(|tcp| Ok((tcp, udp_tables()?))) {
+                Ok((tcp, udp)) => {
                     blind = 0;
-                    system::trespasses(&tables, UID, &ours, &reserved)
+                    system::trespasses(&tcp, UID, &ours, &reserved)
+                        || system::poses(&udp, UID, &reserved)
                 }
                 // It mustn't stay out of sight for long.
                 Err(_) => {
@@ -416,11 +417,18 @@ pub fn is_here(address: IpAddr) -> bool {
 
 /// The kernel's lists of connections, for IPv4 and IPv6. The second is empty without IPv6.
 pub fn tcp_tables() -> io::Result<[String; 2]> {
-    let read = |list| match fs::read_to_string(list) {
+    Ok([read_table("tcp")?, read_table("tcp6")?])
+}
+
+fn udp_tables() -> io::Result<[String; 2]> {
+    Ok([read_table("udp")?, read_table("udp6")?])
+}
+
+fn read_table(name: &str) -> io::Result<String> {
+    match fs::read_to_string(Path::new("/proc/net").join(name)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         read => read,
-    };
-    Ok([read("/proc/net/tcp")?, read("/proc/net/tcp6")?])
+    }
 }
 
 /// The addresses of this speaker, by network interface.

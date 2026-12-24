@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tracing::{info, trace, warn};
@@ -183,22 +183,14 @@ impl PeerManager {
     }
 
     /// Lets other speakers in. Soloist runs on this speaker, too, and has no business here.
-    pub fn listen(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    pub fn listen(
+        &self,
+        mut ports: Ports,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let (us, event_tx) = (self.us.clone(), self.event_tx.clone());
         let failures = self.failures.clone();
         async move {
-            let mut has_failed = false;
-            let listener = loop {
-                match TcpListener::bind((HERE, GROUP_PORT)).await {
-                    Ok(listener) => break listener,
-                    Err(e) if !has_failed => {
-                        warn!("Group: port {GROUP_PORT} isn't free, trying again: {e}");
-                        has_failed = true;
-                    }
-                    Err(_) => {}
-                }
-                sleep(Duration::from_secs(5)).await;
-            };
+            let listener = ports.control().await;
             info!("Group: listening on port {}", GROUP_PORT);
             serve(listener, is_welcome, us, event_tx, failures).await
         }
@@ -341,12 +333,71 @@ async fn connect(to: SocketAddr) -> io::Result<TcpStream> {
 
 /// Keeps the ports while groups are off. Otherwise, another program on this speaker could take
 /// them, and other speakers would mistake it for this one.
-pub fn hold_ports() -> (Option<TcpSocket>, Option<std::net::UdpSocket>) {
-    let tcp = TcpSocket::new_v4().ok();
-    // It doesn't listen, so whoever connects is turned away as if nobody was there.
-    let tcp = tcp.filter(|s| s.bind((HERE, GROUP_PORT).into()).is_ok());
-    let udp = std::net::UdpSocket::bind((HERE, GROUP_AUDIO_PORT));
-    (tcp, udp.ok())
+#[derive(Default)]
+pub struct Ports {
+    /// It doesn't listen, so whoever connects is turned away as if nobody was there.
+    tcp: Option<TcpSocket>,
+    udp: Option<UdpSocket>,
+}
+
+impl Ports {
+    pub async fn hold() -> Ports {
+        let tcp = || {
+            let tcp = TcpSocket::new_v4()?;
+            tcp.bind((HERE, GROUP_PORT).into())?;
+            Ok(tcp)
+        };
+        let warn = |e: &io::Error| warn!("Group: could not hold a port: {e}");
+        Ports {
+            tcp: patiently(tcp).await.inspect_err(warn).ok(),
+            udp: patiently(sound_port).await.inspect_err(warn).ok(),
+        }
+    }
+
+    /// The one for sound, which has to be this one: the others send there, and the firewall lets
+    /// nothing else through.
+    pub async fn sound(&mut self) -> io::Result<UdpSocket> {
+        match self.udp.take() {
+            Some(held) => Ok(held),
+            None => patiently(sound_port).await,
+        }
+    }
+
+    async fn control(&mut self) -> TcpListener {
+        if let Some(Ok(listener)) = self.tcp.take().map(|held| held.listen(128)) {
+            return listener;
+        }
+        let mut has_failed = false;
+        loop {
+            match TcpListener::bind((HERE, GROUP_PORT)).await {
+                Ok(listener) => return listener,
+                Err(e) if !has_failed => {
+                    warn!("Group: port {GROUP_PORT} isn't free, trying again: {e}");
+                    has_failed = true;
+                }
+                Err(_) => {}
+            }
+            sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+fn sound_port() -> io::Result<UdpSocket> {
+    let socket = std::net::UdpSocket::bind((HERE, GROUP_AUDIO_PORT))?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket)
+}
+
+/// Right after a restart, a port may not be free yet.
+async fn patiently<T>(bind: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..20 {
+        match bind() {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            done => return done,
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    bind()
 }
 
 async fn serve(

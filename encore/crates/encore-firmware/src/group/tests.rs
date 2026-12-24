@@ -165,4 +165,23 @@ async fn a_crowd_cant_take_over() {
     };
     let (ended, ()) = tokio::join!(group.run(context()), again);
     ended.unwrap();
+
+    // While groups are off, nobody else gets the ports, and nobody gets in.
+    let off = async {
+        let (tx, rx) = mpsc::channel(8);
+        group.enabled = false;
+        group.cmd_rx = rx;
+        let running = group.run(context());
+        let trying = async {
+            sleep(Duration::from_millis(300)).await;
+            let here = Ipv4Addr::LOCALHOST;
+            assert!(TcpStream::connect((here, GROUP_PORT)).await.is_err());
+            assert!(UdpSocket::bind((here, GROUP_AUDIO_PORT)).await.is_err());
+            tx.send(GroupCmd::SetEnabled(true)).await.unwrap();
+            join(1, &GroupPacket::Heartbeat).await;
+            stop.send(()).unwrap();
+        };
+        tokio::join!(running, trying).0
+    };
+    off.await.unwrap();
 }

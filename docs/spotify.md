@@ -110,7 +110,8 @@ everything else on the speaker runs as root. So Encore trusts it with as little 
   without a password of its own may still accept the old one, which is public. But a guard looks for
   such connections ten times a second for as long as the player's folder exists, and ends the player
   at once. It does the same if the player is connected to one of the TCP ports above on another
-  device, or waits at a port that belongs to Encore.
+  device, or uses a port that belongs to Encore. The dashboard is left out, because it turns the
+  player away itself, and ad blockers for the whole home can lead the player there by mistake.
 - Ending it ends every process of its user at the same moment, whatever they do to hide.
 - Its own messages only reach the log when they are about a problem, without anything in quotes,
   and not more than a dozen in five minutes. Once someone has signed in, only known technical words
@@ -120,10 +121,15 @@ What this doesn't cover:
 
 - **IPv6.** The speaker's kernel can't block anything there. Encore's own servers don't use it, so
   the dashboard and groups of other speakers can't be reached that way, but other devices can. There
-  is only the guard, which has to notice the connection first.
+  is only the guard, which has to notice the connection first, and doesn't look at web pages.
+- **Public or shared addresses at home.** The firewall only knows the usual private ones, such as
+  `192.168.x.x`.
 - **Other ports at home,** for example of a printer, a media server or an MQTT broker. The player can
   connect to those like any other device in the network.
 - **A speaker whose voice assistant or dashboard uses another port** than usual.
+
+If your router sends all web traffic through a proxy at home, or your DNS server says that Spotify is
+at a private address, the player can't get there.
 
 At its start, the log says whether the firewall blocks these ports, and when Spotify starts, whether
 that has been tried and works.

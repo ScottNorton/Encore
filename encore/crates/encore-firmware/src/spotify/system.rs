@@ -4,7 +4,7 @@ use crate::home::{is_private, GROUP, SERVICES};
 use crate::plugin::quota::Quota;
 use std::net::{IpAddr, SocketAddr};
 
-/// One line of `/proc/net/tcp` or `tcp6`.
+/// One line of `/proc/net/tcp` or `tcp6`. Those for UDP look the same.
 struct Tcp {
     local: (IpAddr, u16),
     remote: (IpAddr, u16),
@@ -40,7 +40,8 @@ fn sockets(table: &str) -> impl Iterator<Item = Tcp> + '_ {
             local: place(field[1])?,
             remote: place(field[2])?,
             listens: field[3] == "0A",
-            stands: field[3] == "01",
+            // Established, or only one side has finished.
+            stands: matches!(field[3], "01" | "04" | "05" | "08" | "09" | "0B"),
             owner: field[7].parse().ok().filter(|_| open),
         })
     })
@@ -75,22 +76,26 @@ pub fn reserved_ports(list: &str) -> Vec<u16> {
 
 /// Whether `uid` does something that a player has no reason for:
 ///
-/// - connecting to something else that runs on this speaker, such as SSH,
+/// - connecting to something else that runs on this speaker, such as SSH. The dashboard doesn't
+///   count, because it turns the player away itself. Ad blockers can lead there: they say that a
+///   name belongs to 0.0.0.0, and that is this speaker,
 /// - being connected to what another device at home is managed through. The firewall prevents that,
-///   but not over IPv6. Only trying to is fine, because nobody may be there,
+///   but not over IPv6. Only trying to is fine, because nobody may be there. Web pages don't count
+///   with IPv6, because ad blockers can lead there, too, and speakers have none,
 /// - waiting at a port that is Encore's. The kernel gives those to nobody who hasn't asked for them,
 /// - opening far more connections than it needs.
 ///
 /// `ours` are the addresses of this speaker.
 pub fn trespasses(tables: &[String], uid: u32, ours: &[IpAddr], reserved: &[u16]) -> bool {
     const DNS: u16 = 53;
+    const WEB: [u16; 2] = [80, 443];
     const MOST: usize = 500;
     // From all tables together: an IPv6 socket can lead to an IPv4 service, and the reverse.
     let all = || tables.iter().flat_map(|t| sockets(t));
     let doors: Vec<u16> = all()
         .filter(|s| s.listens && s.owner != Some(uid))
         .map(|s| s.local.1)
-        .filter(|port| *port != DNS)
+        .filter(|port| *port != DNS && !WEB.contains(port))
         .collect();
     let (its_doors, made): (Vec<Tcp>, Vec<Tcp>) = all()
         .filter(|s| s.owner == Some(uid))
@@ -103,10 +108,18 @@ pub fn trespasses(tables: &[String], uid: u32, ours: &[IpAddr], reserved: &[u16]
             if is_own(s.remote.0, ours) {
                 return doors.contains(&s.remote.1);
             }
-            // Phones connect to its doors, and may do so from any port.
-            let has_called = !its_doors.contains(&s.local.1);
-            s.stands && has_called && is_managed(s.remote.1) && is_near(s.remote.0, ours)
+            // Phones connect to its doors, but not from ports that only root can use.
+            let has_called = s.remote.1 < 1024 || !its_doors.contains(&s.local.1);
+            let is_ad = WEB.contains(&s.remote.1) && s.remote.0.is_ipv6();
+            let is_wrong = has_called && !is_ad && is_managed(s.remote.1);
+            s.stands && is_wrong && is_near(s.remote.0, ours)
         })
+}
+
+/// Whether `uid` has one of these ports for UDP, from `/proc/net/udp` and `udp6`.
+pub fn poses(tables: &[String], uid: u32, reserved: &[u16]) -> bool {
+    let mut all = tables.iter().flat_map(|t| sockets(t));
+    all.any(|s| s.owner == Some(uid) && reserved.contains(&s.local.1))
 }
 
 /// Whether this is an address of this speaker.
@@ -467,15 +480,33 @@ mod tests {
         );
         // A phone has connected to the player's own door, which is in `TCP`.
         let door = v4("10.0.2.15", 0xB000);
-        assert!(!caught(door, v4("10.0.2.16", 48200), "01", 5317));
+        assert!(!caught(door.clone(), v4("10.0.2.16", 48200), "01", 5317));
+        assert!(caught(door, v4("10.0.2.16", 443), "01", 5317), "no phone");
+        for half in ["04", "05", "08"] {
+            assert!(caught(me(), v4("10.0.2.16", 443), half, 5317), "{half}");
+        }
+        // An ad blocker leads it to this speaker's own dashboard, or to the router.
+        let dashboard = "   7: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 98 1 0 100 0 0 10 0\n";
+        let ad = format!(
+            "   9: {} {} 01 00000000:00000000 00:00000000 00000000 5317 0 99 1 0 100 0 0 10 0\n",
+            v4("127.0.0.1", 50_100),
+            v4("127.0.0.1", 443)
+        );
+        let table = TCP.to_string() + dashboard + &ad;
+        assert!(!trespasses(&[table], 5317, &ours, &[10700, 48200]));
 
         let me = || v6("2001:db8:1:2::5", 50_100);
         for near in ["fe80::7", "fd00::7", "2001:db8:1:2::7"] {
             assert!(caught(me(), v6(near, 22), "01", 5317), "{near}");
         }
         assert!(
-            !caught(me(), v6("2001:db8:1:3::7", 443), "01", 5317),
+            !caught(me(), v6("2001:db8:1:3::7", 22), "01", 5317),
             "the internet"
+        );
+
+        assert!(
+            !caught(me(), v6("fe80::7", 443), "01", 5317),
+            "an ad blocker"
         );
 
         let any = || v4("0.0.0.0", 0);
@@ -485,6 +516,11 @@ mod tests {
         );
         assert!(!caught(v4("0.0.0.0", 48200), any(), "0A", 0), "is Encore");
         assert!(!caught(v4("0.0.0.0", 48300), any(), "0A", 5317));
+        let line = |uid| {
+            format!("h\n 12: 00000000:BC49 00000000:0000 07 00000000:00000000 00:00000000 00000000 {uid} 0 77 2 0 0\n")
+        };
+        assert!(poses(&[line(5317)], 5317, &[48201]) && !poses(&[line(0)], 5317, &[48201]));
+        assert!(!poses(&[line(5317)], 5317, &[48200]));
         assert_eq!(reserved_ports("8928,48200-48201\n"), [8928, 48200, 48201]);
         assert!(reserved_ports("\n").is_empty());
     }

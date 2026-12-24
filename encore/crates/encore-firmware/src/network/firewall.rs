@@ -41,9 +41,16 @@ pub fn apply() -> Result<()> {
     iptables_run(&["-P", "FORWARD", "DROP"]);
     iptables_run(&["-P", "OUTPUT", "ACCEPT"]);
 
-    // Flush existing rules
-    iptables_run(&["-F"]);
-    iptables_run(&["-X"]);
+    // Flush existing rules. What keeps programs away from other devices stays if it is there, so
+    // that there is no moment without it.
+    let is_blocked = BLOCK.load(Ordering::Relaxed) != NO_BLOCK;
+    if is_blocked {
+        iptables_run(&["-F", "INPUT"]);
+        iptables_run(&["-F", "FORWARD"]);
+    } else {
+        iptables_run(&["-F"]);
+        iptables_run(&["-X"]);
+    }
 
     // Track whether critical ACCEPT rules succeed
     let mut accepts_ok = true;
@@ -102,7 +109,7 @@ pub fn apply() -> Result<()> {
         warn!("Firewall: critical ACCEPT rules failed, leaving INPUT=ACCEPT for safety");
     }
 
-    if stay_away() {
+    if is_blocked || stay_away() {
         info!("Firewall: other devices' dashboards, SSH and speaker groups are blocked");
     } else {
         warn!("Firewall: could NOT block other devices' dashboards, SSH and speaker groups");
@@ -110,6 +117,12 @@ pub fn apply() -> Result<()> {
 
     Ok(())
 }
+
+/// How other devices are blocked: not at all, by a refusal at once, or by silence.
+static BLOCK: AtomicU8 = AtomicU8::new(NO_BLOCK);
+const NO_BLOCK: u8 = 0;
+const REFUSED: u8 = 1;
+const SILENT: u8 = 2;
 
 /// Blocks new connections from here to what other devices at home are managed through. The rules
 /// only count once all of them are there. Returns whether they do.
@@ -123,24 +136,35 @@ fn stay_away() -> bool {
         iptables_ok(&rule)
     };
     // The program gets the same answer as if nobody was there, instead of having to wait.
-    let block =
-        |rule: &str| away(rule, "-j REJECT --reject-with tcp-reset") || away(rule, "-j DROP");
+    let mut how = REFUSED;
+    let mut block = |rule: &str| {
+        if away(rule, "-j REJECT --reject-with tcp-reset") {
+            return true;
+        }
+        how = SILENT;
+        away(rule, "-j DROP")
+    };
     let is_set = iptables_ok(&["-N", "away"])
         && SERVICES
             .iter()
             .all(|port| block(&format!("-p tcp --syn --dport {port}")))
         // Only root can use the other ports, and Encore does.
         && block(&format!("-p tcp --syn --sport 1024:65535 --dport {GROUP}"))
-        // This port is Encore's on every speaker.
-        && away(
-            &format!("-p udp --sport {GROUP_SOUND} --dport {GROUP_SOUND}"),
-            "-j RETURN",
-        )
-        && away(&format!("-p udp --dport {GROUP_SOUND}"), "-j DROP")
         && iptables_ok(&["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"])
+        // The sound of groups comes from Encore's port on every speaker. This is for all
+        // addresses, because some reach everyone at home at once. Ports that only root can use
+        // are for answers, for example about names.
+        && [(1024, GROUP_SOUND - 1), (GROUP_SOUND + 1, 65535)]
+            .iter()
+            .all(|(first, last)| {
+                let (from, to) = (format!("{first}:{last}"), GROUP_SOUND.to_string());
+                let rule = ["-A", "OUTPUT", "-p", "udp", "--sport", &from, "--dport", &to];
+                iptables_ok(&[&rule[..], &["-j", "DROP"]].concat())
+            })
         && HOME
             .iter()
             .all(|home| iptables_ok(&["-A", "OUTPUT", "-d", home, "-j", "away"]));
+    BLOCK.store(if is_set { how } else { NO_BLOCK }, Ordering::Relaxed);
     if !is_set {
         // Half of it would be hard to understand.
         iptables_run(&["-F", "OUTPUT"]);
@@ -150,9 +174,12 @@ fn stay_away() -> bool {
     is_set
 }
 
-/// Tries whether other devices are really blocked, and logs it if that is news. If they aren't,
-/// this asks for a device that hardly anyone has.
+/// Tries whether other devices are really refused, and logs it if that is news. If they aren't, this
+/// asks for a device that hardly anyone has.
 pub fn try_block() {
+    if BLOCK.load(Ordering::Relaxed) != REFUSED {
+        return; // the log says so already, or silence wouldn't prove anything
+    }
     static LAST: AtomicU8 = AtomicU8::new(0);
     const NOBODY: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 254);
     let blocked = [SERVICES[2], GROUP].iter().all(|port| {
@@ -255,6 +282,7 @@ mod tests {
         // It is applied again whenever that part of Encore restarts.
         for _ in 0..2 {
             apply().unwrap();
+            assert_eq!(BLOCK.load(Ordering::Relaxed), super::REFUSED);
         }
         for there in neighbors {
             for port in SERVICES {
@@ -274,18 +302,28 @@ mod tests {
         TcpStream::connect(own.local_addr().unwrap()).unwrap();
 
         // Sound for the group only comes from Encore's port.
-        let send = |from: u16| {
+        let send = |from: u16, to: &str| {
             let socket = UdpSocket::bind(("0.0.0.0", from)).unwrap();
-            socket.send_to(b"sound", ("192.168.77.2", GROUP_SOUND))
+            socket.set_broadcast(true).unwrap();
+            socket.send_to(b"sound", (to, GROUP_SOUND))
         };
-        assert!(send(GROUP_SOUND).is_ok());
-        assert!(send(0).is_err(), "sent from another port");
+        for to in [
+            "192.168.77.2",
+            "192.168.77.255",
+            "255.255.255.255",
+            "224.0.0.1",
+        ] {
+            assert!(send(GROUP_SOUND, to).is_ok(), "{to}");
+            assert!(send(0, to).is_err(), "sent to {to} from another port");
+        }
+        assert!(send(53, "192.168.77.2").is_ok(), "an answer");
         assert!(std::fs::read_to_string(RESERVED).unwrap().contains("48200"));
 
         // If one rule can't be set, everything is as if there were none.
         iptables_run(&["-F", "OUTPUT"]);
         assert!(!stay_away(), "that chain is there already");
         assert_eq!(knock("192.168.77.2", 443, 0), SILENCE);
+        assert_eq!(BLOCK.load(Ordering::Relaxed), NO_BLOCK);
         assert!(stay_away());
         assert_eq!(knock("192.168.77.2", 443, 0), REFUSED);
     }

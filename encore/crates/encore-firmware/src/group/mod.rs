@@ -28,7 +28,7 @@ use clock::ClockSync;
 use election::{ElectionAction, ElectionState, Zone};
 use encore_common::protocol::SubsystemState;
 use follower::JitterBuffer;
-use peer::{PeerEvent, PeerManager};
+use peer::{PeerEvent, PeerManager, Ports};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -615,9 +615,10 @@ impl Subsystem for GroupSubsystem {
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
         ctx.health.set_state(SubsystemState::Running);
 
+        let mut ports = Ports::default();
         if !self.enabled {
             info!("Group: disabled, waiting for enable");
-            let _held = peer::hold_ports();
+            ports = Ports::hold().await;
             loop {
                 tokio::select! {
                     cmd = self.cmd_rx.recv() => {
@@ -655,21 +656,10 @@ impl Subsystem for GroupSubsystem {
         // They end with this function. If it runs again, the ports have to be free.
         let mut servers = JoinSet::new();
 
-        // Start TCP listener
-        servers.spawn(peer_mgr.listen());
-
         // UDP socket for audio streaming (fire-and-forget, no backpressure)
-        let udp_socket = match UdpSocket::bind((peer::HERE, peer::GROUP_AUDIO_PORT)).await {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                warn!(
-                    "Group: failed to bind UDP audio port {}: {}, using random port",
-                    peer::GROUP_AUDIO_PORT,
-                    e
-                );
-                Arc::new(UdpSocket::bind((peer::HERE, 0)).await?)
-            }
-        };
+        let udp_socket = Arc::new(ports.sound().await?);
+        // Start TCP listener
+        servers.spawn(peer_mgr.listen(ports));
         info!(
             "Group: UDP audio socket bound to {:?}",
             udp_socket.local_addr()

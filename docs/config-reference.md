@@ -70,6 +70,7 @@ enabled = false
 
 [wyoming]
 enabled = false
+# allowed_ip = "192.168.1.10"   # your Home Assistant; required for voice
 # server_host = "ha.local"
 # server_port = 10300
 
@@ -292,10 +293,13 @@ Wyoming voice satellite protocol for Home Assistant voice pipelines.
 | Field         | Type           | Default | Description |
 |---------------|----------------|---------|-------------|
 | `enabled`     | bool           | `false` | Enable the Wyoming voice satellite. |
-| `server_host` | string or null | *unset* | Wyoming server hostname (your Home Assistant instance). |
-| `server_port` | u16 or null    | *unset* | Wyoming server port (typically `10300`). |
+| `allowed_ip`  | string or null | *unset* | IPv4 address of your Home Assistant, the only one that may connect. Host names are not accepted. |
+| `server_host` | string or null | *unset* | Not used. |
+| `server_port` | u16 or null    | *unset* | Not used. The speaker always listens on port 10700. |
 
-Wyoming changes currently require a reboot.
+The voice port is open only while `enabled` is `true` and `allowed_ip` is valid.
+Changes saved from the dashboard or the API take effect immediately; edits to the
+file need a reboot.
 
 ---
 

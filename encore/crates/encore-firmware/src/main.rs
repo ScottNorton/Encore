@@ -218,6 +218,16 @@ async fn main() -> anyhow::Result<()> {
         web.set_ap_active(ap_active.clone());
         web.set_safe_mode(safe_mode);
         web.set_boot_source(boot_source.clone());
+        // Who may use the voice satellite. Every way of saving settings updates it.
+        let (voice_access_tx, voice_access_rx) = tokio::sync::watch::channel(
+            encore_common::config::EncoreConfigFile::load(std::path::Path::new(
+                "/lsync/encore/config.toml",
+            ))
+            .unwrap_or_default()
+            .wyoming
+            .allowed_client(),
+        );
+        web.set_voice_access_tx(voice_access_tx.clone());
         let debug_state = Arc::new(debug::DebugState::new());
         web.set_debug_state(debug_state);
         let client_rx = web.take_client_rx();
@@ -284,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
         let sense_mic = audio.add_capture_consumer(audio::capture::CaptureChannel::Left);
         let playback_flag = audio.playback_active_flag();
         let mic_test_active = audio.mic_test_flag();
+        let mic_mute = audio.mic_mute(audio_cmd_tx.clone());
         let thermal_flag = audio.thermal_flag();
 
         mgr.start(Box::new(audio));
@@ -650,6 +661,7 @@ async fn main() -> anyhow::Result<()> {
 
         {
             let mut wyoming_sub = wyoming::WyomingSubsystem::new(
+                voice_access_rx,
                 wyoming_slot,
                 wyoming_mic,
                 Some(voice_cmd_tx),
@@ -788,11 +800,10 @@ async fn main() -> anyhow::Result<()> {
         // ── Button routing task ──
         if let Some(mut button_rx) = button_rx {
             let spotify_tx_btn = spotify_cmd_tx.clone();
-            let audio_tx_btn = audio_cmd_tx.clone();
+            let mic_mute_btn = mic_mute.clone();
             let led_tx_btn = led_tx.clone();
             let network_cmd_tx_btn = network_cmd_tx.clone();
             let group_tx_btn = group_cmd_tx.clone();
-            let mic_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
             tokio::spawn(async move {
                 use encore_common::protocol::SpotifyAction;
                 while let Some(action) = button_rx.recv().await {
@@ -815,12 +826,8 @@ async fn main() -> anyhow::Result<()> {
                             let _ = wyoming_trigger_tx.try_send(());
                         }
                         led::ButtonAction::MicToggle => {
-                            let current = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
-                            let toggled = !current;
-                            mic_muted.store(toggled, std::sync::atomic::Ordering::Relaxed);
-                            info!("Button: mic mute = {}", toggled);
-                            let _ = audio_tx_btn
-                                .try_send(audio::subsystem::AudioCmd::SetMicMute(toggled));
+                            let muted = mic_mute_btn.toggle();
+                            info!("Button: mic mute = {}", muted);
                         }
                         led::ButtonAction::WifiSetup => {
                             info!("Button: WiFi setup requested");
@@ -913,6 +920,7 @@ async fn main() -> anyhow::Result<()> {
                                 warn!("ClientMsg: config save failed: {}", e);
                             } else {
                                 info!("ClientMsg: config saved");
+                                wyoming::publish_access(&voice_access_tx, &cfg.wyoming);
                                 broadcast_config(&ws_tx_route);
                                 if let Some(ref tx) = led_tx_clone {
                                     let _ = tx.try_send(led::LedCmd::SetVolStep(vol_step));
@@ -1015,8 +1023,7 @@ async fn main() -> anyhow::Result<()> {
                                 audio_tx.try_send(audio::subsystem::AudioCmd::SetDspVolume(level));
                         }
                         ClientMsg::SetMicMute(muted) => {
-                            let _ =
-                                audio_tx.try_send(audio::subsystem::AudioCmd::SetMicMute(muted));
+                            mic_mute.set(muted);
                         }
                         // Hardware explorer: DAC register read (async with oneshot reply)
                         ClientMsg::DacRegRead { page, reg } => {

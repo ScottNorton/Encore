@@ -4,11 +4,13 @@
 //! These endpoints work independently of inter-subsystem channels.
 
 use axum::body::Bytes;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 const CONFIG_PATH: &str = "/lsync/encore/config.toml";
@@ -135,10 +137,14 @@ pub async fn config_handler() -> Json<Value> {
 /// back absent (or blanked). Absent/blank means "unchanged", not "clear" —
 /// clearing a stored secret requires editing config.toml directly.
 pub async fn config_save_handler(
+    State(state): State<Arc<super::AppState>>,
     Json(mut config): Json<EncoreConfigFile>,
 ) -> (StatusCode, Json<Value>) {
     let path = std::path::Path::new(CONFIG_PATH);
     if let Ok(existing) = EncoreConfigFile::load(path) {
+        // Absent keeps the stored address, as for the secrets below. Blank clears it.
+        let allowed_ip = &mut config.wyoming.allowed_ip;
+        *allowed_ip = allowed_ip.take().or(existing.wyoming.allowed_ip);
         keep_existing_secret(
             &mut config.network.wifi_password,
             &existing.network.wifi_password,
@@ -160,6 +166,13 @@ pub async fn config_save_handler(
     match config.save(path) {
         Ok(()) => {
             info!("API: config saved to {}", CONFIG_PATH);
+            crate::wyoming::publish_access(&state.voice_access_tx, &config.wyoming);
+            // Refresh open dashboards: they save their whole copy of the config,
+            // so an old one would undo this save.
+            let refresh = encore_common::protocol::ClientMsg::RequestConfig;
+            if let Err(e) = state.client_tx.try_send(refresh) {
+                warn!("API: could not refresh open dashboards: {}", e);
+            }
             (StatusCode::OK, Json(json!({ "status": "saved" })))
         }
         Err(e) => {

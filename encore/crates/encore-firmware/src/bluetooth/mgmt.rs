@@ -125,6 +125,8 @@ impl MgmtSocket {
             Ok(fd)
         };
         let (fd, goodbye) = (open()?, open()?);
+        // A lost message could be the one about a key that somebody wasn't allowed to make.
+        l2cap::set_receive_buffer(fd.as_raw_fd(), 1 << 20).context("mgmt receive buffer")?;
         let async_fd = AsyncFd::new(fd).context("failed to create AsyncFd for mgmt")?;
 
         let stored = load_link_keys_from_file();

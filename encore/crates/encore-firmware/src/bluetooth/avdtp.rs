@@ -129,7 +129,7 @@ fn avdtp_loop(
             }
         };
 
-        if !knocks.lets_in(&remote_addr, Wants::Sound) {
+        if !knocks.lets_in(&accepted_fd, &remote_addr, Wants::Sound) {
             continue; // which hangs up
         }
         info!(
@@ -353,7 +353,7 @@ fn avdtp_loop(
                 // Set listener to non-blocking for a quick check
                 l2cap::set_nonblocking(listener_fd).ok();
                 if let Ok((fd, addr)) = l2cap::l2cap_accept(listener_fd) {
-                    if addr == remote_addr && !knocks.lets_in(&addr, Wants::Media) {
+                    if addr == remote_addr && !knocks.lets_in(&fd, &addr, Wants::Media) {
                         break 'session;
                     } else if addr == remote_addr {
                         media_fd = Some(fd);
@@ -415,7 +415,7 @@ fn accept_media_bounded(
     let mut waited = 0u64;
     let result = loop {
         match l2cap::l2cap_accept(listener_fd) {
-            Ok((_, addr)) if addr == *expected && !knocks.lets_in(&addr, Wants::Media) => {
+            Ok((fd, addr)) if addr == *expected && !knocks.lets_in(&fd, &addr, Wants::Media) => {
                 break None;
             }
             Ok((fd, addr)) if addr == *expected => {
@@ -705,7 +705,7 @@ fn initiator_session(
 ) -> Result<(), String> {
     // Signaling channel. l2cap_connect pages the bonded link itself.
     let sig = l2cap::l2cap_connect(&remote, 25).map_err(|e| format!("signaling connect: {e}"))?;
-    if !knocks.lets_in(&remote, Wants::Sound) {
+    if !knocks.lets_in(&sig, &remote, Wants::Sound) {
         return Err("it may not come in".into());
     }
     let sig_fd = sig.as_raw_fd();
@@ -754,7 +754,7 @@ fn initiator_session(
     request(sig_fd, next_txn(), AVDTP_SET_CONFIGURATION, &sc)?;
     request(sig_fd, next_txn(), AVDTP_OPEN, &[acp << 2])?;
     let media = l2cap::l2cap_connect(&remote, 25).map_err(|e| format!("media connect: {e}"))?;
-    if !knocks.lets_in(&remote, Wants::Media) {
+    if !knocks.lets_in(&media, &remote, Wants::Media) {
         return Err("it may not come in any more".into());
     }
     request(sig_fd, next_txn(), AVDTP_START, &[acp << 2])?;

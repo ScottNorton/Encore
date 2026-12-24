@@ -1113,20 +1113,31 @@ impl BluetoothSubsystem {
         who: Address,
         wants: Wants,
     ) -> bool {
-        // If this device has just made a key, the kernel has already said so.
+        // If this device has just made a key, the kernel has already said so. But if it has left since
+        // then, it isn't refused any more. So there has to be an encrypted link, and no news after
+        // that is known.
         let mut news = 0;
         loop {
-            match mgmt.try_event() {
-                Ok(Some(event)) => self.handle_mgmt_event(mgmt, event).await,
-                Ok(None) => break,
-                Err(e) => {
-                    warn!("Bluetooth: can't tell who has made a key: {e:#}");
+            if !l2cap::is_encrypted(&who) {
+                return false;
+            }
+            let before = news;
+            loop {
+                match mgmt.try_event() {
+                    Ok(Some(event)) => self.handle_mgmt_event(mgmt, event).await,
+                    Ok(None) => break,
+                    Err(e) => {
+                        warn!("Bluetooth: can't tell who has made a key: {e:#}");
+                        return false;
+                    }
+                }
+                news += 1;
+                if news == MOST_NEWS {
                     return false;
                 }
             }
-            news += 1;
-            if news == MOST_NEWS {
-                return false;
+            if news == before {
+                break;
             }
         }
         if self.door.ask(|d| d.judge(&who, Instant::now())) != Verdict::Welcome {

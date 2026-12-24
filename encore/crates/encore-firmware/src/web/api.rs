@@ -4,9 +4,11 @@
 //! These endpoints work independently of inter-subsystem channels.
 
 use crate::plugin::desk::Refused;
+use crate::plugin::Cover;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use encore_common::config::EncoreConfigFile;
 use encore_common::protocol::{CpuCoreSnapshot, DiskUsage, NetInterfaceSnapshot};
@@ -737,6 +739,31 @@ pub async fn service_change_handler(
     }
 }
 
+/// GET /api/services/{id}/cover — the cover of what plays, if the service holds it itself.
+pub async fn service_cover_handler(
+    State(state): State<Arc<super::AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    cover_response(state.services.desk.cover(&id).as_deref())
+}
+
+fn cover_response(cover: Option<&Cover>) -> Response {
+    let Some(cover) = cover else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let headers = [
+        (header::CONTENT_TYPE, cover.kind),
+        (header::CACHE_CONTROL, "no-store"),
+        // It comes from another device, so a browser may show it as a picture and nothing else.
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        ),
+    ];
+    (headers, cover.bytes.clone()).into_response()
+}
+
 // ── Spotify ──
 
 /// What the dashboard sends to set Spotify up. Not `Debug`, because it contains the key.
@@ -1126,7 +1153,23 @@ pub async fn firmware_flash_handler(body: axum::body::Body) -> (StatusCode, Json
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_existing_secret, redact_secrets, validate_arm_elf};
+    use super::{cover_response, keep_existing_secret, redact_secrets, validate_arm_elf};
+    use crate::plugin::Cover;
+
+    #[test]
+    fn a_cover_is_a_picture_and_nothing_else() {
+        assert_eq!(cover_response(None).status(), 404);
+        let cover = Cover::new(b"\xff\xd8\xff<script>".to_vec()).unwrap();
+        let response = cover_response(Some(&cover));
+        assert_eq!(response.status(), 200);
+        for (name, value) in [
+            ("content-type", "image/jpeg"),
+            ("x-content-type-options", "nosniff"),
+            ("content-security-policy", "default-src 'none'; sandbox"),
+        ] {
+            assert_eq!(response.headers()[name], value);
+        }
+    }
 
     #[test]
     fn redact_strips_every_secret_and_keeps_the_rest() {

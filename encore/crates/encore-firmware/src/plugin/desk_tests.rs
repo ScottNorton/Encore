@@ -14,6 +14,7 @@ pub static STREAM: Card = Card {
     has_page: false,
     manners: Manners::NeverMixed,
     never_spoken: true,
+    shared_in_group: true,
     power: Power {
         get: |c| c.spotify.enabled,
         set: |c, on| c.spotify.enabled = on,
@@ -40,12 +41,43 @@ static PHONE: Card = Card {
     has_page: true,
     manners: Manners::Phone,
     never_spoken: false,
+    shared_in_group: true,
     power: Power {
         get: |c| c.bluetooth.enabled,
         set: |c, on| c.bluetooth.enabled = on,
         at_once: false,
     },
     fields: &[],
+};
+
+/// Brings speakers together itself, and has a number to set.
+static MULTIROOM: Card = Card {
+    id: "multiroom",
+    name: "Multiroom",
+    about: "Plays the same everywhere.",
+    has_logo: false,
+    has_page: false,
+    manners: Manners::Player,
+    never_spoken: false,
+    shared_in_group: false,
+    power: Power {
+        get: |c| c.sense.enabled,
+        set: |c, on| c.sense.enabled = on,
+        at_once: true,
+    },
+    fields: &[Field {
+        key: "delay",
+        name: "Delay",
+        hint: "How late.",
+        kind: Kind::Number {
+            min: 1,
+            max: 5,
+            step: 1,
+            unit: "ms",
+            get: |c| c.audio.volume_ring_step.into(),
+            set: |c, n| c.audio.volume_ring_step = n as u8,
+        },
+    }],
 };
 
 /// Everything around the desk.
@@ -312,7 +344,7 @@ fn whoever_starts_gets_the_speaker_and_the_others_make_way() {
     // The assistant interrupts, and the stream carries on afterwards.
     look(true, 3_000);
     look(true, 3_400);
-    assert_eq!(orders(&mut stream), [Order::Pause]);
+    assert_eq!(orders(&mut stream), [Order::GiveWay]);
     stream.show.playing(paused("Tune"));
     look(true, 3_500);
     look(false, 3_600);
@@ -455,6 +487,47 @@ fn the_leader_hears_that_someone_has_spoken() {
 }
 
 #[test]
+fn a_service_with_its_own_speakers_stays_out_of_the_group() {
+    crate::plugin::card::check(&MULTIROOM);
+    let mut room = Room::new("alone");
+    let multiroom = room.desk.join(&MULTIROOM, MixerSlot::new());
+    room.change("multiroom", Change::POWER, Value::Switch(true))
+        .unwrap();
+    for playing in [plays("Song"), paused("Song")] {
+        multiroom.show.playing(playing);
+    }
+    for expected in [true, false] {
+        let told = room.group.try_recv();
+        assert!(matches!(told, Ok(GroupCmd::PlaysAlone(on)) if on == expected));
+    }
+}
+
+#[test]
+fn a_cover_that_is_no_picture_is_refused() {
+    let png = b"\x89PNG\r\n\x1a\n and so on".to_vec();
+    for odd in [&b""[..], b"\xff\xd8", b"<svg onload=alert(1)>", b"GIF89a"] {
+        assert!(Cover::new(odd.to_vec()).is_none());
+    }
+    let mut huge = png.clone();
+    huge.resize(Cover::LARGEST + 1, 0);
+    assert!(Cover::new(huge).is_none());
+
+    let room = Room::new("cover");
+    let phone = room.desk.join(&PHONE, MixerSlot::new());
+    assert!(room.desk.cover("phone").is_none() && room.desk.cover("nobody").is_none());
+    let first = phone.show.cover(Cover::new(png.clone()));
+    let kept = room.desk.cover("phone").unwrap();
+    assert_eq!((kept.kind, &kept.bytes[..]), ("image/png", &png[..]));
+    assert_ne!(
+        phone.show.cover(Cover::new(png)),
+        first,
+        "or it isn't loaded"
+    );
+    assert_eq!(phone.show.cover(None), "");
+    assert!(room.desk.cover("phone").is_none());
+}
+
+#[test]
 fn nobody_can_fill_the_memory_with_names() {
     let mut room = Room::new("long");
     let phone = room.desk.join(&PHONE, MixerSlot::new());
@@ -503,20 +576,20 @@ fn nothing_carries_on_that_should_not() {
         orders(stream)
     };
     let (room, mut stream) = interrupted("carries-on");
-    assert_eq!(done(&room, &mut stream), [Order::Pause, Order::Play]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay, Order::Play]);
 
     let (room, mut stream) = interrupted("follows");
     room.following.send(true).unwrap();
-    assert_eq!(done(&room, &mut stream), [Order::Pause]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay]);
 
     let (room, mut stream) = interrupted("switched-off");
     room.change("stream", Change::POWER, Value::Switch(false))
         .unwrap();
-    assert_eq!(done(&room, &mut stream), [Order::Pause]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay]);
 
     let (room, mut stream) = interrupted("stopped");
     room.desk.press();
-    assert_eq!(done(&room, &mut stream), [Order::Pause, Order::Pause]);
+    assert_eq!(done(&room, &mut stream), [Order::GiveWay, Order::Pause]);
 }
 
 #[test]

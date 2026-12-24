@@ -29,7 +29,7 @@ use peer::{PeerEvent, PeerManager};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -45,6 +45,8 @@ pub enum GroupCmd {
     LocalAudioStarted { source: String },
     /// A local audio source stopped producing audio.
     LocalAudioStopped { source: String },
+    /// Something plays here that isn't meant for the group, or has stopped.
+    PlaysAlone(bool),
     /// Update channel assignment from web UI.
     SetChannel(ChannelAssignment),
     /// Update group name from web UI.
@@ -746,6 +748,7 @@ impl Subsystem for GroupSubsystem {
         // the timeline; a genuinely ended stream still releases, just half a
         // minute later.
         let mut release_leadership_at: Option<Instant> = None;
+        let mut plays_alone = false;
         const LEADERSHIP_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
         // Track peers with pending duplicate disconnect events to ignore
         let mut pending_dup_disconnects: HashMap<String, u32> = HashMap::new();
@@ -1293,7 +1296,15 @@ impl Subsystem for GroupSubsystem {
                             // has not resumed by then.
                             if role == GroupRole::Leader && active_sources.is_empty() {
                                 info!("Group: all sources stopped, arming leadership release");
-                                release_leadership_at = Some(Instant::now() + LEADERSHIP_RELEASE_GRACE);
+                                let grace = if plays_alone { Duration::ZERO } else { LEADERSHIP_RELEASE_GRACE };
+                                release_leadership_at = Some(Instant::now() + grace);
+                            }
+                        }
+                        GroupCmd::PlaysAlone(on) => {
+                            plays_alone = on;
+                            // Followers hear whatever this speaker plays, so let go of them.
+                            if on && role == GroupRole::Leader && active_sources.is_empty() {
+                                release_leadership_at = Some(Instant::now());
                             }
                         }
                         GroupCmd::ShareVolume(vol) => {

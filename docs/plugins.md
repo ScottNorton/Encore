@@ -44,6 +44,7 @@ pub static CARD: Card = Card {
     has_page: false,
     manners: Manners::Player,
     never_spoken: false,
+    shared_in_group: true,
     power: Power {
         get: |c| c.radio.enabled,
         set: |c, on| c.radio.enabled = on,
@@ -57,6 +58,8 @@ pub static CARD: Card = Card {
 |---|---|
 | `manners` | How it shares the speaker. A `Player` pauses when it loses its turn, and only gets quieter while the assistant speaks. `NeverMixed` is a player whose music is never heard together with anything else, so it pauses for the assistant, too. A `Phone` also brings short sounds, such as notifications, and only longer ones take the turn. |
 | `never_spoken` | What someone says to the assistant doesn't reach it. |
+| `shared_in_group` | The other speakers of a [group](groups.md) play the same. `false` is for a service that brings speakers together itself. |
+| `fields` | Its settings: a switch, a choice from a list, or a number. |
 | `has_logo` | Its logo goes with everything it plays. The files are `branding/<id>-logo-white.svg`, `-logo-black`, `-icon-white` and `-icon-black`. |
 | `has_page` | A switch isn't enough, so the dashboard has a page for it. That is the only case in which you change the dashboard. |
 | `power.at_once` | The switch works without restarting the speaker. |
@@ -85,7 +88,8 @@ impl Plugin for Radio {
 
 `Playing` says what plays and which orders work right now. While nothing plays, its `prompt` says what
 to do next, for example "Choose a station". Call `show.playing` as often as you like: only news is
-sent on.
+sent on. A cover is usually an address on the web. If the service gets the picture itself, `show.cover`
+keeps it and returns an address for it.
 
 **4. One line in `main.rs`**, next to the others:
 
@@ -104,8 +108,9 @@ listed below.
 - **It stops when it is told to**, within five seconds, also in the middle of a download or while it
   connects, and leaves nothing behind: no process, no open port, no name on the network
   (`NetworkCmd::Announce(kind, None)`).
-- **"Pause" makes it silent**, and `is_playing` says so soon after. When it loses its turn it gets the
-  same order as when someone presses pause, so there is no second way to implement.
+- **"Pause" makes it silent**, and `is_playing` says so soon after.
+- **It gives way.** When another service plays, it gets `GiveWay`. That is the same as "pause", except
+  for a service that plays on several speakers: there, the others go on.
 - **It never starts by itself.** Only because someone wants it, here or in its own app.
 - **It offers no button that doesn't work** (`Can`).
 - **It checks everything that comes over the network**, and refuses what it doesn't understand. There

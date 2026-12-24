@@ -201,6 +201,12 @@ pub fn set_value(id: &str, value: &str) {
     }
 }
 
+/// What is in a field.
+pub fn value(id: &str) -> Option<String> {
+    let input = get_el(id)?.dyn_into::<HtmlInputElement>().ok()?;
+    Some(input.value())
+}
+
 /// Writes only what is different, or screen readers would read it out again.
 pub fn set_text_of(id: &str, text: &str) {
     if let Some(el) = get_el(id) {

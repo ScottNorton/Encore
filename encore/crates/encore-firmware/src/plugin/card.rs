@@ -20,6 +20,9 @@ pub struct Card {
     pub manners: Manners,
     /// It must not be controlled by voice.
     pub never_spoken: bool,
+    /// The other speakers of a group play the same. A service that brings speakers together itself
+    /// leaves that alone.
+    pub shared_in_group: bool,
     pub power: Power,
     pub fields: &'static [Field],
 }
@@ -52,6 +55,16 @@ pub enum Kind {
         options: &'static [(&'static str, &'static str)],
         get: fn(&Config) -> &str,
         set: fn(&mut Config, &'static str),
+    },
+    Number {
+        min: u32,
+        max: u32,
+        /// How far one press of a button goes.
+        step: u32,
+        /// What it counts, such as "ms".
+        unit: &'static str,
+        get: fn(&Config) -> u32,
+        set: fn(&mut Config, u32),
     },
 }
 
@@ -89,6 +102,11 @@ impl Card {
                 let (value, _) = *options.iter().find(|(value, _)| *value == wanted)?;
                 let set = *set;
                 Some(Box::new(move |config| set(config, value)))
+            }
+            (Kind::Number { min, max, set, .. }, Value::Number(n)) => {
+                let set = *set;
+                (*min..=*max).contains(&n).then_some(())?;
+                Some(Box::new(move |config| set(config, n)))
             }
             _ => None,
         }
@@ -142,6 +160,20 @@ impl Field {
                         name: (*name).into(),
                     })
                     .collect(),
+            },
+            Kind::Number {
+                min,
+                max,
+                step,
+                unit,
+                get,
+                ..
+            } => Control::Number {
+                value: get(config),
+                min: *min,
+                max: *max,
+                step: *step,
+                unit: (*unit).into(),
             },
         };
         Setting {
@@ -215,6 +247,22 @@ pub fn check(card: &Card) {
                 }
                 for odd in ["", "../x", "a\nb"] {
                     assert!(!tried(&mut config, field.key, Value::Choice(odd.into())));
+                }
+                assert!(!tried(&mut config, field.key, Value::Switch(true)));
+            }
+            Control::Number {
+                value, min, max, ..
+            } => {
+                assert!((min..=max).contains(&value), "{value} is out of range");
+                for n in [min, max] {
+                    assert!(tried(&mut config, field.key, Value::Number(n)));
+                    assert!(matches!(now(&config), Control::Number { value, .. } if value == n));
+                }
+                for odd in [min.checked_sub(1), max.checked_add(1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(!tried(&mut config, field.key, Value::Number(odd)));
                 }
                 assert!(!tried(&mut config, field.key, Value::Switch(true)));
             }

@@ -9,7 +9,8 @@ use crate::components::{logo, section_header, toast};
 use crate::dom;
 use crate::services::{self, change};
 use encore_common::service::{Change, Control, Service, Setting, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ops::RangeInclusive;
 use wasm_bindgen::JsCast;
 
 thread_local! {
@@ -17,6 +18,8 @@ thread_local! {
     static DRAWN: RefCell<Vec<Service>> = const { RefCell::new(Vec::new()) };
     /// The service that someone wants to see on this page.
     static WANTED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// How often a number has been set.
+    static SET: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Leads to the settings of a service.
@@ -174,6 +177,16 @@ fn row(setting: &Setting, service: &str) -> web_sys::Element {
                 });
                 choice
             }
+            Control::Number {
+                value,
+                min,
+                max,
+                step,
+                unit,
+            } => {
+                let limits = (*min..=*max, *step);
+                number(&id, setting, service, *value, limits, unit)
+            }
             Control::Unknown => {
                 let text = "Update this app to change it";
                 dom::el("span", "text-muted text-sm", Some(text))
@@ -181,6 +194,82 @@ fn row(setting: &Setting, service: &str) -> web_sys::Element {
         },
     );
     row
+}
+
+/// A number between two buttons.
+fn number(
+    id: &str,
+    setting: &Setting,
+    service: &str,
+    value: u32,
+    (range, step): (RangeInclusive<u32>, u32),
+    unit: &str,
+) -> web_sys::Element {
+    let all = dom::el("div", "service-number", None);
+    let field = dom::el("input", "input", None);
+    field.set_id(id);
+    for (name, value) in [
+        ("type", "number"),
+        ("inputmode", "numeric"),
+        ("min", &range.start().to_string()),
+        ("max", &range.end().to_string()),
+        ("value", &value.to_string()),
+        ("aria-label", &format!("{} in {unit}", setting.name)),
+    ] {
+        dom::set_attr(&field, name, value);
+    }
+    let place = (id.to_string(), service.to_string(), setting.key.clone());
+    let (typed_into, limits) = (place.clone(), range.clone());
+    dom::on_change(&field, move |text| {
+        if let Ok(n) = text.trim().parse::<u32>() {
+            set_number(&typed_into, n.clamp(*limits.start(), *limits.end()));
+        }
+    });
+    let button = |sign: &str, what: &str, up: bool| {
+        let button = dom::el("button", "btn", Some(sign));
+        button.set_id(&format!("{id}-{what}"));
+        dom::set_attr(&button, "aria-label", &format!("{what} {}", setting.name));
+        let (place, limits) = (place.clone(), range.clone());
+        dom::on_click(&button, move || {
+            let now = dom::value(&place.0).and_then(|text| text.parse().ok());
+            set_number(&place, stepped(now.unwrap_or(value), up, step, &limits));
+        });
+        button
+    };
+    let unit = dom::el("span", "text-muted text-sm", Some(unit));
+    let (less, more) = (button("\u{2212}", "Less", false), button("+", "More", true));
+    for el in [&less, &field, &unit, &more] {
+        dom::append(&all, el);
+    }
+    all
+}
+
+/// One step up or down, onto a whole step.
+fn stepped(from: u32, up: bool, step: u32, range: &RangeInclusive<u32>) -> u32 {
+    let step = step.max(1);
+    let next = if up {
+        (from / step).saturating_add(1).saturating_mul(step)
+    } else {
+        from.div_ceil(step).saturating_sub(1) * step
+    };
+    next.clamp(*range.start(), *range.end())
+}
+
+/// Someone who sets a number by ear presses a few times in a row, and every change is written to
+/// the speaker's flash. So only the last one goes there.
+fn set_number((id, service, key): &(String, String, String), n: u32) {
+    dom::set_value(id, &n.to_string());
+    let turn = SET.get().wrapping_add(1);
+    SET.set(turn);
+    let (service, key) = (service.clone(), key.clone());
+    dom::set_timeout(
+        move || {
+            if SET.get() == turn {
+                send(&service, &key, Value::Number(n));
+            }
+        },
+        500,
+    );
 }
 
 fn switch(id: &str, label: &str, on: bool, service: &str, key: &str) -> web_sys::Element {
@@ -206,4 +295,21 @@ fn send(service: &str, key: &str, value: Value) {
             toast::success("Saved.");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_end_at_the_limits() {
+        let step = |from, up| stepped(from, up, 5, &(0..=5000));
+        assert_eq!((step(0, true), step(5, true), step(7, true)), (5, 10, 10));
+        assert_eq!((step(10, false), step(7, false), step(3, false)), (5, 5, 0));
+        assert_eq!(
+            (step(0, false), step(5000, true), step(4998, true)),
+            (0, 5000, 5000)
+        );
+        assert_eq!(stepped(u32::MAX, true, 0, &(0..=9)), 9);
+    }
 }

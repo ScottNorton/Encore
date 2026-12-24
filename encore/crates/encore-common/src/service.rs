@@ -45,6 +45,12 @@ impl Service {
         let color = if on_dark { "white" } else { "black" };
         format!("/branding/{id}-{kind}-{color}.svg")
     }
+
+    /// Where the speaker has the cover of what plays, if it doesn't come from the web. Each one has
+    /// a `number` of its own, or browsers would go on to show the last one.
+    pub fn cover(id: &str, number: u32) -> String {
+        format!("/api/services/{id}/cover?{number}")
+    }
 }
 
 /// Something about a service that people can change.
@@ -71,6 +77,15 @@ pub enum Control {
     Choice {
         value: String,
         options: Vec<Choice>,
+    },
+    Number {
+        value: u32,
+        min: u32,
+        max: u32,
+        /// How far one press of a button goes.
+        step: u32,
+        /// What it counts, such as "ms".
+        unit: String,
     },
     /// From a speaker that is newer than the dashboard. It can't be changed there.
     #[serde(other)]
@@ -108,6 +123,7 @@ impl Change {
 #[serde(untagged)]
 pub enum Value {
     Switch(bool),
+    Number(u32),
     Choice(String),
 }
 
@@ -167,7 +183,7 @@ pub struct Track {
     pub album: String,
     /// 0 if nobody knows.
     pub duration_ms: u32,
-    /// The address of a picture. May be empty.
+    /// The address of a picture, on the web or on the speaker, see [`Service::cover`]. May be empty.
     pub cover: String,
     /// Where to find it on the web. May be empty.
     pub link: String,
@@ -337,6 +353,10 @@ pub enum Order {
     },
     /// Try again after a problem, without waiting any longer.
     Retry,
+    /// Pause, because something else plays on this speaker now. A service that plays on several
+    /// speakers goes on with the others. Only the speaker itself gives this order.
+    #[serde(skip)]
+    GiveWay,
 }
 
 #[cfg(test)]

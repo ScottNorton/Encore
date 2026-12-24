@@ -15,6 +15,7 @@ pub static CARD: Card = Card {
     manners: Manners::Phone,
 
     never_spoken: false,
+    shared_in_group: true,
     power: Power {
         get: |c| c.bluetooth.enabled,
         set: |c, on| c.bluetooth.enabled = on,

@@ -292,6 +292,7 @@ impl Subsystem for WebSubsystem {
                 post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
             )
             .route("/api/services/{id}", post(api::service_change_handler))
+            .route("/api/services/{id}/cover", get(api::service_cover_handler))
             .route("/ca.crt", get(tls::ca_cert_handler))
             .route("/ws", get(ws::ws_handler))
             .fallback(static_handler)
@@ -665,6 +666,7 @@ async fn run_http_portal(
             post(api::spotify_setup_handler).delete(api::spotify_forget_handler),
         )
         .route("/api/services/{id}", post(api::service_change_handler))
+        .route("/api/services/{id}/cover", get(api::service_cover_handler))
         .route("/ca.crt", get(tls::ca_cert_handler))
         .route("/ws", get(ws::ws_handler))
         .fallback(portal_fallback)

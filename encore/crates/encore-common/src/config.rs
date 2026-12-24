@@ -342,6 +342,7 @@ pub struct BluetoothConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HomeAssistantConfig {
+    #[serde(default)]
     pub enabled: bool,
     pub mqtt_host: Option<String>,
     pub mqtt_port: Option<u16>,
@@ -351,6 +352,7 @@ pub struct HomeAssistantConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WyomingConfig {
+    #[serde(default)]
     pub enabled: bool,
     pub server_host: Option<String>,
     pub server_port: Option<u16>,
@@ -617,6 +619,38 @@ impl EncoreConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_may_leave_out_any_setting() {
+        // One missing line must not cost the owner the whole file.
+        for section in [
+            "device",
+            "audio",
+            "eq",
+            "drc",
+            "spotify",
+            "bluetooth",
+            "homeassistant",
+            "wyoming",
+            "network",
+            "vpn",
+            "group",
+            "debug",
+            "sense",
+        ] {
+            let parsed = toml::from_str::<EncoreConfigFile>(&format!("[{section}]\n"));
+            assert!(parsed.is_ok(), "[{section}]: {}", parsed.unwrap_err());
+        }
+
+        let text =
+            "[homeassistant]\nmqtt_host = \"broker.example\"\n\n[wyoming]\nserver_port = 10700\n";
+        let config: EncoreConfigFile = toml::from_str(text).unwrap();
+        assert!(!config.homeassistant.enabled && !config.wyoming.enabled);
+        assert_eq!(
+            config.homeassistant.mqtt_host.as_deref(),
+            Some("broker.example")
+        );
+    }
 
     #[test]
     fn drc_config_to_state_applies_single_band() {

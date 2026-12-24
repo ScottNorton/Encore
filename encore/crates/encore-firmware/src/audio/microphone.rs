@@ -2,8 +2,8 @@
 //!
 //! The microphones are only on while something listens. Whoever wants to says so with a
 //! [`Purpose`], and gets a [`Listening`]. They go off by themselves once the last of those is
-//! dropped, also after an error or a panic. `capture.rs` does the rest: it opens the device, reads
-//! it, and closes it again.
+//! dropped, also after an error or a panic. `capture.rs` does the rest: it starts the device,
+//! reads it, and stops it again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -172,7 +172,7 @@ impl Microphone {
         self.0.changed.notify_all();
     }
 
-    /// The device was opened or closed.
+    /// The device was started or stopped.
     pub fn switched(&self, on: bool) {
         let mut room = self.room();
         if std::mem::replace(&mut room.is_on, on) == on {

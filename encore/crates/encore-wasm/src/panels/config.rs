@@ -2,7 +2,7 @@
 
 use crate::components::TextField;
 use crate::dom;
-use encore_common::protocol::{ClientMsg, EncoreConfig};
+use encore_common::protocol::ClientMsg;
 
 pub fn render(container: &web_sys::Element) {
     // Request latest config
@@ -11,8 +11,12 @@ pub fn render(container: &web_sys::Element) {
     let form = dom::create_div();
     form.set_id("config-form");
 
-    // Build sections from current config (or defaults)
-    let cfg = crate::state::with(|s| s.config.clone().unwrap_or_default());
+    // Without them, the form would show factory settings, and saving it would set those.
+    let Some(cfg) = crate::state::with(|s| s.config.clone()) else {
+        let text = "The speaker hasn't sent its settings yet. Please open this page again.";
+        dom::append(container, &dom::el("p", "text-muted", Some(text)));
+        return;
+    };
 
     // Device section
     section(
@@ -272,136 +276,32 @@ fn get_checkbox(id: &str) -> bool {
 }
 
 fn save_config() {
-    let config = EncoreConfig {
-        format: EncoreConfig::FORMAT,
-        device_name: get_input_value("cfg-name"),
-        tts_duck_percent: get_input_value("cfg-tts-duck").parse().unwrap_or(80),
-        max_volume_reg: limit_to_save(
-            get_input_value("cfg-max-vol-limit").parse().ok(),
-            crate::state::with(|s| s.config.as_ref().map(|c| c.max_volume_reg))
-                .unwrap_or_else(encore_common::config::default_max_volume_reg),
-        ),
-        volume_ring_step: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.volume_ring_step).unwrap_or(2)
-        }),
-        homeassistant_enabled: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.homeassistant_enabled)
-                .unwrap_or(false)
-        }),
-        mqtt_host: crate::state::with(|s| s.config.as_ref().and_then(|c| c.mqtt_host.clone())),
-        mqtt_port: crate::state::with(|s| s.config.as_ref().and_then(|c| c.mqtt_port)),
-        mqtt_user: crate::state::with(|s| s.config.as_ref().and_then(|c| c.mqtt_user.clone())),
-        mqtt_password: crate::state::with(|s| {
-            s.config.as_ref().and_then(|c| c.mqtt_password.clone())
-        }),
-        wyoming_enabled: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.wyoming_enabled)
-                .unwrap_or(false)
-        }),
-        wyoming_host: crate::state::with(|s| {
-            s.config.as_ref().and_then(|c| c.wyoming_host.clone())
-        }),
-        wyoming_port: crate::state::with(|s| s.config.as_ref().and_then(|c| c.wyoming_port)),
-        wyoming_allowed_ip: None, // edited on the Services page; None keeps it
-        wifi_ssid: {
-            let v = get_input_value("cfg-wifi-ssid");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        wifi_password: {
-            let v = get_input_value("cfg-wifi-pass");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        ap_keep_alive: get_checkbox("cfg-ap-keep-alive"),
-        ap_ssid: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_ssid.clone())),
-        ap_password: crate::state::with(|s| s.config.as_ref().and_then(|c| c.ap_password.clone())),
-        vpn_enabled: get_checkbox("cfg-vpn-en"),
-        vpn_private_key: {
-            let v = get_input_value("cfg-vpn-key");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_address: {
-            let v = get_input_value("cfg-vpn-addr");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_public_key: {
-            let v = get_input_value("cfg-vpn-peer-pub");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_preshared_key: {
-            let v = get_input_value("cfg-vpn-peer-psk");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_endpoint: {
-            let v = get_input_value("cfg-vpn-endpoint");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_peer_allowed_ips: {
-            let v = get_input_value("cfg-vpn-allowed");
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        },
-        vpn_persistent_keepalive: get_input_value("cfg-vpn-keepalive").parse().unwrap_or(25),
-        group_enabled: crate::state::with(|s| {
-            s.config.as_ref().map(|c| c.group_enabled).unwrap_or(false)
-        }),
-        group_name: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.group_name.clone())
-                .unwrap_or_else(|| "Living Room".into())
-        }),
-        group_channel: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.group_channel.clone())
-                .unwrap_or_else(|| "stereo".into())
-        }),
-        group_peers: crate::state::with(|s| {
-            s.config
-                .as_ref()
-                .map(|c| c.group_peers.clone())
-                .unwrap_or_default()
-        }),
-        debug_mode: get_input_value("cfg-debug-mode"),
-    };
-
-    crate::ws::send_msg(&ClientMsg::SaveConfig(Box::new(config)));
-    crate::components::toast::success("Configuration saved");
+    let some = |id| Some(get_input_value(id)).filter(|v| !v.is_empty());
+    let saved = crate::saving::change(|cfg| {
+        cfg.device_name = get_input_value("cfg-name");
+        if let Ok(percent) = get_input_value("cfg-tts-duck").parse() {
+            cfg.tts_duck_percent = percent;
+        }
+        let limit = get_input_value("cfg-max-vol-limit").parse().ok();
+        cfg.max_volume_reg = limit_to_save(limit, cfg.max_volume_reg);
+        cfg.wifi_ssid = some("cfg-wifi-ssid");
+        cfg.wifi_password = some("cfg-wifi-pass");
+        cfg.ap_keep_alive = get_checkbox("cfg-ap-keep-alive");
+        cfg.vpn_enabled = get_checkbox("cfg-vpn-en");
+        cfg.vpn_private_key = some("cfg-vpn-key");
+        cfg.vpn_address = some("cfg-vpn-addr");
+        cfg.vpn_peer_public_key = some("cfg-vpn-peer-pub");
+        cfg.vpn_peer_preshared_key = some("cfg-vpn-peer-psk");
+        cfg.vpn_peer_endpoint = some("cfg-vpn-endpoint");
+        cfg.vpn_peer_allowed_ips = some("cfg-vpn-allowed");
+        if let Ok(seconds) = get_input_value("cfg-vpn-keepalive").parse() {
+            cfg.vpn_persistent_keepalive = seconds;
+        }
+        cfg.debug_mode = get_input_value("cfg-debug-mode");
+    });
+    if saved {
+        crate::components::toast::success("Configuration saved");
+    }
 }
 
 #[cfg(test)]

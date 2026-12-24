@@ -711,7 +711,7 @@ impl Default for EncoreConfig {
 impl EncoreConfig {
     /// Goes up whenever a field is removed or a new one has no default. An app from before
     /// that can't read the settings any more, and it doesn't say so.
-    pub const FORMAT: u8 = 1;
+    pub const FORMAT: u8 = 2;
 
     /// Whether these settings come from a page or app that could read the speaker's own.
     ///

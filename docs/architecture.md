@@ -58,6 +58,7 @@ Encore is a single binary that handles all device functionality. Each subsystem 
 | `homeassistant.rs` | MQTT bridge via rumqttc | no |
 | `vpn/` | WireGuard via boringtun (userspace TUN) | no |
 | `led.rs`, `lights.rs` | LED ring (13 LEDs, 30fps), the front light and the one at the Bluetooth button, buttons and volume ring | no |
+| `restart.rs` | The only way to restart the speaker, because the bus has to be free for that ([why](hardware.md#dont-cut-off-a-transfer)) | – |
 | `ssh/` | This speaker's own SSH password and host key ([below](#ssh-access)). Runs once at the start and when asked | – |
 | `group/` | Multi-speaker sync: mDNS discovery, leader/follower, clock sync, jitter buffer | no |
 | `sense.rs` | Optional: watches the microphone level and reports quiet, activity, and loud sounds over MQTT | no |

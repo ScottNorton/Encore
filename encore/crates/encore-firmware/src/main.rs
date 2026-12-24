@@ -33,6 +33,7 @@ mod network;
 mod noise;
 mod plugin;
 mod press;
+mod restart;
 mod sendspin;
 #[cfg(target_os = "linux")]
 mod sense;

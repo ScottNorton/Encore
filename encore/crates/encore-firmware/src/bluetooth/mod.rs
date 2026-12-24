@@ -1591,13 +1591,15 @@ async fn ensure_bt_module_loaded() -> Result<()> {
 
     info!("Bluetooth: loading bt8xxx.ko (bt_mac={})", bt_mac);
 
-    let output = tokio::process::Command::new("insmod")
+    // tokio would want a signal when it is done. Signals can freeze the speaker: see `mcu/i2c.rs`.
+    let mut insmod = std::process::Command::new("insmod");
+    insmod
         .arg(BT_MODULE_PATH)
         .arg(format!("bt_mac={}", bt_mac))
         .arg("fw_name=mrvl/sd8887_bt_a2_new.bin")
-        .arg("bt_fw_serial=0")
-        .output()
-        .await
+        .arg("bt_fw_serial=0");
+    let output = tokio::task::spawn_blocking(move || insmod.output())
+        .await?
         .context("failed to run insmod")?;
 
     if !output.status.success() {

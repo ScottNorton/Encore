@@ -117,8 +117,12 @@ Once Encore is running you should not need the cable again.
 
 ```bash
 cat build/firmware/rootfs.squashfs | ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa \
-  root@<device-ip> 'cat > /run/rootfs.squashfs && flash_image rootfs /run/rootfs.squashfs && reboot'
+  root@<device-ip> 'cat > /run/rootfs.squashfs && flash_image rootfs /run/rootfs.squashfs' \
+  && curl -k -X POST https://<device-ip>/api/reboot
 ```
+
+The speaker only restarts if flashing has worked. Don't use `reboot` over SSH for it: that can leave the
+speaker [without sound and light](hardware.md#dont-cut-off-a-transfer).
 
 The device runs Dropbear, an older SSH server, so `scp` does not work; pipe through `cat`
 as shown.

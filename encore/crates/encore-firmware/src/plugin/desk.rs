@@ -331,9 +331,10 @@ impl Desk {
             return;
         }
         let mut now = self.now();
-        let busy: Vec<_> = (0..now.seats.len())
-            .filter(|i| now.turns.is_busy(*i))
-            .collect();
+        // What was true at the last look may already be over.
+        let is_busy = |i: &usize| now.seats[*i].playing.is_playing || now.turns.will_resume(*i);
+        let busy: Vec<_> = (0..now.seats.len()).filter(is_busy).collect();
+
         for i in &busy {
             self.give(&mut now, *i, Order::Pause, from);
         }

@@ -93,9 +93,9 @@ impl Turns {
         self.front
     }
 
-    /// Whether it plays, or will again as soon as the assistant is done.
-    pub fn is_busy(&self, i: usize) -> bool {
-        self.players[i].plays || self.players[i].resume
+    /// Whether it carries on as soon as the assistant is done.
+    pub fn will_resume(&self, i: usize) -> bool {
+        self.players[i].resume
     }
 
     /// Someone doesn't want to hear it any more, so it isn't going to carry on either.
@@ -423,9 +423,9 @@ mod tests {
             [Pause(S)]
         );
         turns.look(&[false; 3], true, TICK * 10);
-        assert!(turns.is_busy(S), "it only waits");
+        assert!(turns.will_resume(S), "it only waits");
         turns.dismiss(S);
-        assert!(!turns.is_busy(S));
+        assert!(!turns.will_resume(S));
         assert_eq!(turns.look(&[false; 3], false, TICK * 11), []);
     }
 

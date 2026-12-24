@@ -288,8 +288,8 @@ fn the_button_stops_what_plays_and_goes_on_with_what_played_last() {
         (orders(&mut stream), orders(&mut phone)),
         (vec![], vec![Order::Pause])
     );
+    // Someone may be quicker than the next look.
     phone.show.playing(paused("Song"));
-    look(2_100);
     press();
     assert_eq!(
         (orders(&mut stream), orders(&mut phone)),

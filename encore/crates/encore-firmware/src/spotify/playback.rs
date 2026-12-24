@@ -9,8 +9,6 @@ use std::time::Duration;
 pub struct Effect {
     /// The status should be sent out again.
     pub changed: bool,
-    /// Another track, episode or ad.
-    pub new_item: bool,
     /// Something is missing. Ask Soloist for the whole picture.
     pub ask: bool,
     /// Someone moved the volume in a Spotify app.
@@ -26,8 +24,6 @@ pub struct Playback {
     active: bool,
     status: Status,
     item: Option<Track>,
-    /// To tell one from another.
-    uri: String,
     options: Options,
     quality: &'static str,
     can: Can,
@@ -102,7 +98,7 @@ impl Playback {
                 effect.volume = Some(volume.clamp(0.0, 100.0).round() as u8);
             }
             Event::TrackChanged { item } => {
-                self.set_item(item, &mut effect);
+                self.set_item(item);
                 effect.changed = true;
             }
             Event::PlaybackChanged { status } => {
@@ -165,13 +161,11 @@ impl Playback {
             repeat: can("set_repeat"),
             step_ms: step("seek_forward").or(step("seek_backward")).unwrap_or(0),
         };
-        self.set_item(s.item, effect);
+        self.set_item(s.item);
     }
 
-    fn set_item(&mut self, e: Entity, effect: &mut Effect) {
-        effect.new_item = e.uri != self.uri;
+    fn set_item(&mut self, e: Entity) {
         self.item = track(&e);
-        self.uri = e.uri;
     }
 }
 
@@ -325,7 +319,7 @@ mod tests {
     fn playing() -> Playback {
         let mut p = Playback::default();
         let e = p.apply(event(SNAPSHOT));
-        assert!(e.changed && e.new_item && !e.ask);
+        assert!(e.changed && !e.ask);
         p
     }
 
@@ -377,7 +371,7 @@ mod tests {
         let e = p.apply(event(
             r#"{"type":"track_changed","item":{"uri":"spotify:track:2","entity_type":"track","decorations":{"identity":{"name":"Next"}}}}"#,
         ));
-        assert!(e.new_item && e.changed);
+        assert!(e.changed);
         assert_eq!(p.status(THEN).track.unwrap().title, "Next");
     }
 

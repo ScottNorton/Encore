@@ -100,13 +100,15 @@ pub struct WyomingSubsystem {
     voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
     led_tx: Option<tokio::sync::mpsc::Sender<crate::led::LedCmd>>,
     trigger_rx: Option<tokio::sync::mpsc::Receiver<()>>,
-    suspend_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    /// `true` while another speaker of the group decides what plays here.
+    following: watch::Receiver<bool>,
 }
 
 #[cfg(target_os = "linux")]
 impl WyomingSubsystem {
     pub fn new(
         access_rx: watch::Receiver<Option<Ipv4Addr>>,
+        following: watch::Receiver<bool>,
         slot: Arc<MixerSlot>,
         mic_rx: CaptureConsumer,
         voice_cmd_tx: Option<tokio::sync::mpsc::Sender<VoiceCmd>>,
@@ -124,13 +126,8 @@ impl WyomingSubsystem {
             voice_cmd_tx,
             led_tx,
             trigger_rx,
-            suspend_rx: None,
+            following,
         }
-    }
-
-    /// Set the suspend channel for group sync (follower mode pauses Wyoming).
-    pub fn set_suspend_rx(&mut self, rx: tokio::sync::watch::Receiver<bool>) {
-        self.suspend_rx = Some(rx);
     }
 
     /// Open the voice port. Dropping the listener closes it.
@@ -181,10 +178,6 @@ impl Subsystem for WyomingSubsystem {
     }
 
     async fn run(&mut self, mut ctx: SubsystemContext) -> Result<()> {
-        let has_suspend = self.suspend_rx.is_some();
-        let (_suspend_dummy_tx, suspend_dummy_rx) = tokio::sync::watch::channel(false);
-        let mut suspend_rx = self.suspend_rx.take().unwrap_or(suspend_dummy_rx);
-        let mut suspended = false;
         let mut refused_logged: Option<Instant> = None;
 
         // The open port and who may use it. `None` while voice is closed.
@@ -216,18 +209,13 @@ impl Subsystem for WyomingSubsystem {
                         }
                     }
                 }
-                Ok(()) = suspend_rx.changed(), if has_suspend => {
-                    let suspend = *suspend_rx.borrow_and_update();
-                    if suspend && !suspended {
+                Ok(()) = self.following.changed() => {
+                    if *self.following.borrow_and_update() {
                         info!("Wyoming: suspended by group (follower mode)");
-                        suspended = true;
                         self.slot.set_active(false);
-                    } else if !suspend && suspended {
+                    } else {
+                        // The voice slot is activated per session.
                         info!("Wyoming: resumed by group");
-                        suspended = false;
-                        // No set_active(true): the voice slot is session-scoped
-                        // (activated with TTS data per session), unlike the
-                        // persistent BT/Spotify stream slots.
                     }
                 }
                 (accept, allowed) = async {
@@ -235,7 +223,7 @@ impl Subsystem for WyomingSubsystem {
                         Some((listener, allowed)) => (listener.accept().await, *allowed),
                         None => std::future::pending().await,
                     }
-                }, if !suspended => {
+                }, if !*self.following.borrow() => {
                     match accept {
                         Ok((_, addr)) if addr.ip() != IpAddr::V4(allowed) => {
                             if refused_logged.is_none_or(|t| t.elapsed() >= REFUSED_LOG_INTERVAL) {
@@ -759,6 +747,7 @@ mod tests {
         };
         let mut subsystem = WyomingSubsystem::new(
             access_rx,
+            watch::channel(false).1,
             MixerSlot::new(),
             mic_rx,
             None,

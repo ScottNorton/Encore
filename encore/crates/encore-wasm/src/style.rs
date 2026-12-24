@@ -783,6 +783,7 @@ label {
     align-items: center;
     justify-content: center;
     gap: 16px;
+    margin-top: 12px;
     padding: 8px 0;
 }
 .player-btn {
@@ -883,8 +884,7 @@ label {
     gap: 10px;
     padding: 4px 0;
     max-width: 320px;
-    margin-left: auto;
-    margin-right: auto;
+    margin: 12px auto 0;
 }
 .player-volume-icon {
     display: inline-flex;
@@ -1685,8 +1685,6 @@ canvas {
     font-variant-numeric: tabular-nums;
     color: var(--text-tertiary);
 }
-.player-transport { margin-top: 12px; }
-.player-volume { margin-top: 12px; }
 
 /* The service, and a way to what it plays. A logo keeps its shape, its colour and some air around
    it. Spotify's is never narrower than 70px (the icon: 21px). */

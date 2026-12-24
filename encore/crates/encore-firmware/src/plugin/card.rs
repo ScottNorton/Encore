@@ -4,7 +4,7 @@
 
 use super::turns::Manners;
 use encore_common::config::EncoreConfigFile as Config;
-use encore_common::service::{Button, Change, Choice, Control, Playing, Press, Prompt};
+use encore_common::service::{Change, Choice, Control, Playing, Press, Prompt};
 use encore_common::service::{Service, Setting, Value};
 
 pub struct Card {
@@ -96,22 +96,19 @@ impl Card {
 
     /// What to show while it is switched off.
     pub fn off(&self) -> Playing {
-        let turn_on = Button {
-            text: format!("Turn on {}", self.name),
-            press: Press::TurnOn,
-        };
-        self.say("is off", self.about, vec![turn_on])
+        let turn_on = format!("Turn on {}", self.name);
+        self.say("is off", self.about, &[(&turn_on, Press::TurnOn)])
     }
 
     /// What to show when it was switched on, but only starts with the speaker.
     pub fn after_restart(&self) -> Playing {
         let text = "Restart the speaker to finish. You find that in the settings, under System.";
-        self.say("is almost on", text, vec![])
+        self.say("is almost on", text, &[])
     }
 
     /// What to show until it has something to say itself.
     pub fn starting(&self) -> Playing {
-        self.say("is starting", "This only takes a moment.", vec![])
+        self.say("is starting", "This only takes a moment.", &[])
     }
 
     /// What to show after it has ended by itself.
@@ -122,18 +119,12 @@ impl Card {
             "restart the speaker"
         };
         let text = "It ran into a problem and starts again in a moment. If it stays like this,";
-        self.say("has stopped", &format!("{text} {what_helps}."), vec![])
+        self.say("has stopped", &format!("{text} {what_helps}."), &[])
     }
 
-    fn say(&self, how: &str, text: &str, buttons: Vec<Button>) -> Playing {
-        let prompt = Prompt {
-            title: format!("{} {how}", self.name),
-            text: text.into(),
-            percent: 0,
-            buttons,
-        };
+    fn say(&self, how: &str, text: &str, buttons: &[(&str, Press)]) -> Playing {
         Playing {
-            prompt,
+            prompt: Prompt::new(&format!("{} {how}", self.name), text, buttons),
             ..Default::default()
         }
     }

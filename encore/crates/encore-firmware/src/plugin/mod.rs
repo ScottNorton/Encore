@@ -177,7 +177,7 @@ impl Drop for Quiet {
 #[async_trait::async_trait]
 impl<P: Plugin> Subsystem for Runner<P> {
     fn name(&self) -> &'static str {
-        let card = self.plugin.card();
+        let card = self.plugin.card(); // in one line, Clippy takes it for a mistake
         card.id
     }
 

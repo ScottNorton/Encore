@@ -460,7 +460,7 @@ fn dispatch(msg: ServerMsg) {
             | "AudioPowerState",
         ) => true,
         ("lights", "LedStateChanged") => true,
-        ("speakers", "GroupStatus") => true,
+        ("speakers", "GroupStatus" | "VolumeChanged") => true,
         // Settings sub-pages, gated by the leaf route segment.
         ("settings", "NetworkChanged" | "WifiConnectResult") if leaf == Some("network") => true,
         ("settings", "BluetoothEvent" | "BluetoothStatus" | "GroupStatus")

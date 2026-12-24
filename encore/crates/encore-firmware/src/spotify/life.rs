@@ -18,6 +18,7 @@ use super::room::{self, Room, UID};
 use super::screen::{Screen, Stage, Trouble};
 use super::system::{self, Clue};
 use super::{download, Settings, SetupRequest, CARD, FOLDER};
+use crate::group::election::Zone;
 use crate::network::{mdns::MdnsService, ntp, NetworkCmd};
 use crate::plugin::card::Card;
 use crate::plugin::{Plug, Plugin, Stop};
@@ -91,7 +92,20 @@ const ANNOUNCED_AS: &str = "_spotify-connect._tcp";
 pub struct Links {
     pub setup: mpsc::Receiver<SetupRequest>,
     pub settings: watch::Receiver<Settings>,
+    pub zone: watch::Receiver<Zone>,
     pub network: mpsc::Sender<NetworkCmd>,
+}
+
+impl Links {
+    /// What Soloist should be started with.
+    fn wanted(&self) -> Settings {
+        let settings = self.settings.borrow().clone();
+        settings.in_zone(&self.zone.borrow())
+    }
+
+    fn is_hidden(&self) -> bool {
+        *self.zone.borrow() == Zone::Hidden
+    }
 }
 
 type Fetched = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send>>;
@@ -194,19 +208,10 @@ impl Spotify {
         work: impl Future<Output = T>,
     ) -> Result<T, Break> {
         tokio::pin!(work);
-        let settings = self.links.settings.borrow().clone();
         loop {
             let request = tokio::select! {
                 done = &mut work => return Ok(done),
                 _ = stop.wait() => return Err(Break::Stop),
-                Ok(()) = self.links.settings.changed() => {
-                    let new = self.links.settings.borrow_and_update();
-                    if new.need_restart_from(&settings) {
-                        return Err(Break::Again);
-                    }
-                    continue;
-                }
-
                 Some(request) = self.links.setup.recv() => request,
                 Some(order) = self.plug.orders.recv() => match order {
                     Order::Retry => return Err(Break::Again),
@@ -329,10 +334,7 @@ impl Spotify {
                 info!("Spotify: Soloist {version} is ready in RAM");
                 self.plug.show.version(&format!("Soloist {version}"));
             }
-            Ok(answer) if answer.end == Ended::Expired => {
-                warn!("Spotify: Soloist says it has expired. Is the speaker's clock right?");
-                return Err(Break::Trouble(Trouble::Other));
-            }
+            Ok(answer) if answer.end == Ended::Expired => return Err(expired_already()),
             Ok(answer) => {
                 let (end, why) = (answer.end, answer.problem.unwrap_or_default());
                 warn!("Spotify: Soloist can't run here. It ended {end}. {why}");
@@ -449,8 +451,7 @@ impl Spotify {
                     return b;
                 }
                 Over::Ended(Ended::Expired) if moved_in.elapsed() < STABLE => {
-                    warn!("Spotify: Soloist says it has expired. Is the speaker's clock right?");
-                    return Break::Trouble(Trouble::Other);
+                    return expired_already();
                 }
                 Over::Ended(Ended::Expired) => {
                     info!("Spotify: this version of Soloist has expired, fetching a new one");
@@ -466,7 +467,6 @@ impl Spotify {
                 return Break::Trouble(Trouble::KeepsStopping);
             };
             failures += 1;
-            self.show(Stage::Starting, None);
             let pause = sleep(Duration::from_secs(*pause));
             if let Err(b) = self.during(stop, pause).await {
                 return b;
@@ -495,11 +495,10 @@ impl Spotify {
     /// Makes the speaker show up in the Spotify apps, or not. Soloist can't do that itself, because
     /// Encore has the port for it.
     fn announce(&self, door: Option<Door>) {
-        let settings = self.links.settings.borrow();
-        let door = door.filter(|_| !settings.hidden);
+        let door = door.filter(|_| !self.links.is_hidden());
         let service = door.map(|door| MdnsService {
             service_type: ANNOUNCED_AS.into(),
-            instance_name: settings.name().into(),
+            instance_name: self.links.wanted().name,
             port: door.port,
             txt: vec!["VERSION=1.0".into(), "CPath=/zc".into(), "Stack=SP".into()],
         });
@@ -538,9 +537,8 @@ impl Spotify {
         stop: &mut Stop,
     ) -> Over {
         self.show(Stage::Starting, None);
-        let settings = self.links.settings.borrow_and_update().clone();
-        let name = settings.name().to_string();
-        self.screen.change(|s| s.name = name.clone());
+        let settings = self.links.wanted();
+        self.screen.change(|s| s.name = settings.name.clone());
         let listener = Listener::start(&room.socket(), UID, self.plug.sound.clone());
         let listener = match listener {
             Ok(l) => l,
@@ -550,7 +548,7 @@ impl Spotify {
         let volume = *self.plug.volume.level.borrow_and_update();
         let command = room.soloist(&[
             "--device-name",
-            &name,
+            &settings.name,
             "--data-dir",
             "/rw/data",
             "--cache-dir",
@@ -579,6 +577,7 @@ impl Spotify {
         };
         let interface = self.site.interface;
         let mut session = Session::new(&self.plug, listener.sound(), volume, control, interface);
+        session.report(&self.screen);
         let run = (&settings, version);
         let over = self
             .follow(room, run, stop, &mut running, socket, &mut session)
@@ -655,12 +654,10 @@ impl Spotify {
                     }
                 }
                 Ok(()) = self.links.settings.changed() => {
-                    let new = self.links.settings.borrow_and_update().clone();
-                    restart = new.need_restart_from(settings);
-                    // A new name has to wait for the restart, but hiding doesn't.
-                    if !restart || new.hidden {
-                        self.announce(session.door);
-                    }
+                    restart = self.adapt(settings, session.door);
+                }
+                Ok(()) = self.links.zone.changed() => {
+                    restart = self.adapt(settings, session.door);
                 }
                 Ok(()) = self.plug.volume.level.changed() => {
                     let level = *self.plug.volume.level.borrow_and_update();
@@ -675,7 +672,7 @@ impl Spotify {
                 Ok(found) = result(&mut search), if search.is_some() => {
                     search = None;
                     if session.door.is_none() && found.is_some() {
-                        info!("Spotify: ready as {:?}", settings.name());
+                        info!("Spotify: ready as {:?}", settings.name);
                         self.show(Stage::Ready, None);
                     }
                     session.door = found;
@@ -692,7 +689,7 @@ impl Spotify {
                     saving = None;
                     self.store(login, false);
                 }
-                _ = tick.tick() => session.tick(&self.screen),
+                _ = tick.tick() => session.tick(),
                 _ = check.tick() => {
                     let free = free_memory();
                     if free < LEAST_MB {
@@ -751,6 +748,17 @@ impl Spotify {
         }
     }
 
+    /// Takes over what is different from what Soloist was started with. Returns whether that needs
+    /// a restart.
+    fn adapt(&self, running: &Settings, door: Option<Door>) -> bool {
+        // Nobody sees the name of a speaker that is hidden.
+        let restart = !self.links.is_hidden() && self.links.wanted() != *running;
+        if !restart {
+            self.announce(door);
+        }
+        restart
+    }
+
     /// The first login after a start sometimes fails, and Soloist never tries again by itself.
     /// Starting it again usually helps. If it doesn't, it stays up, because choosing the speaker
     /// in the app puts it right.
@@ -762,6 +770,12 @@ impl Spotify {
         self.refused += 1;
         true
     }
+}
+
+/// It has only just been fetched, so that can't be right.
+fn expired_already() -> Break {
+    warn!("Spotify: Soloist says it has expired. Is the speaker's clock right?");
+    Break::Trouble(Trouble::Other)
 }
 
 /// Puts what Soloist said last into the log and draws conclusions from it.
@@ -793,8 +807,6 @@ struct Session {
     since: Instant,
     /// Messages for Soloist, sent as soon as possible.
     say: VecDeque<serde_json::Value>,
-    /// The dashboards should hear about it.
-    changed: bool,
     last_music: Instant,
     /// Sound received by then, to notice when no more comes.
     received: (u64, Instant),
@@ -824,7 +836,6 @@ impl Session {
             sound,
             since: now,
             say: VecDeque::new(),
-            changed: true,
             last_music: now,
             received: (0, now),
             asked_again: false,
@@ -865,20 +876,16 @@ impl Session {
         }
     }
 
-    fn report(&mut self, screen: &Screen) {
-        self.changed = false;
+    fn report(&self, screen: &Screen) {
         screen.change(|s| {
             s.playing = self.playback.status(wall_clock());
             s.signed_in = self.playback.is_signed_in();
         });
     }
 
-    fn tick(&mut self, screen: &Screen) {
+    fn tick(&mut self) {
         if let Some(level) = self.volume.due(self.since.elapsed()) {
             self.say.push_back(api::set_volume(level));
-        }
-        if self.changed {
-            self.report(screen);
         }
     }
 
@@ -1065,8 +1072,6 @@ impl Plugin for Spotify {
     async fn run(&mut self, stop: &mut Stop) -> Result<()> {
         login::remove_librespot_login(Path::new(self.site.folder));
         loop {
-            let name = self.links.settings.borrow_and_update().name().to_string();
-            self.screen.change(|s| s.name = name);
             let mut end = if self.site.libraries.is_empty() {
                 Break::Trouble(Trouble::NotIncluded)
             } else if self.safe.login().is_none() {

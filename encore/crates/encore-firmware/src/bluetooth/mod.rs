@@ -149,7 +149,7 @@ pub struct BluetoothSubsystem {
     /// `applied_name` is only updated once the controller accepts it.
     pending_bt_name: Option<String>,
     /// Receives mesh-name updates from the group subsystem.
-    bt_name_rx: Option<mpsc::Receiver<crate::group::BtMeshSignal>>,
+    mesh_rx: mpsc::Receiver<crate::group::BtMeshSignal>,
     cmd_rx: mpsc::Receiver<encore_common::protocol::BtAction>,
     ws_tx: tokio::sync::broadcast::Sender<String>,
     /// A2DP latency-servo target (ms), resolved from config at construction.
@@ -196,6 +196,7 @@ impl BluetoothSubsystem {
         settings: Arc<SettingsFile>,
         device_name: String,
         cmd_rx: mpsc::Receiver<encore_common::protocol::BtAction>,
+        mesh_rx: mpsc::Receiver<crate::group::BtMeshSignal>,
         ws_tx: tokio::sync::broadcast::Sender<String>,
     ) -> Self {
         Self {
@@ -214,7 +215,7 @@ impl BluetoothSubsystem {
             reconnect_name: None,
             mesh_name: None,
             mesh_discoverable_allowed: true,
-            bt_name_rx: None,
+            mesh_rx,
             cmd_rx,
             ws_tx,
             latency_target_ms: transport::resolve_latency_target_ms(0),
@@ -224,11 +225,6 @@ impl BluetoothSubsystem {
     /// Set the A2DP latency-servo target from config (0 = default).
     pub fn set_latency_target_ms(&mut self, configured: u16) {
         self.latency_target_ms = transport::resolve_latency_target_ms(configured);
-    }
-
-    /// Set the channel that receives mesh-name updates from the group subsystem.
-    pub fn set_bt_name_rx(&mut self, rx: mpsc::Receiver<crate::group::BtMeshSignal>) {
-        self.bt_name_rx = Some(rx);
     }
 
     fn broadcast_bt_event(&self, event: encore_common::protocol::BtEvent) {
@@ -271,10 +267,10 @@ impl BluetoothSubsystem {
         self.reconnect_name.clone().filter(|_| looking)
     }
 
-    /// Broadcast the current connection + streaming status to dashboards.
-    /// Sent on every state change and rebroadcast periodically so a
-    /// late-joining client sees the live codec/playing state, not just events.
-    fn broadcast_bt_status(&self) {
+    /// Tell the desk what plays, and dashboards about the connection.
+    /// Called on every state change and periodically, so a late-joining
+    /// client sees the live codec/playing state, not just events.
+    fn report(&self) {
         self.show_playing();
         let connected = if let BtState::Connected { name, address } = &self.state {
             Some(encore_common::protocol::BtConnectedDevice {
@@ -533,11 +529,6 @@ impl Subsystem for BluetoothSubsystem {
                 );
             }
 
-            let has_bt_name = self.bt_name_rx.is_some();
-            let (_btname_dummy_tx, btname_dummy_rx) =
-                mpsc::channel::<crate::group::BtMeshSignal>(1);
-            let mut bt_name_rx = self.bt_name_rx.take().unwrap_or(btname_dummy_rx);
-
             loop {
                 tokio::select! {
                     // Management events (pairing, connect/disconnect, discovery)
@@ -547,10 +538,11 @@ impl Subsystem for BluetoothSubsystem {
 
                     // AVDTP events (start/pause/resume/stop/disconnect).
                     // The AVDTP loop owns the reader thread; these events only
-                    // drive mixer-slot, group and UI state.
+                    // drive mixer-slot and UI state.
                     Some(event) = avdtp_rx.recv() => {
                         match event {
-                            avdtp::AvdtpEvent::Streaming { codec } => {
+                            avdtp::AvdtpEvent::Streaming { codec }
+                            | avdtp::AvdtpEvent::Resumed { codec } => {
                                 self.cur_codec = Some(codec);
                                 self.set_playing(true);
                                 // A live stream proves the source is connected even
@@ -558,23 +550,12 @@ impl Subsystem for BluetoothSubsystem {
                                 // restart over a surviving ACL); cancel auto-reconnect.
                                 self.auto_reconnect_retries = 0;
                                 info!("Bluetooth: A2DP {} streaming", codec);
-                                self.broadcast_bt_status();
+                                self.report();
                             }
-                            avdtp::AvdtpEvent::Resumed { codec } => {
-                                self.cur_codec = Some(codec);
-                                self.set_playing(true);
-                                self.auto_reconnect_retries = 0;
-                                info!("Bluetooth: A2DP {} resumed", codec);
-                                self.broadcast_bt_status();
-                            }
-                            avdtp::AvdtpEvent::Paused => {
-                                // Reader stays alive for a fast resume; just mute.
+                            // While paused, the reader stays alive for a fast resume.
+                            avdtp::AvdtpEvent::Paused | avdtp::AvdtpEvent::Stopped => {
                                 self.set_playing(false);
-                                self.broadcast_bt_status();
-                            }
-                            avdtp::AvdtpEvent::Stopped => {
-                                self.set_playing(false);
-                                self.broadcast_bt_status();
+                                self.report();
                             }
                             avdtp::AvdtpEvent::Disconnected => {
                                 self.cur_codec = None;
@@ -593,7 +574,7 @@ impl Subsystem for BluetoothSubsystem {
                                     // skips its own set_discoverable(true).
                                     self.apply_discoverable(&mgmt).await;
                                 }
-                                self.broadcast_bt_status();
+                                self.report();
                             }
                         }
                     }
@@ -626,10 +607,10 @@ impl Subsystem for BluetoothSubsystem {
                                 )
                                 .await;
                                 self.refresh_paired(&mgmt);
-                                self.broadcast_bt_status();
+                                self.report();
                             }
                             encore_common::protocol::BtAction::RequestStatus => {
-                                self.broadcast_bt_status();
+                                self.report();
                             }
                             encore_common::protocol::BtAction::Connect { addr } => {
                                 // Sink-initiated A2DP: connect PSM 25 ourselves
@@ -687,7 +668,7 @@ impl Subsystem for BluetoothSubsystem {
                     }
 
                     // Mesh name + discoverability updates from the group subsystem.
-                    Some(signal) = bt_name_rx.recv(), if has_bt_name => {
+                    Some(signal) = self.mesh_rx.recv() => {
                         self.mesh_name = signal.name;
                         let discoverable_changed =
                             self.mesh_discoverable_allowed != signal.discoverable;
@@ -728,7 +709,7 @@ impl Subsystem for BluetoothSubsystem {
                         ctx.health.beat(now);
                         // Rebroadcast BT status so dashboards that connected
                         // mid-stream pick up the live codec/playing state.
-                        self.broadcast_bt_status();
+                        self.report();
                         // Boot-time auto-reconnect: page the last source until
                         // it connects or the retry budget runs out.
                         if self.auto_reconnect_retries > 0
@@ -846,7 +827,7 @@ impl BluetoothSubsystem {
                     name: name_str,
                     addr: addr_str,
                 });
-                self.broadcast_bt_status();
+                self.report();
             }
             mgmt::MgmtEvent::DeviceDisconnected { addr, .. } => {
                 let addr_str = l2cap::bdaddr_to_string(&addr);
@@ -861,13 +842,13 @@ impl BluetoothSubsystem {
                     // Advertise again now that we're free (unless a meshed
                     // non-coordinator, which stays hidden).
                     self.apply_discoverable(mgmt).await;
-                    self.broadcast_bt_status();
+                    self.report();
                 }
             }
             mgmt::MgmtEvent::NewLinkKey { .. } => {
                 mgmt.handle_new_link_key(&event);
                 self.refresh_paired(mgmt);
-                self.broadcast_bt_status();
+                self.report();
             }
             mgmt::MgmtEvent::UserConfirmRequest {
                 addr,
@@ -901,7 +882,7 @@ impl BluetoothSubsystem {
                     && self.remember_name(&addr_str, &name_str)
                 {
                     self.refresh_paired(mgmt);
-                    self.broadcast_bt_status();
+                    self.report();
                 }
                 self.broadcast_bt_event(encore_common::protocol::BtEvent::DiscoveryResult {
                     name: name_str,
@@ -916,7 +897,7 @@ impl BluetoothSubsystem {
                     if let Some(name) = self.pending_bt_name.take() {
                         if status == 0 {
                             self.applied_name = name;
-                            self.broadcast_bt_status();
+                            self.report();
                         } else {
                             warn!(
                                 "Bluetooth: SET_LOCAL_NAME rejected (status=0x{:02x})",

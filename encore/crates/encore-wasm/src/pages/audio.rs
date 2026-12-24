@@ -101,7 +101,7 @@ fn render_volume_knob(container: &web_sys::Element) {
     dom::append(&card, &stack);
 
     crate::graphics::knob::make_interactive(&overlay, |level| {
-        crate::ws::send_msg(&ClientMsg::SetMasterVolume(level));
+        crate::pages::home::set_volume(level);
         show_volume(Some(level));
     });
 

@@ -15,7 +15,7 @@
 
 mod controls;
 
-pub use controls::show_volume;
+pub use controls::{render_volume, show_volume};
 
 use crate::components::logo;
 use crate::dom;

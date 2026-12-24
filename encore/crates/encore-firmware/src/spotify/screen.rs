@@ -1,7 +1,7 @@
 //! What the dashboard shows about Spotify: what plays, or else how far it is and what to do next.
 
 use crate::plugin::{lock, Show};
-use encore_common::service::{Button, Playing, Press, Prompt};
+use encore_common::service::{Playing, Press, Prompt};
 use std::sync::{Arc, Mutex};
 
 /// How far Spotify has got on this speaker, from the first setup to being ready to play.
@@ -83,17 +83,7 @@ fn prompt(now: &Shown) -> Prompt {
         "" => "this speaker".to_string(),
         name => format!("\u{201c}{name}\u{201d}"),
     };
-    let say = |title: &str, text: &str, buttons: &[(&str, Press)]| Prompt {
-        title: title.to_string(),
-        text: text.to_string(),
-        percent: 0,
-        buttons: (buttons.iter())
-            .map(|(text, press)| Button {
-                text: text.to_string(),
-                press: *press,
-            })
-            .collect(),
-    };
+    let say = Prompt::new;
     let again = [("Try again", Press::Retry)];
     match now.stage {
         Stage::NeedsKey => say(

@@ -163,20 +163,10 @@ fn update_name() {
                         input.set_value(&name);
                     }
                 }
-                if meshed {
-                    dom::set_attr(&el, "disabled", "true");
-                } else {
-                    el.remove_attribute("disabled").ok();
-                }
             }
         }
-        if let Some(save) = dom::get_el("bt-name-save") {
-            if meshed {
-                dom::set_attr(&save, "disabled", "true");
-            } else {
-                save.remove_attribute("disabled").ok();
-            }
-        }
+        dom::enable("bt-name-input", !meshed);
+        dom::enable("bt-name-save", !meshed);
         if let Some(hint) = dom::get_el("bt-name-hint") {
             dom::set_text(
                 &hint,

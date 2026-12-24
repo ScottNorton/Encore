@@ -299,10 +299,7 @@ async fn main() -> anyhow::Result<()> {
             audio.set_led_tx(tx.clone());
         }
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             audio.apply_power_config(&cfg.audio);
             audio.apply_eq_config(&cfg.eq);
             audio.apply_drc_config(&cfg.drc);
@@ -440,10 +437,7 @@ async fn main() -> anyhow::Result<()> {
         // ── Network ──
         let (network_cmd_tx, network_cmd_rx) = mpsc::channel::<network::NetworkCmd>(32);
         let mdns_services = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             let group_txt = group::discovery::format_txt_records(
                 &group_peer_id,
                 &cfg.group.group_name,
@@ -505,10 +499,7 @@ async fn main() -> anyhow::Result<()> {
 
         // ── VPN (WireGuard tunnel) ──
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             if cfg.vpn.enabled && cfg.vpn.private_key.is_some() {
                 mgr.start(Box::new(vpn::VpnSubsystem::new(cfg.vpn)));
             } else {
@@ -520,23 +511,15 @@ async fn main() -> anyhow::Result<()> {
         mgr.start(Box::new(web));
 
         let (bt_cmd_tx, bt_cmd_rx) = mpsc::channel(8);
-        let (spotify_settings_tx, spotify_settings_rx) =
-            tokio::sync::watch::channel(spotify::Settings::from(&settings.read()));
-        let to = spotify_settings_tx.clone();
-        settings.on_change(move |config| spotify::publish_settings(&to, config));
-        // Once more, in case something was saved between looking and listening.
-        spotify::publish_settings(&spotify_settings_tx, &settings.read());
 
         // ── Group (multi-speaker sync) ──
         // Mesh signal: group → BT (advertised name + coordinator-only
         // discoverability when meshed).
-        let (bt_name_tx, bt_name_rx) = mpsc::channel::<group::BtMeshSignal>(8);
+        let (bt_mesh_tx, bt_mesh_rx) = mpsc::channel::<group::BtMeshSignal>(8);
+        let spotify_zone;
 
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
 
             let channel = match cfg.group.channel.as_str() {
                 "left" => group::wire::ChannelAssignment::Left,
@@ -562,32 +545,10 @@ async fn main() -> anyhow::Result<()> {
             group_sub.set_ws_tx(ws_tx.clone());
             group_sub.set_desk(desk.clone());
             group_sub.set_discovery_rx(group_discovery_rx);
-
             group_sub.set_following_tx(following_tx);
             // BT mesh: the group tells the BT subsystem the mesh name to advertise.
-            group_sub.set_bt_name_tx(bt_name_tx);
-            group_sub.set_mesh_enabled(cfg.bluetooth.mesh_enabled);
-            let mut mesh_rx = settings.follow(|c| c.bluetooth.mesh_enabled);
-            let group_tx_mesh = group_cmd_tx.clone();
-            tokio::spawn(async move {
-                while mesh_rx.changed().await.is_ok() {
-                    let enabled = *mesh_rx.borrow_and_update();
-                    let cmd = group::GroupCmd::SetMeshEnabled(enabled);
-                    let _ = group_tx_mesh.send(cmd).await;
-                }
-            });
-
-            // The group decides whether this speaker shows up in the Spotify apps, and under
-            // which name.
-            let (zone_tx, mut zone_rx) = mpsc::channel::<(bool, String)>(4);
-            group_sub.set_zone_tx(zone_tx);
-            let to = spotify_settings_tx.clone();
-            tokio::spawn(async move {
-                while let Some((visible, name)) = zone_rx.recv().await {
-                    spotify::publish_group(&to, visible, &name);
-                }
-            });
-
+            group_sub.set_bt_name_tx(bt_mesh_tx);
+            spotify_zone = group_sub.zone();
             mgr.start(Box::new(group_sub));
         }
 
@@ -596,7 +557,8 @@ async fn main() -> anyhow::Result<()> {
         mgr.start(Box::new(spotify_plug.runner(|plug| {
             let links = spotify::Links {
                 setup: spotify_setup_rx,
-                settings: spotify_settings_rx,
+                settings: settings.follow(spotify::Settings::from),
+                zone: spotify_zone,
                 network: network_cmd_tx.clone(),
             };
             spotify::Spotify::new(plug, links)
@@ -604,20 +566,17 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Bluetooth A2DP sink ──
         {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             if cfg.bluetooth.enabled {
                 let mut bt_sub = bluetooth::BluetoothSubsystem::new(
                     phone_plug,
                     settings.clone(),
                     cfg.device.name.clone(),
                     bt_cmd_rx,
+                    bt_mesh_rx,
                     ws_tx.clone(),
                 );
                 bt_sub.set_latency_target_ms(cfg.bluetooth.latency_target_ms);
-                bt_sub.set_bt_name_rx(bt_name_rx);
                 mgr.start(Box::new(bt_sub));
             } else {
                 info!("Bluetooth: disabled in config, skipping");
@@ -625,13 +584,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // ── LED ring ──
-        let vol_step = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
-            cfg.audio.volume_ring_step
-        };
+        let vol_step = settings.read().audio.volume_ring_step;
         let button_rx = if let (Some(mcu), Some(led_rx)) = (mcu, led_rx) {
             let (button_tx, button_rx) = mpsc::channel::<led::ButtonAction>(32);
             let mut led_sub =
@@ -654,8 +607,9 @@ async fn main() -> anyhow::Result<()> {
         let (voice_event_tx, _voice_event_rx) = mpsc::channel::<wakeword::VoiceEvent>(8);
 
         {
-            let mut wyoming_sub = wyoming::WyomingSubsystem::new(
+            let wyoming_sub = wyoming::WyomingSubsystem::new(
                 settings.follow(|c| c.wyoming.allowed_client()),
+                following_rx,
                 wyoming_slot,
                 wyoming_mic,
                 Some(voice_cmd_tx),
@@ -664,7 +618,6 @@ async fn main() -> anyhow::Result<()> {
                 wyoming_led_tx,
                 Some(wyoming_trigger_rx),
             );
-            wyoming_sub.set_suspend_rx(following_rx);
             mgr.start(Box::new(wyoming_sub));
         }
 
@@ -689,10 +642,7 @@ async fn main() -> anyhow::Result<()> {
         // encore/<device>/sense/*. `sense_rx_for_ha` is only Some when sense is enabled,
         // so the HA bridge uses its safe `pending()` path otherwise.
         let (sense_device_name, sense_rx_for_ha) = {
-            let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(
-                "/lsync/encore/config.toml",
-            ))
-            .unwrap_or_default();
+            let cfg = settings.read();
             let device_name = cfg.device.name.clone();
             let (sense_tx, sense_rx) = mpsc::channel::<sense::SenseUpdate>(32);
             let rx_for_ha = if cfg.sense.enabled {
@@ -829,13 +779,10 @@ async fn main() -> anyhow::Result<()> {
             let debug_modes = mgr.debug_modes();
             tokio::spawn(async move {
                 use encore_common::protocol::{ClientMsg, EncoreConfig, ServerMsg};
-                let config_path = std::path::Path::new("/lsync/encore/config.toml");
 
                 // Helper: load config and broadcast ConfigLoaded
                 let broadcast_config = |tx: &tokio::sync::broadcast::Sender<String>| {
-                    let cfg_file = encore_common::config::EncoreConfigFile::load(config_path)
-                        .unwrap_or_default();
-                    let mut proto = EncoreConfig::from_file(&cfg_file);
+                    let mut proto = EncoreConfig::from_file(&settings.read());
                     // /ws has no auth: never let a WiFi/AP/MQTT password or VPN
                     // key leave the device in this broadcast. to_file_merge
                     // preserves the stored value on the next save, so this
@@ -852,7 +799,6 @@ async fn main() -> anyhow::Result<()> {
                         ClientMsg::SetMasterVolume(level) | ClientMsg::SetGroupVolume(level) => {
                             volume.set(level)
                         }
-
                         ClientMsg::SetLed(anim) => {
                             if let Some(ref tx) = led_tx_clone {
                                 let _ = tx.try_send(led::LedCmd::Animate(anim));

@@ -4,7 +4,7 @@ use super::avrcp::TrackMeta;
 use super::A2dpCodec;
 use crate::plugin::card::{Card, Field, Kind, Power};
 use crate::plugin::turns::Manners;
-use encore_common::service::{Button, Can, Playing, Press, Prompt, Track};
+use encore_common::service::{Can, Playing, Press, Prompt, Track};
 
 pub static CARD: Card = Card {
     id: "bluetooth",
@@ -92,28 +92,19 @@ impl Phone {
     fn prompt(&self, speaker: &str) -> Prompt {
         let (title, text) = match (&self.name, &self.reconnecting) {
             (Some(phone), _) => (
-                format!("{phone} is connected"),
-                "Play something on it, and you hear it here.".to_string(),
+                &*format!("{phone} is connected"),
+                "Play something on it, and you hear it here.",
             ),
             (None, Some(phone)) => (
-                format!("Looking for {phone}"),
-                "It was connected last. You can also connect another device.".to_string(),
+                &*format!("Looking for {phone}"),
+                "It was connected last. You can also connect another device.",
             ),
             (None, None) => (
-                "Play from your phone".to_string(),
-                format!("Choose \u{201c}{speaker}\u{201d} in the Bluetooth settings of your phone or computer."),
+                "Play from your phone",
+                &*format!("Choose \u{201c}{speaker}\u{201d} in the Bluetooth settings of your phone or computer."),
             ),
         };
-        let settings = Button {
-            text: "Paired devices".into(),
-            press: Press::OpenPage,
-        };
-        Prompt {
-            title,
-            text,
-            percent: 0,
-            buttons: vec![settings],
-        }
+        Prompt::new(title, text, &[("Paired devices", Press::OpenPage)])
     }
 }
 

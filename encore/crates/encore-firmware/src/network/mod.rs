@@ -204,16 +204,6 @@ impl NetworkSubsystem {
         }
     }
 
-    /// Broadcast a WifiConnectResult to the dashboard.
-    fn broadcast_wifi_result(&self, result: &WifiConnectResult) {
-        if let Some(ref tx) = self.ws_tx {
-            let msg = ServerMsg::WifiConnectResult(result.clone());
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let _ = tx.send(json);
-            }
-        }
-    }
-
     /// Broadcast TimeSynced event.
     fn broadcast_time_synced(&self) {
         if let Some(ref tx) = self.ws_tx {
@@ -317,8 +307,7 @@ impl Subsystem for NetworkSubsystem {
         firewall::apply().unwrap_or_else(|e| warn!("Firewall setup failed: {}", e));
 
         // Load config to determine initial state
-        let cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH))
-            .unwrap_or_default();
+        let cfg = self.settings.read();
         // Runtime AP demand. The AP is a first-class on-demand service: when no
         // STA is usable it is up for setup/fallback; once the STA is connected it
         // is up only when something explicitly needs it (group host, manual).
@@ -914,9 +903,7 @@ impl Subsystem for NetworkSubsystem {
                             wifi_password = password.clone();
 
                             // Update hostname from current config
-                            let file_cfg = encore_common::config::EncoreConfigFile::load(std::path::Path::new(CONFIG_PATH))
-                                .unwrap_or_default();
-                            self.hostname = sanitize_hostname(&file_cfg.device.name);
+                            self.hostname = sanitize_hostname(&self.settings.read().device.name);
 
                             // Transition to connecting; reset backoff (explicit user request)
                             connecting_ticks = 0;
@@ -1500,11 +1487,6 @@ fn read_wifi_signal() -> Option<i8> {
         }
     }
     None
-}
-
-/// Get wlan0's IPv4 address as a `std::net::IpAddr` (for Spotify discovery binding).
-pub fn get_wlan_ip() -> Option<std::net::IpAddr> {
-    read_interface_ip("wlan0").and_then(|s| s.parse::<std::net::IpAddr>().ok())
 }
 
 fn read_interface_ip(iface: &str) -> Option<String> {

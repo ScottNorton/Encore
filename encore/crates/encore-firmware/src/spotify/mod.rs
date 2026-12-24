@@ -45,11 +45,12 @@ pub mod system;
 #[cfg(target_os = "linux")]
 pub use life::{Links, Spotify};
 
+use crate::group::election::Zone;
 use crate::plugin::card::{Card, Field, Kind, Power};
 use crate::plugin::turns::Manners;
 use encore_common::config::EncoreConfigFile;
 use login::Key;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 /// The saved login, next to where librespot kept its own.
 pub const FOLDER: &str = "/lsync/encore/spotify";
@@ -86,14 +87,11 @@ pub static CARD: Card = Card {
     }],
 };
 
-/// The settings that matter to Soloist.
+/// What Soloist is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    name: String,
-    /// Speakers that play together appear under one name,
-    group: Option<String>,
-    /// and only one of them does.
-    pub hidden: bool,
+    /// What the speaker is called in the Spotify app.
+    pub name: String,
     pub loudness: &'static str,
 }
 
@@ -101,51 +99,17 @@ impl Settings {
     pub fn from(config: &EncoreConfigFile) -> Settings {
         Settings {
             name: presentable(&config.device.name),
-            group: None,
-            hidden: false,
             loudness: config.spotify.loudness(),
         }
     }
 
-    /// What the speaker is called in the Spotify app.
-    pub fn name(&self) -> &str {
-        self.group.as_deref().unwrap_or(&self.name)
-    }
-
-    /// Whether Soloist has to start again to take these over.
-    pub fn need_restart_from(&self, old: &Settings) -> bool {
-        (self.name(), self.loudness) != (old.name(), old.loudness)
-    }
-}
-
-/// Takes over what was saved.
-pub fn publish_settings(to: &watch::Sender<Settings>, config: &EncoreConfigFile) {
-    publish(to, |now| {
-        *now = Settings {
-            group: now.group.take(),
-            hidden: now.hidden,
-            ..Settings::from(config)
+    /// The same for a speaker that shows up like this.
+    pub fn in_zone(mut self, zone: &Zone) -> Settings {
+        if let Zone::Group(name) = zone {
+            self.name = presentable(name);
         }
-    });
-}
-
-/// Takes over what the group has decided: whether this speaker shows up in the Spotify app, and
-/// under which name.
-pub fn publish_group(to: &watch::Sender<Settings>, visible: bool, name: &str) {
-    publish(to, |now| {
-        now.hidden = !visible;
-        if visible {
-            now.group = Some(presentable(name)).filter(|n| *n != now.name);
-        }
-    });
-}
-
-fn publish(to: &watch::Sender<Settings>, change: impl FnOnce(&mut Settings)) {
-    to.send_if_modified(|now| {
-        let old = now.clone();
-        change(now);
-        *now != old
-    });
+        self
+    }
 }
 
 /// A name that Soloist takes as a name, whatever someone typed in.
@@ -189,38 +153,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_are_only_passed_on_when_they_change() {
+    fn a_group_shows_up_under_its_own_name() {
         let mut config = EncoreConfigFile::default();
-        let (tx, mut rx) = watch::channel(Settings::from(&config));
-        config.audio.volume_ring_step = 3;
-        publish_settings(&tx, &config);
-        assert!(!rx.has_changed().unwrap());
-        config.spotify.loudness = "quiet".into();
-        publish_settings(&tx, &config);
-        assert_eq!(rx.borrow_and_update().loudness, "quiet");
-
-        publish_group(&tx, true, "Encore");
-        assert!(!rx.has_changed().unwrap(), "that is its own name");
-        publish_group(&tx, true, "Downstairs");
-        assert_eq!(rx.borrow_and_update().name(), "Downstairs");
         config.device.name = "Kitchen".into();
-        publish_settings(&tx, &config);
-        let name = rx.borrow_and_update().name().to_string();
-        assert_eq!(name, "Downstairs", "still in the group");
-        publish_group(&tx, true, "Kitchen");
-        assert_eq!(rx.borrow_and_update().name(), "Kitchen");
-    }
-
-    #[test]
-    fn hiding_in_the_group_does_not_interrupt_anything() {
-        let config = EncoreConfigFile::default();
-        let (tx, mut rx) = watch::channel(Settings::from(&config));
-        let old = rx.borrow().clone();
-        publish_group(&tx, false, "Downstairs");
-        let new = rx.borrow_and_update().clone();
-        assert!(new.hidden && !new.need_restart_from(&old));
-        publish_group(&tx, true, "Downstairs");
-        assert!(rx.borrow().need_restart_from(&old));
+        let name = |zone| Settings::from(&config).in_zone(&zone).name;
+        assert_eq!(name(Zone::Alone), "Kitchen");
+        assert_eq!(name(Zone::Group("Downstairs".into())), "Downstairs");
+        assert_eq!(name(Zone::Hidden), "Kitchen");
     }
 
     #[test]

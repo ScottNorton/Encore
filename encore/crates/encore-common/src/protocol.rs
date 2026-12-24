@@ -486,8 +486,6 @@ pub struct GroupStatus {
     #[serde(default)]
     pub party_mode: bool,
     #[serde(default)]
-    pub volume: u8,
-    #[serde(default)]
     pub coordinator_id: String,
     #[serde(default)]
     pub zone_name: String,
@@ -1476,19 +1474,16 @@ mod tests {
             }],
             channel: "stereo".into(),
             party_mode: true,
-            volume: 65,
             coordinator_id: "abc-123".into(),
             zone_name: "Living Room".into(),
         };
         let rt: GroupStatus = rkyv_rt!(&status, GroupStatus);
         assert_eq!(rt.group_name, "Living Room");
         assert!(rt.party_mode);
-        assert_eq!(rt.volume, 65);
         assert_eq!(rt.coordinator_id, "abc-123");
         assert_eq!(rt.zone_name, "Living Room");
         let jrt: GroupStatus = json_rt!(&status, GroupStatus);
         assert!(jrt.party_mode);
-        assert_eq!(jrt.volume, 65);
         assert_eq!(jrt.coordinator_id, "abc-123");
         assert_eq!(jrt.zone_name, "Living Room");
     }

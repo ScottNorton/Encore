@@ -7,7 +7,7 @@ use crate::dom;
 use crate::state::AppState;
 use encore_common::protocol::{EncoreConfig, SystemSnapshot};
 use encore_common::service::{
-    Button, Can, Choice, Control, Playing, Press, Prompt, Service, Setting, Track,
+    Can, Choice, Control, Playing, Press, Prompt, Service, Setting, Track,
 };
 
 const SPOTIFY: &str = "spotify";
@@ -79,17 +79,8 @@ const SCENES: [(&str, &str, fn() -> Playing); 12] = [
 ];
 
 fn say(title: &str, text: &str, buttons: &[(&str, Press)]) -> Playing {
-    let button = |(text, press): &(&str, Press)| Button {
-        text: text.to_string(),
-        press: *press,
-    };
     Playing {
-        prompt: Prompt {
-            title: title.into(),
-            text: text.into(),
-            percent: 0,
-            buttons: buttons.iter().map(button).collect(),
-        },
+        prompt: Prompt::new(title, text, buttons),
         ..Default::default()
     }
 }

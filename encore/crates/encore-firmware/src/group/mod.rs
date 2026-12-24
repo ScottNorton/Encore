@@ -22,7 +22,7 @@ use crate::subsystem::{Subsystem, SubsystemContext};
 use anyhow::Result;
 use clock::ClockSync;
 use discovery::PeerTable;
-use election::{ElectionAction, ElectionState};
+use election::{ElectionAction, ElectionState, Zone};
 use encore_common::protocol::SubsystemState;
 use follower::JitterBuffer;
 use peer::{PeerEvent, PeerManager};
@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use wire::{ChannelAssignment, GossipEntry, GroupPacket};
 
@@ -57,9 +57,6 @@ pub enum GroupCmd {
     AskLeader(&'static str),
     /// Toggle party mode (accept streams from any group).
     SetPartyMode(bool),
-    /// Toggle Bluetooth mesh mode at runtime (advertise the group name; only the
-    /// coordinator stays discoverable). Applied live and re-broadcast to BT.
-    SetMeshEnabled(bool),
 }
 
 /// Guard a freshly-elected leader waits before activating its audio tap, so a
@@ -186,7 +183,7 @@ pub struct GroupSubsystem {
 
     /// `true` while another speaker decides what plays here. A watch, so that
     /// nobody who is slow to look can hold up the group.
-    following_tx: Option<tokio::sync::watch::Sender<bool>>,
+    following_tx: Option<watch::Sender<bool>>,
 
     /// WebSocket broadcast for status updates.
     ws_tx: Option<tokio::sync::broadcast::Sender<String>>,
@@ -198,24 +195,21 @@ pub struct GroupSubsystem {
     /// mDNS discovery channel: receives discovered group peers.
     discovery_rx: Option<mpsc::Receiver<discovery::DiscoveryEvent>>,
 
-    /// Spotify-zone advertise signal: (advertise, zone_name). Forwarded by main.rs
-    /// to the network subsystem's mDNS responder. Kept as a plain tuple so this
-    /// (host-compilable) module never references the cfg(linux) `network` types.
-    zone_tx: Option<mpsc::Sender<(bool, String)>>,
+    /// How this speaker shows up in the Spotify apps.
+    zone: watch::Sender<Zone>,
 
     /// Tells the BT subsystem the mesh name: `Some(group_name)` when grouped and
     /// mesh is on (so the group looks like one BT device), `None` to revert to
     /// the speaker's own name.
     bt_name_tx: Option<mpsc::Sender<BtMeshSignal>>,
-    /// Whether Bluetooth mesh mode is on.
-    mesh_enabled: bool,
+    /// Whether the group looks like one Bluetooth device.
+    mesh: watch::Receiver<bool>,
 }
 
 impl GroupSubsystem {
     pub fn new(
         settings: Arc<SettingsFile>,
         volume: Volume,
-
         peer_id: String,
         device_name: String,
         group_name: String,
@@ -229,6 +223,7 @@ impl GroupSubsystem {
         party_mode: bool,
     ) -> Self {
         Self {
+            mesh: settings.follow(|c| c.bluetooth.mesh_enabled),
             settings,
             peer_id,
             device_name,
@@ -245,19 +240,16 @@ impl GroupSubsystem {
             bootstrap_peers,
             party_mode,
             volume,
-
             network_slot,
             network_tap,
             tap_active,
             cmd_rx,
             following_tx: None,
-
             ws_tx: None,
             desk: None,
             discovery_rx: None,
-            zone_tx: None,
+            zone: watch::Sender::default(),
             bt_name_tx: None,
-            mesh_enabled: false,
         }
     }
 
@@ -266,13 +258,8 @@ impl GroupSubsystem {
         self.bt_name_tx = Some(tx);
     }
 
-    /// Enable/disable Bluetooth mesh mode (advertise the group name when grouped).
-    pub fn set_mesh_enabled(&mut self, on: bool) {
-        self.mesh_enabled = on;
-    }
-
     /// Set where to say whether this speaker follows another one.
-    pub fn set_following_tx(&mut self, tx: tokio::sync::watch::Sender<bool>) {
+    pub fn set_following_tx(&mut self, tx: watch::Sender<bool>) {
         self.following_tx = Some(tx);
     }
 
@@ -291,22 +278,15 @@ impl GroupSubsystem {
         self.discovery_rx = Some(rx);
     }
 
-    /// Set the Spotify-zone advertise signal sender.
-    pub fn set_zone_tx(&mut self, tx: mpsc::Sender<(bool, String)>) {
-        self.zone_tx = Some(tx);
+    /// How this speaker shows up in the Spotify apps, now and whenever it is different.
+    pub fn zone(&self) -> watch::Receiver<Zone> {
+        self.zone.subscribe()
     }
 
-    /// Suspend all local audio sources (entering follower mode).
-    fn suspend_sources(&self) {
+    /// Says whether another speaker decides what plays here.
+    fn set_following(&self, on: bool) {
         if let Some(tx) = &self.following_tx {
-            tx.send_replace(true);
-        }
-    }
-
-    /// Resume all local audio sources (leaving follower mode).
-    fn resume_sources(&self) {
-        if let Some(tx) = &self.following_tx {
-            tx.send_replace(false);
+            tx.send_if_modified(|now| std::mem::replace(now, on) != on);
         }
     }
 
@@ -320,7 +300,7 @@ impl GroupSubsystem {
         // to our own name), and — when meshed — discoverable only if we are the
         // coordinator, so a phone sees the group as one BT device.
         if let Some(ref tx) = self.bt_name_tx {
-            let meshed = self.mesh_enabled && !peers.is_empty();
+            let meshed = *self.mesh.borrow() && !peers.is_empty();
             let name = meshed.then(|| self.group_name.clone());
             let discoverable = !meshed || coordinator_id == self.peer_id;
             let _ = tx.try_send(BtMeshSignal { name, discoverable });
@@ -376,7 +356,6 @@ impl GroupSubsystem {
                 ChannelAssignment::Right => "right".into(),
             },
             party_mode: self.party_mode,
-            volume: *self.volume.level.borrow(),
             coordinator_id,
             zone_name,
         };
@@ -394,29 +373,21 @@ impl GroupSubsystem {
         let _ = self.settings.change(|c| c.group.enabled = enabled);
     }
 
-    /// Compute the desired Spotify-zone advertise state and send it only when it
-    /// actually changed (edge-triggered) to avoid churning the mDNS responder.
-    fn emit_zone_if_changed(
-        &self,
-        peers: &HashMap<String, ConnectedPeer>,
-        last: &mut Option<(bool, String)>,
-    ) {
-        let coord =
+    /// Decides anew how this speaker shows up in the Spotify apps.
+    fn update_zone(&self, peers: &HashMap<String, ConnectedPeer>) {
+        let coordinator =
             election::choose_coordinator(self.peer_id.as_str(), peers.keys().map(|s| s.as_str()));
-        let is_coord = coord == self.peer_id;
-        let desired = election::decide_spotify_zone(
+        let zone = election::decide_spotify_zone(
             self.enabled,
             !peers.is_empty(),
-            is_coord,
+            coordinator == self.peer_id,
             &self.group_name,
-            &self.device_name,
         );
-        if last.as_ref() != Some(&desired) {
-            if let Some(ref tx) = self.zone_tx {
-                let _ = tx.try_send(desired.clone());
-            }
-            *last = Some(desired);
-        }
+        self.zone.send_if_modified(|now| {
+            let changed = *now != zone;
+            *now = zone;
+            changed
+        });
     }
 
     /// Compute the average RTT to all connected peers.
@@ -748,8 +719,6 @@ impl Subsystem for GroupSubsystem {
         let mut role = GroupRole::Standalone;
         let mut peers: HashMap<String, ConnectedPeer> = HashMap::new();
         let mut leader_id: Option<String> = None;
-        // Last (advertise, zone_name) we pushed to the network subsystem (dedupe).
-        let mut last_advertise: Option<(bool, String)> = None;
         let mut jitter_buffer = JitterBuffer::new(self.buffer_ms, self.channel);
         // The alignment element: chunks play at play_at + backlog-target, the
         // same instant the leader's delayed DAC plays them. Held in the jitter
@@ -826,24 +795,13 @@ impl Subsystem for GroupSubsystem {
         }
 
         self.broadcast_status(role, &peers);
-        self.emit_zone_if_changed(&peers, &mut last_advertise);
-
-        // Follower source-suspension (device step 11): role changes in many
-        // select arms below, so detect the Follower edge centrally here instead
-        // of at every assignment. A follower's local sources (BT/Spotify/
-        // Wyoming) pause so they can't play over the leader's synced stream;
-        // any other role resumes them.
-        let mut last_role = role;
+        self.update_zone(&peers);
 
         loop {
-            if role != last_role {
-                if role == GroupRole::Follower {
-                    self.suspend_sources();
-                } else if last_role == GroupRole::Follower {
-                    self.resume_sources();
-                }
-                last_role = role;
-            }
+            // Role changes in many select arms below, so say it centrally here
+            // instead of at every assignment. A follower's local sources (BT/Spotify/
+            // Wyoming) pause so they can't play over the leader's synced stream.
+            self.set_following(role == GroupRole::Follower);
 
             tokio::select! {
                 // ── Peer events from TCP connections ──
@@ -926,7 +884,7 @@ impl Subsystem for GroupSubsystem {
                             }
 
                             self.broadcast_status(role, &peers);
-                            self.emit_zone_if_changed(&peers, &mut last_advertise);
+                            self.update_zone(&peers);
                             ctx.health.inc_msg();
                         }
                         PeerEvent::Disconnected { peer_id } => {
@@ -990,7 +948,7 @@ impl Subsystem for GroupSubsystem {
                             }
 
                             self.broadcast_status(role, &peers);
-                            self.emit_zone_if_changed(&peers, &mut last_advertise);
+                            self.update_zone(&peers);
                             ctx.health.inc_msg();
                         }
                         PeerEvent::Packet { peer_id, packet } => {
@@ -1288,6 +1246,13 @@ impl Subsystem for GroupSubsystem {
                     }
                 }
 
+                // Re-broadcast so BT picks up the new mesh name + coordinator-only
+                // discoverability immediately.
+                Ok(()) = self.mesh.changed() => {
+                    info!("Group: mesh = {}", *self.mesh.borrow_and_update());
+                    self.broadcast_status(role, &peers);
+                }
+
                 // ── Commands from other subsystems ──
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
@@ -1346,7 +1311,7 @@ impl Subsystem for GroupSubsystem {
                         GroupCmd::SetGroupName(name) => {
                             self.group_name = name;
                             self.broadcast_status(role, &peers);
-                            self.emit_zone_if_changed(&peers, &mut last_advertise);
+                            self.update_zone(&peers);
                         }
                         GroupCmd::RequestStatus => {
                             self.broadcast_status(role, &peers);
@@ -1368,13 +1333,6 @@ impl Subsystem for GroupSubsystem {
                             info!("Group: SetPartyMode({})", enabled);
                             self.party_mode = enabled;
                             let _ = self.settings.change(|c| c.group.party_mode = enabled);
-                            self.broadcast_status(role, &peers);
-                        }
-                        GroupCmd::SetMeshEnabled(enabled) => {
-                            info!("Group: SetMeshEnabled({})", enabled);
-                            self.mesh_enabled = enabled;
-                            // Re-broadcast so BT picks up the new mesh name +
-                            // coordinator-only discoverability immediately.
                             self.broadcast_status(role, &peers);
                         }
                         GroupCmd::SetEnabled(enabled) => {
@@ -1404,7 +1362,7 @@ impl Subsystem for GroupSubsystem {
                                 peers.clear();
                                 reconnect_queue.clear();
                                 self.broadcast_status(role, &peers);
-                                self.emit_zone_if_changed(&peers, &mut last_advertise);
+                                self.update_zone(&peers);
                             } else {
                                 // Re-enabled: trigger election if we have audio and peers
                                 if !active_sources.is_empty() && !peers.is_empty() && role == GroupRole::Standalone {
@@ -1414,7 +1372,7 @@ impl Subsystem for GroupSubsystem {
                                     Self::handle_election_action(&action, &mut peer_mgr, &self.peer_id, our_score);
                                 }
                                 self.broadcast_status(role, &peers);
-                                self.emit_zone_if_changed(&peers, &mut last_advertise);
+                                self.update_zone(&peers);
                             }
                         }
                     }
@@ -1588,7 +1546,7 @@ impl Subsystem for GroupSubsystem {
                         }
                         self.broadcast_status(role, &peers);
                     }
-                    self.emit_zone_if_changed(&peers, &mut last_advertise);
+                    self.update_zone(&peers);
                 }
 
                 // ── Election timeout check ──

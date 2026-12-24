@@ -329,11 +329,7 @@ fn build_mini_bar() -> web_sys::Element {
             e.stop_propagation();
             let order = crate::state::with(|s| {
                 let front = s.services.in_front()?;
-                let order = if s.services.playing(&front.id).is_playing {
-                    Order::Pause
-                } else {
-                    Order::Play
-                };
+                let (order, _) = s.services.playing(&front.id).toggle();
                 Some((front.id.clone(), order))
             });
             if let Some((id, order)) = order {
@@ -402,10 +398,11 @@ fn mini_fill(bar: &web_sys::Element, service: &Service, playing: &Playing, track
         dom::set_style(&art, "display", if usable { "block" } else { "none" });
     }
 
-    let (sign, allowed) = if playing.is_playing {
-        ("\u{23F8}", playing.can.pause)
+    let (order, allowed) = playing.toggle();
+    let sign = if order == Order::Pause {
+        "\u{23F8}"
     } else {
-        ("\u{25B6}", playing.can.play)
+        "\u{25B6}"
     };
     dom::set_text_of("mini-playpause", sign);
     dom::enable("mini-playpause", allowed);

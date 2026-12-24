@@ -44,11 +44,7 @@ fn works(playing: &Playing) -> Works {
     let has_end = services::duration(playing) > 0;
     let step_ms = if has_end { can.step_ms } else { 0 };
     Works {
-        play_pause: if playing.is_playing {
-            can.pause
-        } else {
-            can.play
-        },
+        play_pause: playing.toggle().1,
         seek: can.seek && has_end,
         modes: step_ms == 0 && (can.shuffle || can.repeat),
         step_ms,
@@ -73,7 +69,6 @@ fn shown<T>(look: impl FnOnce(&Playing, u32) -> T) -> Option<T> {
 }
 
 pub fn render(player: &web_sys::Element) {
-    VOLUME_HELD.set(false);
     SEEK_HELD.set(false);
     let all = dom::el("div", "", None);
     all.set_id("player-controls");
@@ -181,10 +176,9 @@ fn render_transport(parent: &web_sys::Element) {
     });
     let play = ("player-play", "player-play", "Play");
     button(&row, play, icons::PLAY, || {
-        services::order_shown(match shown(|p, _| p.is_playing) {
-            Some(true) => Order::Pause,
-            _ => Order::Play,
-        })
+        if let Some((order, _)) = shown(|p, _| p.toggle()) {
+            services::order_shown(order);
+        }
     });
     let next = ("player-next", "player-skip", "Next");
     button(&row, next, icons::NEXT, || {
@@ -201,7 +195,9 @@ fn render_transport(parent: &web_sys::Element) {
     dom::append(parent, &row);
 }
 
-fn render_volume(parent: &web_sys::Element) {
+/// The volume of the speaker, for whichever page shows it.
+pub fn render_volume(parent: &web_sys::Element) {
+    VOLUME_HELD.set(false);
     let row = dom::el("div", "player-volume", None);
     let icon = dom::el("div", "player-volume-icon", None);
     icon.set_id("player-volume-icon");

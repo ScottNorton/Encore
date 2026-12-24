@@ -4,7 +4,6 @@
 
 use super::super::archive::tests::{plain, tgz};
 use super::super::login::Key;
-use super::super::publish_settings;
 use super::super::room::processes;
 use super::super::room::tests::libraries_for;
 use super::super::screen::Shown;
@@ -96,6 +95,7 @@ struct House {
     volume: watch::Sender<u8>,
     wanted_volume: Arc<Mutex<Vec<u8>>>,
     following: watch::Sender<bool>,
+    zone: watch::Sender<Zone>,
     network: mpsc::Receiver<NetworkCmd>,
     group: mpsc::Receiver<GroupCmd>,
     /// Someone's phone that is connected over Bluetooth.
@@ -146,13 +146,12 @@ impl House {
             || false,
         );
         let (setup, setup_rx) = mpsc::channel(4);
-        let (to, settings) = watch::channel(Settings::from(&file.0.read()));
-        file.0
-            .on_change(move |config| publish_settings(&to, config));
         let (network_tx, network) = mpsc::channel(64);
+        let (zone, zone_rx) = watch::channel(Zone::Alone);
         let links = Links {
             setup: setup_rx,
-            settings,
+            settings: file.0.follow(Settings::from),
+            zone: zone_rx,
             network: network_tx,
         };
         let mut screen = None;
@@ -203,6 +202,7 @@ impl House {
             volume,
             wanted_volume,
             following,
+            zone,
             network,
             group,
             phone,
@@ -481,6 +481,20 @@ async fn from_a_key_to_music_and_out_again() {
         .0
         .change(|c| c.device.name = "Kitchen".into())
         .unwrap();
+    h.announced("Kitchen").await;
+
+    // It joins a group, first as the one who stands for all of them.
+    h.zone.send(Zone::Group("Downstairs".into())).unwrap();
+    h.announced("Downstairs").await;
+    let soloist = processes().unwrap();
+    h.zone.send(Zone::Hidden).unwrap();
+    until("it is gone from the app", 10, || {
+        matches!(h.network.try_recv(), Ok(NetworkCmd::Announce(_, None))).then_some(())
+    })
+    .await;
+    assert_eq!(processes().unwrap(), soloist, "that takes no restart");
+    h.door = None;
+    h.zone.send(Zone::Alone).unwrap();
     h.announced("Kitchen").await;
 
     // Switched off, and on again.

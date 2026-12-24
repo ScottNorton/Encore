@@ -47,15 +47,11 @@ struct Doing {
 impl Doing {
     /// The speaker only reports jumps. In between, the time goes on by itself.
     fn position(&self, now: f64) -> u32 {
-        let at = f64::from(self.playing.position_ms);
-        if !self.playing.is_playing {
-            return self.playing.position_ms;
+        let (at, end) = (self.playing.position_ms, duration(&self.playing));
+        if !self.playing.is_playing || end == 0 {
+            return at;
         }
-        let end = match duration(&self.playing) {
-            0 => u32::MAX,
-            ms => ms,
-        };
-        (at + (now - self.since).max(0.0)).min(f64::from(end)) as u32
+        (f64::from(at) + (now - self.since).max(0.0)).min(f64::from(end)) as u32
     }
 }
 
@@ -287,7 +283,7 @@ mod tests {
         assert_eq!(at(&all, 60_100.0), 10_000, "not beyond the end");
         assert_eq!(at(&all, 50.0), 1_000, "clocks can be set back");
         all.set_playing("a".into(), song(0), 100.0);
-        assert_eq!(at(&all, 60_100.0), 61_000, "nobody knows the end");
+        assert_eq!(at(&all, 60_100.0), 1_000, "nobody knows the end");
         let paused = Playing {
             is_playing: false,
             ..song(10_000)

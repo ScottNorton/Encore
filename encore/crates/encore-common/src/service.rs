@@ -138,6 +138,17 @@ pub struct Playing {
     pub prompt: Prompt,
 }
 
+impl Playing {
+    /// What the button for play and pause does right now, and whether that works.
+    pub fn toggle(&self) -> (Order, bool) {
+        if self.is_playing {
+            (Order::Pause, self.can.pause)
+        } else {
+            (Order::Play, self.can.play)
+        }
+    }
+}
+
 #[derive(
     Archive,
     Serialize,
@@ -246,6 +257,21 @@ pub struct Prompt {
     pub percent: u8,
     /// The first one is the one to press.
     pub buttons: Vec<Button>,
+}
+
+impl Prompt {
+    pub fn new(title: &str, text: &str, buttons: &[(&str, Press)]) -> Prompt {
+        let button = |(text, press): &(&str, Press)| Button {
+            text: text.to_string(),
+            press: *press,
+        };
+        Prompt {
+            title: title.into(),
+            text: text.into(),
+            percent: 0,
+            buttons: buttons.iter().map(button).collect(),
+        }
+    }
 }
 
 #[derive(

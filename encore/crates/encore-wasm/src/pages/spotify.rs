@@ -184,21 +184,13 @@ async fn turn_on() {
 }
 
 fn busy(on: bool) {
-    if let Some(button) = dom::get_el("sp-submit") {
-        dom::set_text(
-            &button,
-            if on {
-                "One moment\u{2026}"
-            } else {
-                "Set up Spotify"
-            },
-        );
-        if on {
-            dom::set_attr(&button, "disabled", "");
-        } else {
-            let _ = button.remove_attribute("disabled");
-        }
-    }
+    let text = if on {
+        "One moment\u{2026}"
+    } else {
+        "Set up Spotify"
+    };
+    dom::set_text_of("sp-submit", text);
+    dom::enable("sp-submit", !on);
 }
 
 fn render_removal(container: &web_sys::Element) {

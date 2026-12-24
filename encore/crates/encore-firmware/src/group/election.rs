@@ -57,31 +57,32 @@ pub fn choose_coordinator<'a>(
     min.to_string()
 }
 
-/// Decide what this node should advertise for Spotify Connect.
-/// Returns `(advertise, zone_name)`.
-///
-/// - Not grouped (disabled, or no peers): advertise under the device's own name.
-/// - Grouped coordinator: advertise under the group name (or device name if unnamed).
-/// - Grouped non-coordinator (follower): do not advertise -- disappear from the picker.
+/// How this speaker shows up in the Spotify apps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Zone {
+    /// Under its own name.
+    #[default]
+    Alone,
+    /// For the whole group, under this name.
+    Group(String),
+    /// Not at all, because another speaker stands for the group.
+    Hidden,
+}
+
+/// Decide what this node should advertise for Spotify Connect. Of a group, only the
+/// coordinator shows up. A group without a name goes by the coordinator's own.
 pub fn decide_spotify_zone(
     enabled: bool,
     has_peers: bool,
     is_coordinator: bool,
     group_name: &str,
-    device_name: &str,
-) -> (bool, String) {
-    let grouped = enabled && has_peers;
-    if !grouped {
-        (true, device_name.to_string())
+) -> Zone {
+    if !enabled || !has_peers || (is_coordinator && group_name.is_empty()) {
+        Zone::Alone
     } else if is_coordinator {
-        let name = if group_name.is_empty() {
-            device_name
-        } else {
-            group_name
-        };
-        (true, name.to_string())
+        Zone::Group(group_name.to_string())
     } else {
-        (false, String::new())
+        Zone::Hidden
     }
 }
 
@@ -722,38 +723,14 @@ mod tests {
     }
 
     #[test]
-    fn zone_standalone_advertises_device_name() {
-        assert_eq!(
-            decide_spotify_zone(false, false, true, "Home", "Kitchen"),
-            (true, "Kitchen".to_string())
-        );
-        assert_eq!(
-            decide_spotify_zone(true, false, true, "Home", "Kitchen"),
-            (true, "Kitchen".to_string())
-        );
-    }
-
-    #[test]
-    fn zone_coordinator_advertises_group_name() {
-        assert_eq!(
-            decide_spotify_zone(true, true, true, "Home", "Kitchen"),
-            (true, "Home".to_string())
-        );
-    }
-
-    #[test]
-    fn zone_coordinator_falls_back_to_device_name_when_group_unnamed() {
-        assert_eq!(
-            decide_spotify_zone(true, true, true, "", "Kitchen"),
-            (true, "Kitchen".to_string())
-        );
-    }
-
-    #[test]
-    fn zone_follower_is_suppressed() {
-        assert_eq!(
-            decide_spotify_zone(true, true, false, "Home", "Kitchen"),
-            (false, String::new())
-        );
+    fn only_the_coordinator_shows_up_for_a_group() {
+        let zone = |enabled, peers, coordinator, name| {
+            decide_spotify_zone(enabled, peers, coordinator, name)
+        };
+        assert_eq!(zone(false, false, true, "Home"), Zone::Alone);
+        assert_eq!(zone(true, false, true, "Home"), Zone::Alone);
+        assert_eq!(zone(true, true, true, "Home"), Zone::Group("Home".into()));
+        assert_eq!(zone(true, true, true, ""), Zone::Alone, "it has no name");
+        assert_eq!(zone(true, true, false, "Home"), Zone::Hidden);
     }
 }

@@ -77,7 +77,6 @@ pub enum Status {
 #[serde(default)]
 pub struct Quality {
     pub tier: String,
-    pub source_bit_depth: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
@@ -229,7 +228,6 @@ pub mod tests {
             panic!("not understood");
         };
         assert_eq!((s.status, s.is_active), (Status::Playing, true));
-        assert_eq!(s.audio_quality.source_bit_depth, Some(24));
         assert_eq!(s.item.decorations.identity.name, "My Song");
         assert_eq!(s.item.decorations.creators.len(), 2);
         assert_eq!(s.position.timestamp_ms, 1_747_654_321_000.0);

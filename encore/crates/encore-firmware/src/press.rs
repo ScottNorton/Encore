@@ -13,6 +13,7 @@
 //!   once it was used, requests are refused until the next restart: a command can still be
 //!   queued long after its own request has ended.
 
+use rand::RngCore;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -26,6 +27,15 @@ const BUTTON_SILENT: Duration = Duration::from_secs(10);
 
 /// Names a request. Only the page that made it knows it.
 pub type Id = String;
+
+/// Nobody can guess it.
+pub fn new_id() -> anyhow::Result<Id> {
+    let mut random = [0u8; 16];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut random)
+        .map_err(|e| anyhow::anyhow!("no random id: {e}"))?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+}
 
 /// Why a request can't start now.
 #[derive(Debug, PartialEq)]

@@ -4,7 +4,7 @@
 //! once somebody presses the button on the speaker. Nothing here returns a password or its
 //! hash, and errors never repeat what was sent.
 
-use crate::press::{Progress, Refusal, WAIT};
+use super::press::{asked, not_understood, refuse, refused, state, Answer, RequestBody, MAX_BODY};
 use crate::ssh::{self, shadow::Password, Change};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::DefaultBodyLimit;
@@ -12,13 +12,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use tracing::warn;
-
-type Answer = (StatusCode, Json<Value>);
-
-/// Far more than any request here needs.
-const MAX_BODY: usize = 4096;
 
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
@@ -34,12 +29,6 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
 #[derive(Deserialize)]
 struct PasswordBody {
     password: String,
-}
-
-/// The id goes in the body, so that it doesn't end up in logs or a browser's history.
-#[derive(Deserialize)]
-struct RequestBody {
-    id: String,
 }
 
 /// Takes a body like the others, so that a web page can't send it without asking first.
@@ -74,10 +63,7 @@ async fn ask(change: Change) -> Answer {
         return refuse(StatusCode::CONFLICT, "Needs a full firmware update");
     }
     match ssh::request(change).await {
-        Ok(Ok(id)) => (
-            StatusCode::ACCEPTED,
-            Json(json!({ "id": id, "seconds": WAIT.as_secs() })),
-        ),
+        Ok(Ok(id)) => asked(id),
         Ok(Err(refusal)) => refused(refusal),
         Err(e) => {
             warn!("SSH: request failed: {e:#}");
@@ -86,42 +72,11 @@ async fn ask(change: Change) -> Answer {
     }
 }
 
-fn refused(refusal: Refusal) -> Answer {
-    let (status, why) = match refusal {
-        Refusal::Busy => (
-            StatusCode::CONFLICT,
-            "Being changed by someone else, don't press the button".to_string(),
-        ),
-        Refusal::TooSoon { seconds } => (
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("Try again in {seconds} seconds"),
-        ),
-        Refusal::NoButton => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Buttons don't respond, restart the speaker".to_string(),
-        ),
-        Refusal::HardwareTools => (
-            StatusCode::CONFLICT,
-            "Debug tools were used, restart the speaker first".to_string(),
-        ),
-    };
-    let busy = refusal == Refusal::Busy;
-    (status, Json(json!({ "error": why, "busy": busy })))
-}
-
 async fn progress(body: Result<Json<RequestBody>, JsonRejection>) -> Answer {
     let Ok(Json(body)) = body else {
         return not_understood();
     };
-    let answer = match ssh::progress(&body.id) {
-        Progress::Waiting { seconds } => json!({ "state": "waiting", "seconds": seconds }),
-        Progress::Working => json!({ "state": "working" }),
-        Progress::Done => json!({ "state": "done" }),
-        Progress::Failed(why) => json!({ "state": "failed", "error": why }),
-        Progress::Expired => json!({ "state": "expired" }),
-        Progress::Cancelled => json!({ "state": "cancelled" }),
-        Progress::Unknown => json!({ "state": "unknown" }),
-    };
+    let answer = state(ssh::progress(&body.id));
     (StatusCode::OK, Json(answer))
 }
 
@@ -131,13 +86,4 @@ async fn cancel(body: Result<Json<RequestBody>, JsonRejection>) -> Answer {
     };
     ssh::cancel(&body.id);
     (StatusCode::OK, Json(json!({ "status": "ok" })))
-}
-
-fn refuse(status: StatusCode, why: &str) -> Answer {
-    (status, Json(json!({ "error": why })))
-}
-
-/// The reason for a rejection could quote the password, so it is left out.
-fn not_understood() -> Answer {
-    refuse(StatusCode::BAD_REQUEST, "Invalid request")
 }

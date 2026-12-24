@@ -1,26 +1,16 @@
 //! SSH access: who can log in, setting a password, removing it.
 //!
-//! The speaker only makes a change after a long press of its Bluetooth button. So these pages
-//! have to tell the owner reliably when to press and when not to. "Press now" is only shown
-//! while the speaker itself keeps confirming that it is waiting for this page's request.
+//! The speaker only makes a change after a long press of its Bluetooth button. See `press.rs`.
 
 use crate::dom;
+use crate::press::{call, confirm_with_button, message_line, say, LIMIT};
 use serde::Deserialize;
 use std::rc::Rc;
-use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::{spawn_local, JsFuture};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 use web_sys::Element;
 
-const UNREACHABLE: &str = "No answer from the speaker";
-/// Stop asking for the press this many seconds before the speaker stops waiting.
-const TOO_LATE: u64 = 5;
-/// How long an answer may take. While the page waits for one, it still shows the last state,
-/// so this has to be short when that state is "press now".
-const PROGRESS_LIMIT: i32 = 2_000;
-const LIMIT: i32 = 10_000;
-/// "Press now" is never shown for longer than this, whatever the speaker says. It waits 60
-/// seconds, counted from later than this.
-const PRESS_LIMIT: f64 = 55_000.0;
+const API: &str = "/api/ssh";
 const DOCS: &str =
     "https://github.com/ScottNorton/Encore/blob/main/docs/troubleshooting.md#ssh-access";
 /// Letters and digits that are hard to mix up. No i, l, o, 0 or 1.
@@ -50,62 +40,11 @@ struct Status {
     can_change: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "lowercase")]
-enum Progress {
-    Waiting { seconds: u64 },
-    Working,
-    Done,
-    Failed { error: String },
-    Expired,
-    Cancelled,
-    Unknown,
-}
-
 // ── Requests ──
-
-async fn call(path: &str, body: Option<serde_json::Value>, limit: i32) -> Result<String, String> {
-    let method = if body.is_some() { "POST" } else { "GET" };
-    let path = format!("/api/ssh{path}");
-    let answer = crate::link::request_within(limit, method, &path, body.map(|b| b.to_string()))
-        .await
-        .map_err(|_| UNREACHABLE.to_string())?;
-    if answer.ok() {
-        return Ok(answer.body);
-    }
-    Err(field(&answer.body, "error").unwrap_or_else(|| format!("Error {}", answer.status)))
-}
-
-fn field(json: &str, name: &str) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_str(json).ok()?;
-    Some(json.get(name)?.as_str()?.to_string())
-}
 
 /// `None` if the speaker doesn't answer, or runs firmware without this.
 async fn status() -> Option<Status> {
-    serde_json::from_str(&call("", None, LIMIT).await.ok()?).ok()
-}
-
-async fn progress(id: &str) -> Option<Progress> {
-    let answer = call(
-        "/progress",
-        Some(serde_json::json!({ "id": id })),
-        PROGRESS_LIMIT,
-    )
-    .await;
-    serde_json::from_str(&answer.ok()?).ok()
-}
-
-async fn sleep(ms: i32) {
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        dom::set_timeout(
-            move || {
-                let _ = resolve.call0(&JsValue::NULL);
-            },
-            ms,
-        );
-    });
-    let _ = JsFuture::from(promise).await;
+    serde_json::from_str(&call(API, "", None, LIMIT).await.ok()?).ok()
 }
 
 /// A password like `k7wm-3xpa-9dtr-hq2e`: 16 random characters, about 79 bits.
@@ -133,91 +72,6 @@ fn easy_char(byte: u8) -> Option<char> {
     let n = EASY_CHARS.len();
     let byte = usize::from(byte);
     (byte < 256 / n * n).then(|| EASY_CHARS[byte % n] as char)
-}
-
-// ── Parts of the page ──
-
-/// A message under the buttons. Read out by screen readers when it changes.
-fn message_line() -> Element {
-    let line = dom::el("div", "text-sm mt-12", None);
-    dom::set_attr(&line, "role", "status");
-    dom::set_attr(&line, "aria-live", "assertive");
-    dom::set_style(&line, "line-height", "1.5");
-    line
-}
-
-fn say(line: &Element, color: &str, text: &str) {
-    // Unchanged text isn't written again, so it isn't read out every second.
-    if line.text_content().as_deref() != Some(text) {
-        dom::set_text(line, text);
-    }
-    dom::set_style(line, "color", color);
-}
-
-fn disable(buttons: &[Element], off: bool) {
-    for button in buttons {
-        if off {
-            dom::set_attr(button, "disabled", "true");
-        } else {
-            let _ = button.remove_attribute("disabled");
-        }
-    }
-}
-
-/// Send a request and guide the owner through the button press. `done` runs if it worked.
-async fn confirm_with_button(
-    path: &str,
-    body: serde_json::Value,
-    line: &Element,
-    buttons: &[Element],
-    done: impl FnOnce(),
-) {
-    disable(buttons, true);
-    say(line, "var(--text)", "\u{2026}");
-    let asked = js_sys::Date::now();
-    let id = match call(path, Some(body), LIMIT).await {
-        Ok(answer) => field(&answer, "id").unwrap_or_default(),
-        Err(why) => {
-            say(line, "var(--red)", &why);
-            disable(buttons, false);
-            return;
-        }
-    };
-    let result = follow(&id, line, asked).await;
-    disable(buttons, false);
-    match result {
-        Ok(()) => done(),
-        Err(why) => say(line, "var(--red)", &why),
-    }
-}
-
-async fn follow(id: &str, line: &Element, asked: f64) -> Result<(), String> {
-    let mut silent = 0;
-    loop {
-        // Whoever leaves the page can't see any more when to press.
-        if !line.is_connected() {
-            let _ = call("/cancel", Some(serde_json::json!({ "id": id })), LIMIT).await;
-            return Err("Cancelled".into());
-        }
-        let progress = progress(id).await;
-        let in_time = || (0.0..PRESS_LIMIT).contains(&(js_sys::Date::now() - asked));
-        silent = if progress.is_some() { 0 } else { silent + 1 };
-        match progress {
-            Some(Progress::Waiting { seconds }) if seconds > TOO_LATE && in_time() => {
-                say(line, "var(--accent)", "Hold the speaker's Bluetooth button");
-            }
-            Some(Progress::Waiting { .. }) => say(line, "var(--red)", "Too late, don't press"),
-            Some(Progress::Working) => say(line, "var(--text)", "Saving\u{2026}"),
-            Some(Progress::Done) => return Ok(()),
-            Some(Progress::Failed { error }) => return Err(error),
-            Some(Progress::Expired) => return Err("Timed out, nothing changed".into()),
-            Some(Progress::Cancelled) => return Err("Cancelled".into()),
-            Some(Progress::Unknown) => return Err("Request lost, don't press".into()),
-            None if silent > 60 => return Err("Connection lost, check again later".into()),
-            None => say(line, "var(--red)", "No connection, don't press"),
-        }
-        sleep(1000).await;
-    }
 }
 
 /// The field for a new password with its buttons. `done` runs once it is set.
@@ -265,7 +119,7 @@ fn password_form(container: &Element, host_key: HostKey, done: impl Fn() + 'stat
             (input.clone(), line.clone(), buttons.clone(), done.clone());
         spawn_local(async move {
             let body = serde_json::json!({ "password": input.value() });
-            confirm_with_button("/password", body, &line, &buttons, || {
+            confirm_with_button(API, "/password", body, &line, &buttons, |_| {
                 let text = match host_key {
                     HostKey::Own => "Saved",
                     // The new host key only counts from then on.
@@ -289,10 +143,17 @@ fn remove_button(container: &Element, done: impl Fn() + 'static) {
     dom::on_click(&button, move || {
         let (line, buttons, done) = (line.clone(), buttons.clone(), done.clone());
         spawn_local(async move {
-            confirm_with_button("/close", serde_json::json!({}), &line, &buttons, || {
-                say(&line, "var(--green)", "Closed");
-                done();
-            })
+            confirm_with_button(
+                API,
+                "/close",
+                serde_json::json!({}),
+                &line,
+                &buttons,
+                |_| {
+                    say(&line, "var(--green)", "Closed");
+                    done();
+                },
+            )
             .await;
         });
     });
@@ -472,12 +333,6 @@ mod tests {
 
     #[test]
     fn reads_what_the_speaker_answers() {
-        let is = |json: &str| serde_json::from_str::<Progress>(json).unwrap();
-        assert!(matches!(
-            is(r#"{"state":"waiting","seconds":59}"#),
-            Progress::Waiting { seconds: 59 }
-        ));
-        assert!(matches!(is(r#"{"state":"done"}"#), Progress::Done));
         let status = r#"{"access":"shared","host_key":"next","waiting":false,"can_change":true}"#;
         let status: Status = serde_json::from_str(status).unwrap();
         assert!(status.access == Some(Access::Shared) && status.host_key == HostKey::Next);

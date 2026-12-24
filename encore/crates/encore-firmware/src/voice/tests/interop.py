@@ -22,13 +22,21 @@ from wyoming.wake import Detect, Detection
 
 
 async def expect(client, kind):
-    """The next event of this kind. Only sound may come before it."""
+    """The next event of this kind. Only sound and answers to pings may come before it."""
     while True:
         event = await asyncio.wait_for(client.read_event(), 10)
         assert event is not None, f"hung up instead of {kind.__name__}"
         if kind.is_type(event.type):
             return kind.from_event(event)
-        assert AudioChunk.is_type(event.type) or AudioStop.is_type(event.type), event.type
+        others = (AudioChunk, AudioStop, Pong)
+        assert any(other.is_type(event.type) for other in others), event.type
+
+
+async def ping(client):
+    """Home Assistant does this all the time. If it stops, the speaker takes it for gone."""
+    while True:
+        await client.write_event(Ping(text="still there?").event())
+        await asyncio.sleep(0.2)
 
 
 async def run(client, stage):
@@ -75,6 +83,7 @@ async def main(port):
         await hear(client)
         await client.write_event(Ping(text="there?").event())
         assert (await expect(client, Pong)).text == "there?"
+        pings = asyncio.create_task(ping(client))
 
         # A question and its answer.
         await client.write_event(Detection(name="okay_nabu", timestamp=1).event())
@@ -105,6 +114,7 @@ async def main(port):
         await run(client, PipelineStage.WAKE)
         await client.write_event(Detect().event())
         await hear(client)
+        pings.cancel()
     print("done", flush=True)
 
 

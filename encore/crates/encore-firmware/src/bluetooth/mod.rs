@@ -195,6 +195,8 @@ pub struct BluetoothSubsystem {
     group_tx: Option<mpsc::Sender<crate::group::GroupCmd>>,
     /// Who may pair and connect.
     door: SharedDoor,
+    /// What went wrong when somebody last paired or forgot a phone, in words for the page.
+    problem: String,
     /// Those that are connected, but haven't proven yet who they are, or aren't paired. Anyone can
     /// use the address of a paired phone.
     #[cfg(target_os = "linux")]
@@ -281,6 +283,7 @@ impl BluetoothSubsystem {
             led_tx: None,
             group_tx: None,
             door: SharedDoor::default(),
+            problem: String::new(),
             #[cfg(target_os = "linux")]
             arriving: Vec::new(),
             #[cfg(target_os = "linux")]
@@ -403,6 +406,8 @@ impl BluetoothSubsystem {
             latency_ms,
             is_open: self.door.lock().is_open(Instant::now()),
             waits_for: self.waits_for_s(),
+            pairs_elsewhere: !self.mesh_discoverable_allowed,
+            problem: self.problem.clone(),
         };
         let msg = encore_common::protocol::ServerMsg::BluetoothStatus(status);
         if let Ok(json) = serde_json::to_string(&msg) {
@@ -791,9 +796,19 @@ impl Subsystem for BluetoothSubsystem {
                                 self.apply_bt_name(&mgmt).await;
                             }
                             encore_common::protocol::BtAction::Forget { addr } => {
-                                if let Some(bdaddr) = l2cap::string_to_bdaddr(&addr) {
-                                    mgmt.remove_link_key(&bdaddr);
+                                let forgotten = match l2cap::string_to_bdaddr(&addr) {
+                                    Some(bdaddr) => mgmt.remove_link_key(&bdaddr),
+                                    None => Ok(()),
+                                };
+                                if let Err(e) = forgotten {
+                                    warn!("Bluetooth: can't forget {addr}: {e:#}");
+                                    self.problem = "The phone couldn't be forgotten, because the \
+                                        speaker can't save that. It may be out of space."
+                                        .into();
+                                    self.report();
+                                    continue;
                                 }
+                                self.problem.clear();
                                 // Drop the persisted friendly name too, so a
                                 // forgotten device doesn't leave a stale entry.
                                 if self.paired_names.remove(&addr).is_some() {
@@ -1071,6 +1086,13 @@ impl BluetoothSubsystem {
         }
     }
 
+    /// Turns a device away that has just made a key.
+    async fn refuse(&mut self, mgmt: &mgmt::MgmtSocket, addr: Address) {
+        self.door.lock().refuse(addr, Instant::now());
+        self.expect_to_leave(addr);
+        mgmt.refuse_key(&addr).await;
+    }
+
     /// Returns whether this speaker takes new phones at all.
     async fn wait_for_phone(&mut self, mgmt: &mgmt::MgmtSocket) -> bool {
         // Only one phone can be connected, so the current one makes room.
@@ -1082,6 +1104,7 @@ impl BluetoothSubsystem {
             return false;
         }
         info!("Bluetooth: waiting for a new phone");
+        self.problem.clear();
         self.auto_reconnect_retries = 0;
         if let Some(phone) = connected {
             self.send_away(mgmt, phone);
@@ -1186,12 +1209,19 @@ impl BluetoothSubsystem {
                 let takes = |d: &Door| d.takes_key(&addr, will_be_kept, Instant::now());
                 if !takes(&self.door.lock()) {
                     debug!("Bluetooth: {} may not pair", l2cap::bdaddr_to_string(&addr));
-                    self.door.lock().refuse(addr, Instant::now());
-                    self.expect_to_leave(addr);
-                    mgmt.refuse_key(&addr).await;
+                    self.refuse(mgmt, addr).await;
                     return;
                 }
-                mgmt.handle_new_link_key(&event);
+                if let Err(e) = mgmt.store_key(&event).await {
+                    warn!("Bluetooth: the new phone can't be saved: {e:#}");
+                    self.problem = "The phone couldn't be paired, because the speaker can't save \
+                        that. It may be out of space."
+                        .into();
+                    self.refuse(mgmt, addr).await;
+                    self.report();
+                    return;
+                }
+                self.problem.clear();
                 self.refresh_paired(mgmt);
                 self.phone_is_here(mgmt, addr).await;
             }

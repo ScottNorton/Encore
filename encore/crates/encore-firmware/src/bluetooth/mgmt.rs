@@ -100,7 +100,8 @@ pub struct MgmtSocket {
     goodbye: OwnedFd,
     /// In-memory link keys, loaded from file at startup.
     link_keys: Vec<LinkKey>,
-    /// Nobody has ever paired: there is no file with keys, or a good one without any.
+    /// Nobody has ever paired: there is no file with keys. An empty one means that the last device
+    /// was forgotten.
     is_new: bool,
 }
 
@@ -130,8 +131,8 @@ impl MgmtSocket {
         if let Err(e) = &stored {
             warn!("Bluetooth mgmt: the list of paired devices can't be read: {e:#}");
         }
-        let is_new = stored.as_ref().is_ok_and(Vec::is_empty);
-        let mut link_keys = stored.unwrap_or_default();
+        let is_new = stored.as_ref().is_ok_and(Option::is_none);
+        let mut link_keys = stored.ok().flatten().unwrap_or_default();
         link_keys.drain(..link_keys.len().saturating_sub(MOST_KEYS));
         info!(
             "Bluetooth mgmt: loaded {} stored link keys",
@@ -383,14 +384,18 @@ impl MgmtSocket {
     /// Asks the kernel to end a connection. It may be busy with another one, so ask again until
     /// there is a [`MgmtEvent::DeviceDisconnected`].
     pub fn disconnect(&self, addr: &[u8; 6]) {
+        let mut params = [0u8; 7]; // the last one is the type, BR/EDR
+        params[..6].copy_from_slice(addr);
+        self.say_goodbye(MGMT_OP_DISCONNECT, &params);
+    }
+
+    fn say_goodbye(&self, opcode: u16, params: &[u8]) {
         let fd = self.goodbye.as_raw_fd();
         // The answers and events that come here are of no use, but must not pile up.
         let mut buf = [0u8; 1024];
         while l2cap::raw_read(fd, &mut buf).is_ok_and(|n| n > 0) {}
-        let mut params = [0u8; 7]; // the last one is the type, BR/EDR
-        params[..6].copy_from_slice(addr);
-        if let Err(e) = l2cap::raw_write(fd, &message(MGMT_OP_DISCONNECT, 0, &params)) {
-            warn!("Bluetooth mgmt: DISCONNECT failed: {}", e);
+        if let Err(e) = l2cap::raw_write(fd, &message(opcode, 0, params)) {
+            warn!("Bluetooth mgmt: 0x{opcode:04x} failed: {e}");
         }
     }
 
@@ -411,54 +416,48 @@ impl MgmtSocket {
         params
     }
 
-    /// Handle a NEW_LINK_KEY event: store the key and persist to file.
-    pub fn handle_new_link_key(&mut self, event: &MgmtEvent) {
-        if let MgmtEvent::NewLinkKey {
-            store_hint,
+    /// Stores the key of a [`MgmtEvent::NewLinkKey`]. If that fails, it doesn't count either: after a
+    /// restart, nobody would know of it.
+    pub async fn store_key(&mut self, event: &MgmtEvent) -> Result<()> {
+        let MgmtEvent::NewLinkKey {
             addr,
             addr_type,
             key_type,
             key_val,
             pin_len,
+            ..
         } = event
-        {
-            if *store_hint == 0 {
-                return;
+        else {
+            return Ok(());
+        };
+        let mut keys = self.link_keys.clone();
+        let is_same = |k: &LinkKey| k.addr == *addr && k.addr_type == *addr_type;
+        if let Some(k) = keys.iter_mut().find(|k| is_same(k)) {
+            k.key_type = *key_type;
+            k.key_val = *key_val;
+            k.pin_len = *pin_len;
+        } else {
+            if keys.len() >= MOST_KEYS {
+                keys.remove(0); // the oldest
             }
-
-            self.is_new = false;
-            // Replace existing key for this address or add new
-            let existing = self
-                .link_keys
-                .iter_mut()
-                .find(|k| k.addr == *addr && k.addr_type == *addr_type);
-
-            if let Some(k) = existing {
-                k.key_type = *key_type;
-                k.key_val = *key_val;
-                k.pin_len = *pin_len;
-            } else {
-                if self.link_keys.len() >= MOST_KEYS {
-                    self.link_keys.remove(0); // the oldest
-                }
-                self.link_keys.push(LinkKey {
-                    addr: *addr,
-                    addr_type: *addr_type,
-                    key_type: *key_type,
-                    key_val: *key_val,
-                    pin_len: *pin_len,
-                });
-            }
-
-            if let Err(e) = save_link_keys_to_file(&self.link_keys) {
-                warn!("mgmt: failed to save link keys: {}", e);
-            } else {
-                info!(
-                    "mgmt: stored link key for {}",
-                    l2cap::bdaddr_to_string(addr)
-                );
-            }
+            keys.push(LinkKey {
+                addr: *addr,
+                addr_type: *addr_type,
+                key_type: *key_type,
+                key_val: *key_val,
+                pin_len: *pin_len,
+            });
         }
+        save_link_keys_to_file(&keys)?;
+        self.link_keys = keys;
+        self.is_new = false;
+        info!(
+            "mgmt: stored link key for {}",
+            l2cap::bdaddr_to_string(addr)
+        );
+        // The kernel may have got the list without it since it made this key.
+        self.restore_keys().await;
+        Ok(())
     }
 
     /// Whether nobody has ever paired with this speaker.
@@ -471,13 +470,13 @@ impl MgmtSocket {
         self.link_keys.iter().map(|k| k.addr).collect()
     }
 
-    /// Remove a stored link key for the given address. Without any, the speaker is as good as new.
-    pub fn remove_link_key(&mut self, addr: &[u8; 6]) {
-        self.link_keys.retain(|k| k.addr != *addr);
-        self.is_new = self.link_keys.is_empty();
-        if let Err(e) = save_link_keys_to_file(&self.link_keys) {
-            warn!("mgmt: failed to save link keys after removal: {}", e);
-        }
+    /// Forgets a device. If that can't be saved, it stays paired, or it would be back after a restart.
+    pub fn remove_link_key(&mut self, addr: &[u8; 6]) -> Result<()> {
+        let mut keys = self.link_keys.clone();
+        keys.retain(|k| k.addr != *addr);
+        save_link_keys_to_file(&keys)?;
+        self.link_keys = keys;
+        Ok(())
     }
 
     /// Answers a USER_CONFIRM_REQUEST. There is no number to compare (Just Works pairing), so it is
@@ -574,7 +573,6 @@ impl MgmtSocket {
                     if let Err(e) = self.send_cmd(MGMT_OP_UNPAIR_DEVICE, 0, &params).await {
                         warn!("Bluetooth mgmt: UNPAIR_DEVICE failed: {}", e);
                     }
-                    self.remove_link_key_by_ref(&bdaddr);
                 }
             }
             BtAction::SetName { .. } => {
@@ -602,12 +600,13 @@ impl MgmtSocket {
             }
         }
     }
+}
 
-    // Interior-mutable version for use in async contexts where we don't have &mut self
-    fn remove_link_key_by_ref(&self, _addr: &[u8; 6]) {
-        // Link key removal happens via handle_new_link_key / remove_link_key
-        // which require &mut self. For the fire-and-forget action handler,
-        // the main loop should call remove_link_key() after the command completes.
+/// Without this, nobody watches the door any more, even if there was a crash.
+impl Drop for MgmtSocket {
+    fn drop(&mut self) {
+        self.say_goodbye(MGMT_OP_SET_PAIRABLE, &[0x00]);
+        self.say_goodbye(MGMT_OP_SET_DISCOVERABLE, &[0x00, 0x00, 0x00]);
     }
 }
 
@@ -755,10 +754,10 @@ fn parse_eir_name(eir: &[u8]) -> Option<String> {
 // ── Link key file I/O ──
 
 /// Fails if the file can't be trusted. Only a speaker without one is new.
-fn load_link_keys_from_file() -> Result<Vec<LinkKey>> {
+fn load_link_keys_from_file() -> Result<Option<Vec<LinkKey>>> {
     match std::fs::read(BT_KEYS_PATH) {
-        Ok(data) => parse_link_keys(&data),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(data) => parse_link_keys(&data).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -815,8 +814,13 @@ fn save_link_keys_to_file(keys: &[LinkKey]) -> Result<()> {
     // Atomic write: a reboot/crash mid-write must not truncate bt_keys (that
     // would "load 0" next boot and the next pairing would clobber every key).
     let tmp = format!("{}.tmp", BT_KEYS_PATH);
-    std::fs::write(&tmp, &data)?;
-    std::fs::rename(&tmp, BT_KEYS_PATH)?;
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, &data)?;
+        file.sync_all()?; // some file systems only say here that they are full
+        std::fs::rename(&tmp, BT_KEYS_PATH)
+    };
+    write().inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
     Ok(())
 }
 

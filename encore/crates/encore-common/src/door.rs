@@ -38,7 +38,8 @@ pub enum Verdict {
 #[derive(Debug)]
 pub struct Door {
     paired: Vec<Address>,
-    /// Nobody has ever paired. That is not the same as an empty list: the file may be damaged.
+    /// Nobody has ever paired. That is not the same as an empty list: somebody may have
+    /// forgotten the last one, or the file may be damaged.
     is_new: bool,
     /// Another speaker of the group takes the phones.
     elsewhere: bool,
@@ -219,7 +220,10 @@ mod tests {
         let now = Instant::now();
         assert!(!door.is_open(now), "nobody has looked yet who is paired");
         door.set_paired(vec![], false);
-        assert!(!door.is_open(now), "the list is lost, which proves nothing");
+        assert!(
+            !door.is_open(now),
+            "all were forgotten, or the list is lost"
+        );
         door.set_paired(vec![], true);
         assert!(door.is_open(now) && door.waits_for(now).is_none());
         assert_eq!(door.judge(&NEW, now), MayPair);

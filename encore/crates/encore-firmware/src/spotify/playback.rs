@@ -103,6 +103,8 @@ impl Playback {
             }
             Event::PlaybackChanged { status } => {
                 effect.changed = self.status != status;
+                // What can be done now is different, too, and only the whole picture says so.
+                effect.ask = effect.changed;
                 self.status = status;
             }
             Event::OptionsChanged { options } => {
@@ -356,9 +358,8 @@ mod tests {
     fn small_events_update_the_picture() {
         let mut p = playing();
         let changed = |e: Effect| e.changed;
-        assert!(changed(p.apply(event(
-            r#"{"type":"playback_changed","status":"paused"}"#
-        ))));
+        let paused = p.apply(event(r#"{"type":"playback_changed","status":"paused"}"#));
+        assert!(paused.changed && paused.ask, "now it can play again");
         assert!(!p.is_playing());
         assert!(!changed(p.apply(event(
             r#"{"type":"playback_changed","status":"paused"}"#

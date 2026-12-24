@@ -14,5 +14,11 @@
 # export ENCORE_DEVICE_IP=192.168.1.42
 # export ENCORE_DEVICE_IP=encore.local
 
-# Override the root SSH password if you changed it from the default.
-# export ENCORE_SSH_PASS=your_password
+# The root password you set for this speaker in the dashboard, under
+# Settings > System > About. Single quotes keep special characters as they are.
+# export ENCORE_SSH_PASS='your password'
+
+# Over the USB cable, SSH always answers with the default password, also when Encore is off:
+# export ENCORE_DEVICE_IP=10.55.55.1
+# export ENCORE_SSH_PORT=2222
+# export ENCORE_SSH_PASS=ridiculous

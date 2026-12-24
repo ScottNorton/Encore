@@ -95,3 +95,8 @@ mkdir -p "$REPO_DIR/build"
 cp "$BINARY" "$REPO_DIR/build/encore"
 chmod 755 "$REPO_DIR/build/encore"
 echo "=== Installed to build/encore ==="
+
+# SSH over the USB cable, a small program that works without Encore (src/bin/usb_ssh.rs)
+cp "$ENCORE_DIR/target/$TARGET/release/usb_ssh" "$REPO_DIR/build/usb_ssh"
+chmod 755 "$REPO_DIR/build/usb_ssh"
+echo "=== Installed to build/usb_ssh ==="

@@ -88,7 +88,9 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: encore-binary
-          path: build/encore
+          path: |
+            build/encore
+            build/usb_ssh
 
   firmware:
     name: Build firmware image

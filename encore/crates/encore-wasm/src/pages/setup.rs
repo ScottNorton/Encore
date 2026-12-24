@@ -1,4 +1,4 @@
-//! Setup wizard — first-boot flow (WiFi + device name).
+//! Setup wizard — first-boot flow (WiFi, device name, certificate, SSH).
 
 use crate::dom;
 use encore_common::protocol::{ClientMsg, NetworkState, WifiCredentials};
@@ -13,7 +13,8 @@ pub fn render(container: &web_sys::Element) {
         1 => render_wifi(container),
         2 => render_name(container),
         3 => render_trust_cert(container),
-        4 => render_success(container),
+        4 => render_ssh(container),
+        5 => render_success(container),
         _ => render_welcome(container),
     }
 }
@@ -387,6 +388,34 @@ fn render_trust_cert(container: &web_sys::Element) {
     dom::append(&btn_row, &done_btn);
 
     dom::append(&card, &btn_row);
+    dom::append(container, &card);
+}
+
+fn render_ssh(container: &web_sys::Element) {
+    let card = dom::create_div();
+    dom::set_class(&card, "card");
+    dom::set_style(&card, "padding", "24px");
+    let heading = dom::el("div", "card-title", Some("Step 4: SSH (Optional)"));
+    dom::append(&card, &heading);
+    let desc = dom::el(
+        "div",
+        "text-muted",
+        Some("For repairs and experiments. Closed until you set a password."),
+    );
+    dom::set_style(&desc, "margin-bottom", "16px");
+    dom::append(&card, &desc);
+
+    crate::ssh::setup_form(&card);
+
+    let next = dom::el("button", "btn mt-16", Some("Continue"));
+    dom::on_click(&next, || {
+        crate::state::with_mut(|s| s.setup_step = 5);
+        if let Some(content) = dom::get_el("content") {
+            dom::clear(&content);
+            render(&content);
+        }
+    });
+    dom::append(&card, &next);
     dom::append(container, &card);
 }
 

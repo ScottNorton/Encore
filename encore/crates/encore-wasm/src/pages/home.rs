@@ -6,6 +6,8 @@ use crate::graphics::tuner;
 use encore_common::protocol::{ClientMsg, LedAnimation};
 
 pub fn render(container: &web_sys::Element) {
+    crate::ssh::warning(container);
+
     // One centered column, whose width the stylesheet limits.
     let stage = dom::el("div", "stage", None);
     dom::append(container, &stage);

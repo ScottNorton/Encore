@@ -320,14 +320,14 @@ Encore adds a USB network gadget the stock firmware does not configure for end u
 |----------|-------|
 | Speaker USB address | `10.55.55.1` (runs a small DHCP server on the link, pool `10.55.55.10-50`) |
 | Gateway / DNS advertised | None (deliberate, so plugging in never disturbs the computer's existing internet, e.g. a phone tether) |
-| Services over USB | Web dashboard at `http://10.55.55.1/` (plain HTTP, no certificate prompt on this link), SSH at `root@10.55.55.1`, the same HTTP/WebSocket API the desktop/mobile apps use |
+| Services over USB | Web dashboard at `http://10.55.55.1/` (plain HTTP, no certificate prompt on this link), SSH at `root@10.55.55.1` (port 2222, password `ridiculous`), the same HTTP/WebSocket API the desktop/mobile apps use |
 | Controller | Marvell `mv_udc` USB device controller |
 | Kernel modules | Patched `g_ether`/RNDIS, built with the period Linaro 4.9.4 cross-compiler (a modern gcc builds modules that load but then fault the 3.8.13 kernel) |
 | Module location | Baked into the rootfs at `/usr/lib/usbgadget/` |
 | Bring-up | `rootfs/sbin/usb_gadget.sh`, self-healed by `usb_gadget_monitor.sh` |
 | Kernel patches | Tracked as diffs in `scripts/device/usb-gadget-patches/`, rebuilt with `scripts/device/build_usb_gadget_modules.sh` |
 
-**SSH note**: the speaker runs Dropbear (an older SSH server). Add `-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa`. User `root`, password `ridiculous` (same on every device; change with `passwd` on an untrusted network).
+**SSH note**: the speaker runs Dropbear (an older SSH server). Add `-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa`. User `root`, with the password set in the dashboard (see [SSH access](troubleshooting.md#ssh-access)).
 
 **Known limitation (open)**: the `mv_udc` controller stalls multi-packet bulk transfers, so the gadget MTU is fixed at 400 bytes. This keeps every frame a single USB packet, so the stall never triggers. It caps throughput (measured around 7 MB/s, which is fine for the dashboard, SSH, and OTA uploads) but keeps the link reliable. Raising the MTU brings the stall back. A controller-level fix is future work; the 400-byte MTU is the workaround that ships.
 

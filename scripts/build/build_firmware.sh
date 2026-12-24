@@ -169,6 +169,20 @@ apply_overlay() {
     # USB RNDIS gadget scripts (modules ship in usr/lib/usbgadget/)
     chmod 755 "$HYBRID/sbin/usb_gadget.sh" "$HYBRID/sbin/usb_gadget_monitor.sh" 2>/dev/null || true
 
+    # Applies this speaker's own SSH password and host key at boot
+    chmod 755 "$HYBRID/sbin/ssh_access.sh"
+
+    # SSH over the USB cable. Without it there is no way back in when Encore doesn't start on a
+    # speaker without a password, so an image must not be built without it.
+    if [ ! -f "$BUILD_DIR/usb_ssh" ]; then
+        echo "ERROR: No usb_ssh found at $BUILD_DIR/usb_ssh — run 'make encore' first" >&2
+        exit 1
+    fi
+    MAGIC=$(od -An -tx1 -N4 "$BUILD_DIR/usb_ssh" | tr -d ' \n')
+    [ "$MAGIC" != "7f454c46" ] && echo "ERROR: build/usb_ssh is not an ELF binary" >&2 && exit 1
+    cp "$BUILD_DIR/usb_ssh" "$HYBRID/usr/bin/usb_ssh"
+    chmod 755 "$HYBRID/usr/bin/usb_ssh"
+
     # Install Encore binary from build output
     if [ -f "$ENCORE_BIN" ]; then
         # Cheap ELF magic check: first 4 bytes must be 7f 45 4c 46
@@ -210,10 +224,13 @@ apply_overlay() {
 # =================================================================
 set_root_password() {
     echo ''
-    echo '=== Setting root password ==='
+    # The password every speaker used to share ("ridiculous"). It only still works on speakers
+    # that ran Encore before each had its own: ssh_access.sh replaces it at boot on all others.
+    # The Encore binary knows this hash too (encore-firmware/src/ssh/shadow.rs).
+    echo '=== Setting the shared root password ==='
     if grep -q '^root:\*:' "$HYBRID/etc/shadow" 2>/dev/null; then
         sed -i 's|^root:\*:|root:$6$E0tZksKNC.U7Fond$b46C4HIgD3NTVgGJT4pSBeWkk8twlsyWf538.sYTNcZeK8lzWIJpI2nGZc/HA2gZdaJsw0HRp0Mv0El5.a4nn.:|' "$HYBRID/etc/shadow"
-        echo '  Root password set (ridiculous)'
+        echo '  Shared root password set'
     else
         echo '  Password already set'
     fi

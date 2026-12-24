@@ -701,6 +701,14 @@ pub async fn factory_reset_handler(
     for file in crate::bluetooth::FILES {
         let _ = std::fs::remove_file(file);
     }
+    // The old shared SSH password must not survive the reset. If it would, don't restart as if
+    // all was well. Trying again does the rest.
+    let closed = tokio::task::spawn_blocking(crate::ssh::on_factory_reset).await;
+    if !matches!(closed, Ok(Ok(()))) {
+        warn!("Factory reset: could not close SSH: {closed:?}");
+        let why = json!({ "error": "Could not close SSH, try again" });
+        return IntoResponse::into_response((StatusCode::INTERNAL_SERVER_ERROR, Json(why)));
+    }
     let _ = Command::new("sync").output();
 
     tokio::spawn(async {
@@ -708,7 +716,9 @@ pub async fn factory_reset_handler(
         let _ = std::process::Command::new("reboot").output();
     });
 
-    axum::Json(serde_json::json!({ "status": "resetting", "delay_secs": 3 }))
+    IntoResponse::into_response(axum::Json(
+        serde_json::json!({ "status": "resetting", "delay_secs": 3 }),
+    ))
 }
 
 // ── Services ──

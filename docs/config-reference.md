@@ -6,7 +6,7 @@ file persists across reboots and firmware updates.
 You can edit the config in three ways:
 
 1. **Web dashboard** -- most settings are editable from the Settings panel
-2. **SSH** -- `vi /lsync/encore/config.toml` (password: `ridiculous`)
+2. **SSH** -- `vi /lsync/encore/config.toml` (see [SSH access](troubleshooting.md#ssh-access))
 3. **OTA** -- some settings can be changed via the REST API
 
 The file uses [TOML](https://toml.io/) syntax. Every field has a built-in default, so

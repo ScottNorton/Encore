@@ -21,7 +21,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DEVICE_IP="${1:-$ENCORE_DEVICE_IP}"
 TEST_NUM="${2:-safe}"
 SSH_OPTS="$ENCORE_SSH_OPTS -o ConnectTimeout=5"
-SSH="sshpass -p $ENCORE_SSH_PASS ssh $SSH_OPTS root@$DEVICE_IP"
+SSH="sshpass -e ssh $SSH_OPTS root@$DEVICE_IP"
 
 PASS=0
 FAIL=0

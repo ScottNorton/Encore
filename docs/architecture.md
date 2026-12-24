@@ -21,9 +21,11 @@ Power on
     → /etc/init.d/S02bootlog    — persistent boot logging
     → /sbin/mount_partition.sh  — OUR MAIN ENTRY POINT
       → mount /factory_setting and /lsync (persistent storage)
+      → ssh_access.sh             (this speaker's own SSH password and host key)
       → wpa_supplicant_setup.sh (stock WiFi init)
       → auto_wifi_firewall.sh &   (backgrounded — connect WiFi + activate firewall)
       → usb_gadget.sh &           (backgrounded — USB RNDIS gadget: usb0 at 10.55.55.1)
+      → usb_ssh &                 (backgrounded — SSH over the USB cable, port 2222)
       → encore_supervisor.sh      (foreground — watchdog + crash monitor + Encore launch)
 ```
 
@@ -69,7 +71,7 @@ The Marvell 88W8887 wireless module (inside a Libre Wireless LS9AD combo module)
 
 Alongside WiFi and the AP, the device brings up a USB RNDIS network gadget at boot. `mount_partition.sh` backgrounds `rootfs/sbin/usb_gadget.sh`, which creates the `usb0` interface at 10.55.55.1 and runs a small DHCP server on that link (pool 10.55.55.10-50). Plugging a USB cable from the speaker's USB Mini-B port into a computer makes the speaker appear as a USB network adapter; on Windows it binds the built-in RNDIS driver automatically. The gadget advertises no gateway and no DNS, so plugging in does not disturb the computer's existing internet connection.
 
-Because it does not depend on the WiFi radio and comes up automatically, the gadget gives WiFi-independent access to SSH (`root@10.55.55.1`) and the dashboard (`http://10.55.55.1/`), and doubles as a recovery channel when WiFi or the AP is unavailable. `usb_gadget.sh` spawns `usb_gadget_monitor.sh`, which restarts the gadget if the link drops.
+Because it does not depend on the WiFi radio and comes up automatically, the gadget gives WiFi-independent access to SSH (`root@10.55.55.1`, port 2222) and the dashboard (`http://10.55.55.1/`), and doubles as a recovery channel when WiFi or the AP is unavailable. `usb_gadget.sh` spawns `usb_gadget_monitor.sh`, which restarts the gadget if the link drops.
 
 This relies on patched `g_ether`/RNDIS kernel modules (baked into the rootfs at `/usr/lib/usbgadget/`). The Marvell `mv_udc` controller stalls multi-packet bulk transfers, so the gadget MTU is fixed at 400 bytes to keep every frame in a single USB packet. This caps throughput (measured around 7 MB/s, enough for the dashboard, SSH, and OTA uploads) but keeps the link reliable.
 
@@ -137,6 +139,10 @@ for networks with an unusual name.
 | `/api/config` | GET | Read config file (passwords and VPN keys are redacted) |
 | `/api/config` | POST | Save config file (absent or blank secrets keep their stored value) |
 | `/api/logs` | GET | Log history as JSON array |
+| `/api/ssh` | GET | Who can log in over SSH, and whether a change is waiting for the button |
+| `/api/ssh/password` | POST | Ask to set the root password (made after a long press of the Bluetooth button) |
+| `/api/ssh/close` | POST | Ask to remove the password and close SSH (same button press) |
+| `/api/ssh/progress`, `/api/ssh/cancel` | POST | Follow or cancel a request, by the id it returned |
 | `/api/crashes` | GET | All crash reports |
 | `/api/crashes/{subsystem}` | GET | Last crash for a subsystem |
 | `/api/wifi/scan` | GET | Trigger WiFi scan |
@@ -153,6 +159,21 @@ for networks with an unusual name.
 | `/ws` | GET | WebSocket upgrade for real-time telemetry |
 
 Debug endpoints are available under `/api/debug/` — see [troubleshooting.md](troubleshooting.md).
+
+### SSH access
+
+The rootfs is read-only and the same on every speaker, so a speaker's own SSH password hash and host key live in `/lsync/encore/ssh/` (root only). `ssh_access.sh` mounts them over `/etc/shadow` and `/etc/rsa_host_key` at boot, before init starts Dropbear. Dropbear reads the shadow file at every login, so a change from the dashboard counts immediately; the host key counts from the next restart.
+
+| `/lsync/encore/ssh/root.hash` | Who can log in |
+|---|---|
+| a SHA-512 crypt hash | whoever knows this speaker's password |
+| `closed` | nobody (new speakers, and after removing the password) |
+| damaged | nobody |
+| missing, on a speaker that already ran Encore | whoever knows the old shared password |
+
+Over the USB cable, `usb_ssh` (`encore-firmware/src/bin/usb_ssh.rs`) answers on port 2222, always with the default password and without needing Encore. Its socket is bound to the `usb0` device, because Linux would also answer for 10.55.55.1 when a packet comes in over WiFi. It starts Dropbear for each connection in a mount namespace with its own `/etc/shadow`, so port 22 isn't affected. The shell itself runs in the normal namespace again.
+
+The API has no login, so a request alone changes nothing. It waits up to 60 seconds for a long press of the Bluetooth button, which only the loop in `led.rs` reports, straight from the button controller. One request can wait at a time, others are refused, and there is a 10-second pause after each. While one waits, the `/api/debug/` tools are off, because they can talk to that controller, and once they have changed something, requests are refused until the next restart.
 
 ## WebSocket Protocol
 

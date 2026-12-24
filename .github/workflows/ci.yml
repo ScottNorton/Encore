@@ -51,6 +51,9 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('encore/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-test-
 
+      - name: Run the SSH password test that needs root
+        run: make test-ssh
+
       - name: Run tests
         run: make test
 
@@ -205,7 +208,9 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: encore-arm
-          path: build/encore
+          path: |
+            build/encore
+            build/usb_ssh
 
   firmware:
     name: Build firmware image
@@ -257,6 +262,12 @@ jobs:
           echo "rootfs.squashfs size: $(wc -c < build/firmware/rootfs.squashfs) bytes"
           # Intentionally no upload-artifact step: the combined firmware
           # contains Harman's rootfs and must not be redistributed.
+
+      - name: Log in to the image over SSH
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user qemu-user-binfmt sshpass squashfs-tools
+          sudo bash scripts/test/ssh_in_image.sh build/firmware/rootfs.squashfs
 
   verify:
     name: Verify

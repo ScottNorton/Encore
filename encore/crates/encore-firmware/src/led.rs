@@ -184,7 +184,7 @@ impl BinPlayer {
 
     /// Hands the next few frames to the MCU, which plays them by itself. Call it in every frame: it
     /// only acts every 8 of them (264 ms, stock takes ~280 ms).
-    fn play(&mut self, mcu: &mut Mcu, frame_num: u32) -> Result<Played> {
+    fn play(&mut self, mcu: &mut Mcu, frame_num: u32, light: Light) -> Result<Played> {
         if !frame_num.is_multiple_of(8) {
             return Ok(Played::Nothing);
         }
@@ -197,7 +197,9 @@ impl BinPlayer {
             return Ok(Played::Nothing);
         }
         let end = self.frames.len().min(self.position + 10);
-        mcu.set_led_frames(&self.frames[self.position..end], self.is_first_batch)?;
+        let mut next = self.frames[self.position..end].to_vec();
+        next.iter_mut().for_each(|frame| keep_light(frame, light));
+        mcu.set_led_frames(&next, self.is_first_batch)?;
         self.is_first_batch = false;
         self.position = end;
         Ok(Played::Some)
@@ -229,33 +231,25 @@ impl VoiceLayer {
         let frame_num = self.frame_num;
         self.frame_num = frame_num.wrapping_add(1);
         if let Some(stock) = &mut self.stock {
-            return Ok(stock.play(mcu, frame_num)? == Played::Some);
+            // It says by itself that somebody listens.
+            return Ok(stock.play(mcu, frame_num, Light::Dark)? == Played::Some);
         }
-        let frame = match self.look.light.classic(level) {
-            Some(animation) => render_frame(&animation, frame_num, brightness),
-            None => {
-                let mut frame = [0; LED_FRAME_SIZE];
-                show_armed(&mut frame);
-                frame
-            }
+        let Some(animation) = self.look.light.classic(level) else {
+            return Ok(false);
         };
+        let frame = render_frame(&animation, frame_num, brightness);
         mcu.set_led_frames(&[frame], is_first)?;
         Ok(true)
     }
 }
 
-/// The volume may cover everything but the light that says that somebody listens.
-fn keep_light(volume: &mut [u8; LED_FRAME_SIZE], light: Light) {
+/// The light in the middle, which stays on for as long as somebody listens. The volume and the Lights page
+/// may use all the others, but they never cover this one. It is well below what warms up the touch sensor,
+/// see [`PERSISTENT_BIN_THERMAL_SCALE`].
+fn keep_light(frame: &mut [u8; LED_FRAME_SIZE], light: Light) {
     if matches!(light, Light::Armed | Light::Listening) {
-        show_armed(volume);
+        frame[12 * 3..].copy_from_slice(&[0, 40, 64]);
     }
-}
-
-/// The light in the middle, which stays on for as long as Home Assistant waits for the wake word. The
-/// volume doesn't cover it. It is well below what warms up the touch sensor, see
-/// [`PERSISTENT_BIN_THERMAL_SCALE`].
-fn show_armed(frame: &mut [u8; LED_FRAME_SIZE]) {
-    frame[12 * 3..].copy_from_slice(&[0, 40, 64]);
 }
 
 /// LED controller that runs animations on the 13-LED ring.
@@ -517,7 +511,7 @@ impl Subsystem for LedSubsystem {
                             display_volume = target;
                             self.broadcast_led(&animation);
                         }
-                    } else if look.light != Light::Dark {
+                    } else if look.light.fills_ring() {
                         if let Ok(mut mcu) = self.mcu.lock() {
                             match voice.draw(&mut mcu, level, self.brightness, is_first_frame) {
                                 Ok(true) => self.voice.drawn(look.light),
@@ -531,7 +525,12 @@ impl Subsystem for LedSubsystem {
                         let mut bin_done = false;
                         if let Some(player) = bin_playback.as_mut().filter(|_| red.is_none()) {
                             if let Ok(mut mcu) = self.mcu.lock() {
-                                bin_done = matches!(player.play(&mut mcu, frame_num), Ok(Played::All));
+                                match player.play(&mut mcu, frame_num, look.light) {
+                                    Ok(Played::Some) => self.voice.drawn(look.light),
+                                    Ok(Played::All) => bin_done = true,
+                                    Ok(Played::Nothing) => {}
+                                    Err(e) => debug!("LED: I2C write failed: {}", e),
+                                }
                             }
                         }
                         if bin_done {
@@ -540,15 +539,16 @@ impl Subsystem for LedSubsystem {
 
                         if let Some(red) = &mut red {
                             if let Ok(mut mcu) = self.mcu.lock() {
-                                let _ = red.play(&mut mcu, frame_num);
+                                let _ = red.play(&mut mcu, frame_num, look.light);
                             }
                         } else if bin_playback.is_none() {
-                            // Render either volume arc overlay or normal animation
-                            let frame = render_frame(&animation, frame_num, self.brightness);
+                            let mut frame = render_frame(&animation, frame_num, self.brightness);
+                            keep_light(&mut frame, look.light);
 
                             if let Ok(mut mcu) = self.mcu.lock() {
-                                if let Err(e) = mcu.set_led_frames(&[frame], is_first_frame) {
-                                    debug!("LED: I2C write failed: {}", e);
+                                match mcu.set_led_frames(&[frame], is_first_frame) {
+                                    Ok(_) => self.voice.drawn(look.light),
+                                    Err(e) => debug!("LED: I2C write failed: {}", e),
                                 }
                                 is_first_frame = false;
                             }
@@ -1069,6 +1069,7 @@ fn render_volume_arc_smooth(level: f32, brightness: u8, fade: f32) -> [u8; LED_F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use encore_common::protocol::LedFrame;
 
     #[test]
     fn a_volume_that_changes_all_the_time_never_hides_that_somebody_listens() {
@@ -1091,6 +1092,39 @@ mod tests {
             let mut frame = volume;
             keep_light(&mut frame, light);
             assert_eq!(frame, volume);
+        }
+    }
+
+    #[test]
+    fn the_lights_page_works_while_somebody_listens_and_never_hides_it() {
+        assert!(!Light::Armed.fills_ring());
+        let blue = LedFrame {
+            colors: [(0, 0, 255); 13],
+            duration_ms: 50,
+        };
+        let (r, g, b) = (0, 0, 255);
+        for animation in [
+            LedAnimation::Off,
+            LedAnimation::Solid { r, g, b },
+            LedAnimation::Breathe {
+                r,
+                g,
+                b,
+                period_ms: 900,
+            },
+            LedAnimation::Spin { r, g, b, speed: 3 },
+            LedAnimation::Pulse { r, g, b },
+            LedAnimation::BootSurge,
+            LedAnimation::SafeMode,
+            LedAnimation::Custom { frames: vec![blue] },
+        ] {
+            for frame_num in 0..90 {
+                let wanted = render_frame(&animation, frame_num, 100);
+                let mut frame = wanted;
+                keep_light(&mut frame, Light::Armed);
+                assert_eq!(frame[..36], wanted[..36], "{animation:?}");
+                assert_eq!(frame[36..], [0, 40, 64], "{animation:?}");
+            }
         }
     }
 

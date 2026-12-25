@@ -17,8 +17,8 @@ The speaker can't find the wake word itself, so the sound has to go to your Home
   has no login, so the settings alone aren't enough: a long press of the Bluetooth button confirms who
   may listen.
 - **You can see it.** One dim blue light in the middle stays on for as long as Home Assistant waits for the wake
-  word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
-  that light isn't on, no sound leaves the speaker.
+  word, whatever else the ring shows. While you talk to it, the whole ring moves. The speaker checks what
+  the ring really shows: if that light isn't on, no sound leaves the speaker.
 - **The mute button on the back** switches the microphones off, whatever Home Assistant wants. The
   ring is red then, except while it shows something else for a moment, such as the volume. Only the same
   button switches them on again, or a factory reset, after which nobody may listen any more. A restart

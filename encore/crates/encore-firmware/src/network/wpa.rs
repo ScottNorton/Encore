@@ -178,6 +178,13 @@ pub fn take_ownership() {
 /// Uses `wpa_cli` subprocess calls (reliable on this device).
 pub struct WpaClient;
 
+/// What messages may say about a command.
+///
+/// keep: never all of it. The password of the WiFi can be in there, and everyone at home can read the log.
+fn command<'a>(args: &[&'a str]) -> &'a str {
+    args.first().copied().unwrap_or_default()
+}
+
 impl WpaClient {
     /// Create a new client, waiting for wpa_supplicant to become responsive.
     /// At cold boot, the control socket may take time to appear even after
@@ -241,10 +248,10 @@ impl WpaClient {
         let output = Command::new("wpa_cli")
             .args(&cmd_args)
             .output()
-            .with_context(|| format!("wpa_cli {:?} failed to run", args))?;
+            .with_context(|| format!("wpa_cli {} failed to run", command(args)))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        debug!("wpa_cli {:?} -> {} bytes", args, stdout.len());
+        debug!("wpa_cli {} -> {} bytes", command(args), stdout.len());
         Ok(stdout)
     }
 
@@ -252,7 +259,7 @@ impl WpaClient {
     fn cli_ok(&self, args: &[&str]) -> Result<()> {
         let resp = self.cli(args)?;
         if resp.trim().contains("FAIL") {
-            bail!("wpa_cli {:?} returned: {}", args, resp.trim());
+            bail!("wpa_cli {} returned: {}", command(args), resp.trim());
         }
         Ok(())
     }

@@ -344,8 +344,8 @@ WiFi client and access point configuration.
 |-----------------|----------------|---------|-------------|
 | `wifi_ssid`     | string or null | *unset* | WiFi network name to connect to. |
 | `wifi_password` | string or null | *unset* | WiFi network password (WPA2). |
-| `ap_ssid`       | string or null | *auto*  | Override the AP SSID. Defaults to `Invoke-XXXX` (last 4 hex of WiFi MAC). |
-| `ap_password`   | string or null | `"ridiculous"` | Override the AP password. |
+| `ap_ssid`       | string or null | *auto*  | Override the AP SSID, with 1 to 32 bytes. Defaults to `Invoke-XXXX` (last 4 hex of WiFi MAC). |
+| `ap_password`   | string or null | `"ridiculous"` | Override the AP password, with 8 to 63 characters. If it doesn't fit, the default counts, and the log says so. |
 | `allowed_hosts` | array of strings | `[]`  | Extra host names the dashboard may be opened under, each a full name such as `"speaker.example.com"`. IP addresses, `.local` and the usual home network names always work. Changes saved from the dashboard or the API take effect immediately. See [troubleshooting](troubleshooting.md#this-speaker-doesnt-answer-to-the-name-you-used). |
 
 When `wifi_ssid` is unset, the device stays in AP mode (SSID `Invoke-XXXX` where XXXX

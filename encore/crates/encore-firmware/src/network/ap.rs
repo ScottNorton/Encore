@@ -15,6 +15,7 @@
 
 use anyhow::Result;
 use encore_common::config::{EncoreConfigFile, NetworkConfig};
+use std::ops::RangeInclusive;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tracing::{info, warn};
@@ -513,15 +514,35 @@ pub const USUAL_PASSWORD: &str = "ridiculous";
 /// Read AP SSID and password from `/lsync/encore/config.toml`, with defaults.
 fn read_ap_credentials() -> (String, String) {
     let path = std::path::Path::new(super::CONFIG_PATH);
-    credentials(&EncoreConfigFile::load(path).unwrap_or_default().network)
+    let config = EncoreConfigFile::load(path).unwrap_or_default().network;
+    let (ssid, password) = credentials(&config);
+    // Never what it says: everyone at home can read the log.
+    let is_ignored = |own: &Option<String>, used: &str| {
+        own.as_deref()
+            .is_some_and(|own| !own.is_empty() && own != used)
+    };
+    if is_ignored(&config.ap_ssid, &ssid) {
+        warn!("AP: ap_ssid can't be used, it has to be 1 to 32 bytes in one line");
+    }
+    if is_ignored(&config.ap_password, &password) {
+        warn!("AP: ap_password can't be used, it has to be 8 to 63 bytes in one line. The usual one counts");
+    }
+    (ssid, password)
 }
 
 /// The name and password of the speaker's own WiFi.
+///
+/// keep: what hostapd can't use counts as not set. It reads both from a file, where a line break would
+/// add a setting of somebody else's. And with a password that is too short it doesn't start, and then the
+/// speaker opens a network without any.
 pub fn credentials(config: &NetworkConfig) -> (String, String) {
-    let own = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
+    let own = |text: &Option<String>, bytes: RangeInclusive<usize>| {
+        let fits = |t: &String| bytes.contains(&t.len()) && !t.contains(char::is_control);
+        text.clone().filter(fits)
+    };
     (
-        own(&config.ap_ssid).unwrap_or_else(default_ap_ssid),
-        own(&config.ap_password).unwrap_or_else(|| USUAL_PASSWORD.into()),
+        own(&config.ap_ssid, 1..=32).unwrap_or_else(default_ap_ssid),
+        own(&config.ap_password, 8..=63).unwrap_or_else(|| USUAL_PASSWORD.into()),
     )
 }
 
@@ -631,6 +652,40 @@ fn interface_has_ip(iface: &str, expected_ip: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_hostapd_cant_use_counts_as_not_set() {
+        let with = |ssid: &str, password: &str| {
+            credentials(&NetworkConfig {
+                ap_ssid: Some(ssid.into()),
+                ap_password: Some(password.into()),
+                ..Default::default()
+            })
+        };
+        let (long, longer) = ("x".repeat(32), "y".repeat(63));
+        for (ssid, password) in [
+            ("Küche 2", "zwölf # = \"8\""),
+            (&*long, &*longer),
+            ("x", "8 bytes!"),
+        ] {
+            assert_eq!(
+                with(ssid, password),
+                (ssid.to_string(), password.to_string())
+            );
+        }
+        let usual = credentials(&NetworkConfig::default());
+        assert_eq!(usual, (default_ap_ssid(), USUAL_PASSWORD.to_string()));
+        let (too_long, far_too_long) = ("x".repeat(33), "y".repeat(64));
+        for (ssid, password) in [
+            ("", ""),
+            (&*too_long, "7 bytes"),
+            ("Invoke\nwpa=0", "password\nwpa=0"),
+            ("Invoke\r", &*far_too_long),
+            ("Invoke\0", "password\n"),
+        ] {
+            assert_eq!(with(ssid, password), usual, "{ssid:?}");
+        }
+    }
 
     #[test]
     fn tx_health_no_errors() {

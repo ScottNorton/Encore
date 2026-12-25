@@ -56,8 +56,8 @@ jobs:
 
       - name: Install tools
         run: |
-          command -v cargo-zigbuild || cargo install cargo-zigbuild
-          command -v wasm-pack || cargo install wasm-pack
+          command -v cargo-zigbuild || cargo install --locked cargo-zigbuild
+          command -v wasm-pack || cargo install --locked wasm-pack
 
       - name: Cache cargo registry and build
         uses: actions/cache@v6

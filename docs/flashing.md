@@ -142,6 +142,10 @@ not the parts that run before Encore: a password of your own for SSH, SSH over t
 2222, and the more reliable WiFi start. A full update also removes an Encore binary that you uploaded
 earlier, if it is older.
 
+It also replaces the Encore that is part of the system. The speaker falls back to that one if yours keeps
+crashing. If it is from before 0.2, it has none of the new protections: the voice port is open to your whole
+network again, and it doesn't know that you have muted the microphones.
+
 Don't unplug the speaker until it has restarted. From 0.2 on, the front light blinks white while an
 update is being installed.
 

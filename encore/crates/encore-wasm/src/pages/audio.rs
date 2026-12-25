@@ -1109,6 +1109,13 @@ fn render_dsp(container: &web_sys::Element) {
         });
     dom::set_class(&mic_toggle, "toggle-wrap mb-12");
     dom::append(&card, &mic_toggle);
+    let why =
+        "The microphones were muted at the speaker. Only the button on its back switches them on. If that does nothing, restart the speaker first.";
+    let at_the_speaker = dom::el("p", "text-muted text-sm mb-12", Some(why));
+    at_the_speaker.set_id("mic-mute-why");
+    dom::set_attr(&at_the_speaker, "role", "status");
+    dom::set_style(&at_the_speaker, "display", "none");
+    dom::append(&card, &at_the_speaker);
 
     // DSP volume slider
     let dsp_vol =
@@ -1399,7 +1406,16 @@ pub fn update() {
             if let Some(el) = dom::get_el("mic-mute-toggle") {
                 if let Some(input) = el.dyn_ref::<web_sys::HtmlInputElement>() {
                     input.set_checked(dsp.mic_muted);
+                    input.set_disabled(dsp.muted_at_the_speaker);
                 }
+            }
+            if let Some(why) = dom::get_el("mic-mute-why") {
+                let display = if dsp.muted_at_the_speaker {
+                    "block"
+                } else {
+                    "none"
+                };
+                dom::set_style(&why, "display", display);
             }
             if let Some(el) = dom::get_el("dsp-vol") {
                 dom::set_attr(&el, "value", &dsp.dsp_volume.to_string());

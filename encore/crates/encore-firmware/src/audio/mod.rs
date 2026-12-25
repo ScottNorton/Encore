@@ -19,6 +19,7 @@ pub mod feed;
 pub mod level_test;
 pub mod microphone;
 pub mod mixer;
+pub mod mute;
 #[cfg(target_os = "linux")]
 pub mod pcm;
 pub mod polyphase;

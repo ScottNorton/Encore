@@ -12,6 +12,7 @@ use anyhow::Result;
 use encore_common::protocol::{LedAnimation, ServerMsg, SubsystemState};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, Duration};
@@ -41,7 +42,10 @@ pub enum LedCmd {
 pub enum ButtonAction {
     PlayPause,
     VoiceTrigger,
-    MicToggle,
+    /// The mute button. See [`Press::is_certain`](crate::press::Press::is_certain).
+    Microphones {
+        is_certain: bool,
+    },
     WifiSetup,
     BluetoothToggle,
 }
@@ -266,6 +270,7 @@ pub struct LedSubsystem {
     volume_tx: Option<watch::Sender<u8>>,
     /// What the voice assistant wants to show. It lies on top of everything else.
     voice: Ring,
+    muted: Arc<AtomicBool>,
     brightness: u8,
     volume: u8,
     vol_step: u8,
@@ -288,6 +293,7 @@ impl LedSubsystem {
             group_cmd_tx: None,
             volume_tx: None,
             voice: Ring::default(),
+            muted: Arc::default(),
             brightness: 100,
             volume: DEFAULT_VOLUME,
             vol_step: vol_step.clamp(1, 5),
@@ -310,6 +316,11 @@ impl LedSubsystem {
 
     pub fn set_voice_ring(&mut self, ring: Ring) {
         self.voice = ring;
+    }
+
+    /// Whether the microphones are off. The ring is red then, whenever nothing else is to be seen.
+    pub fn set_muted(&mut self, muted: Arc<AtomicBool>) {
+        self.muted = muted;
     }
 
     fn broadcast_led(&self, anim: &LedAnimation) {
@@ -358,6 +369,8 @@ impl Subsystem for LedSubsystem {
         let mut press_shown = false;
         let now = std::time::Instant::now;
         let mut bin_playback: Option<BinPlayer> = None;
+        let mic_off = cache.get(MIC_OFF).map(Vec::as_slice).unwrap_or_default();
+        let mut red: Option<BinPlayer> = None;
         let mut voice = VoiceLayer::default();
         let mut lights = Lights::default();
         let mut ticker = interval(FRAME_INTERVAL);
@@ -417,7 +430,11 @@ impl Subsystem for LedSubsystem {
                                 }
                             }
                             Ok(Some(McuEvent::MicShort)) => {
-                                let _ = self.button_tx.try_send(ButtonAction::MicToggle);
+                                // keep: this may switch the microphones on, so nothing from the network may
+                                // lead here either.
+                                let is_certain = crate::press::PRESS.is_certain(now());
+                                let press = ButtonAction::Microphones { is_certain };
+                                let _ = self.button_tx.try_send(press);
                             }
                             Ok(Some(McuEvent::MicLong)) => {
                                 let _ = self.button_tx.try_send(ButtonAction::WifiSetup);
@@ -451,6 +468,7 @@ impl Subsystem for LedSubsystem {
                             }
                         }
                         if waiting {
+                            red = None;
                             let frame = render_waiting_for_press(frame_num);
                             let _ = mcu.set_led_frames(&[frame], is_first_frame);
                             is_first_frame = false;
@@ -467,6 +485,17 @@ impl Subsystem for LedSubsystem {
                             player.is_first_batch = true;
                             player.position = 0;
                         }
+                    }
+
+                    let is_free = vol_arc_countdown == 0 && look.light == Light::Dark;
+                    let is_red = is_free && self.muted.load(Ordering::Acquire);
+                    if is_red != red.is_some() {
+                        red = is_red.then(|| BinPlayer::new(mic_off, true));
+                        if let Some(player) = &mut bin_playback {
+                            player.is_first_batch = true;
+                            player.position = 0;
+                        }
+                        is_first_frame = true;
                     }
 
                     // Volume arc overlay — smooth 30 fps glide, sub-LED fade, and 330 ms fade-out
@@ -500,7 +529,7 @@ impl Subsystem for LedSubsystem {
                     } else {
                         // .bin file playback takes priority over programmatic animations
                         let mut bin_done = false;
-                        if let Some(ref mut player) = bin_playback {
+                        if let Some(player) = bin_playback.as_mut().filter(|_| red.is_none()) {
                             if let Ok(mut mcu) = self.mcu.lock() {
                                 bin_done = matches!(player.play(&mut mcu, frame_num), Ok(Played::All));
                             }
@@ -509,7 +538,11 @@ impl Subsystem for LedSubsystem {
                             bin_playback = None;
                         }
 
-                        if bin_playback.is_none() {
+                        if let Some(red) = &mut red {
+                            if let Ok(mut mcu) = self.mcu.lock() {
+                                let _ = red.play(&mut mcu, frame_num);
+                            }
+                        } else if bin_playback.is_none() {
                             // Render either volume arc overlay or normal animation
                             let frame = render_frame(&animation, frame_num, self.brightness);
 
@@ -578,6 +611,19 @@ impl Subsystem for LedSubsystem {
                         Some(LedCmd::SetVolStep(step)) => {
                             self.vol_step = step.clamp(1, 5);
                             debug!("LED: vol_step -> {}", self.vol_step);
+                        }
+                        // Whoever has muted the speaker sees that it still is.
+                        Some(boot @ (LedCmd::BootComplete | LedCmd::SafeBootComplete))
+                            if self.muted.load(Ordering::Acquire) =>
+                        {
+                            info!("LED: boot complete, the microphones are muted");
+                            bin_playback = None;
+                            animation = match boot {
+                                LedCmd::SafeBootComplete => LedAnimation::SafeMode,
+                                _ => LedAnimation::Off,
+                            };
+                            let _ = self.audio_tx.try_send(AudioCmd::SetVolume(self.volume));
+                            self.broadcast_volume();
                         }
                         Some(LedCmd::BootComplete) => {
                             info!("LED: boot complete -- surge sequence");

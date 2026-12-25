@@ -716,6 +716,9 @@ pub async fn factory_reset_handler(
     for file in crate::bluetooth::FILES {
         let _ = remove_private(file.as_ref());
     }
+    // Nobody may listen any more, so the next owner doesn't need the last one's mute. If it stays, the
+    // button lifts it.
+    let _ = state.services.mic_mute.forget();
     // Somebody could pull the plug before the restart.
     let _ = Command::new("sync").output();
 

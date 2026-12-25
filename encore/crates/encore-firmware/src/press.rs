@@ -84,6 +84,8 @@ struct Inner {
     /// How the last request ended, for the page that is still asking.
     last: Option<(Id, Progress)>,
     pause_until: Option<Instant>,
+    /// Since when, and when last.
+    button_read_since: Option<Instant>,
     button_read: Option<Instant>,
     hardware_tools_used: bool,
 }
@@ -99,6 +101,7 @@ impl Press {
             phase: Phase::Idle,
             last: None,
             pause_until: None,
+            button_read_since: None,
             button_read: None,
             hardware_tools_used: false,
         }))
@@ -197,6 +200,14 @@ impl Press {
         matches!(self.at(now).phase, Phase::Waiting { .. })
     }
 
+    /// Whether it can only have been a real button that the controller reports now, whichever one. The
+    /// debug API could have made it say so, also shortly before the last restart.
+    pub fn is_certain(&self, now: Instant) -> bool {
+        let inner = self.at(now);
+        let since = inner.button_read_since;
+        !inner.hardware_tools_used && since.is_some_and(|since| now >= since + PAUSE)
+    }
+
     /// May the debug API touch the hardware? Not while a request waits. If it `changes`
     /// something, there can be no request until the next restart.
     pub fn allow_hardware_tools(&self, now: Instant, changes: bool) -> bool {
@@ -214,6 +225,7 @@ impl Inner {
         // A restart ends a request too, so there is a pause after it as well.
         if self.button_read.is_none() {
             self.pause_until = Some(now + PAUSE);
+            self.button_read_since = Some(now);
         }
         self.button_read = Some(now);
     }
@@ -379,6 +391,19 @@ mod tests {
         assert_eq!(refused, Err(Refusal::TooSoon { seconds: 2 }));
         press.no_event(start + PAUSE);
         assert_eq!(press.check(start + PAUSE), Ok(()));
+    }
+
+    #[test]
+    fn a_button_is_only_certain_if_nothing_else_can_look_like_it() {
+        let (press, start) = (Press::new(), Instant::now());
+        assert!(!press.is_certain(start));
+        press.no_event(start);
+        assert!(!press.is_certain(start + secs(9)));
+        assert!(press.is_certain(start + PAUSE));
+        assert!(press.allow_hardware_tools(start + PAUSE, false));
+        assert!(press.is_certain(start + PAUSE));
+        assert!(press.allow_hardware_tools(start + PAUSE, true));
+        assert!(!press.is_certain(start + secs(3600)));
     }
 
     #[test]

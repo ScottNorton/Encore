@@ -716,6 +716,11 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     put_in_place(&write_beside(path, data)?, path)
 }
 
+/// Whether there is such a file, or one that a power cut has kept from being complete.
+pub fn has_private(path: &std::path::Path) -> std::io::Result<bool> {
+    Ok(path.try_exists()? || beside(path).try_exists()?)
+}
+
 /// Removes such a file, and what a power cut may have left of a new one.
 pub fn remove_private(path: &std::path::Path) -> std::io::Result<()> {
     for file in [path, &beside(path)] {

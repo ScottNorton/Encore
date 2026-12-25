@@ -685,6 +685,7 @@ label {
     transition: transform .2s;
     box-shadow: 0 1px 3px rgba(0,0,0,0.3);
 }
+.toggle:has(input:disabled) { opacity: 0.45; cursor: default; }
 .toggle input:checked ~ .toggle-thumb {
     transform: translateX(20px);
 }

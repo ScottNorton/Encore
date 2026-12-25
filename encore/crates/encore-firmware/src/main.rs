@@ -300,11 +300,14 @@ async fn main() -> anyhow::Result<()> {
         let ap_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (spotify_setup_tx, spotify_setup_rx) = mpsc::channel(4);
         let voice_access = voice::access::Access::open("/lsync/encore".as_ref(), &press::PRESS);
+        // Before anything can listen.
+        let mic_mute = audio::mute::MicMute::open("/lsync/encore/microphones_muted".into());
         let services = web::Services {
             desk: desk.clone(),
             settings: settings.clone(),
             spotify: spotify_setup_tx,
             voice_access: voice_access.clone(),
+            mic_mute: mic_mute.clone(),
         };
         let mut web = web::WebSubsystem::new(None, services);
         web.set_ws_tx(ws_tx.clone());
@@ -318,11 +321,8 @@ async fn main() -> anyhow::Result<()> {
         web.set_status_rx(status_rx);
 
         // ── Audio subsystem (mixer thread + hardware init) ──
-        let mut audio = audio::subsystem::AudioSubsystem::new(audio_cmd_rx);
+        let mut audio = audio::subsystem::AudioSubsystem::new(audio_cmd_rx, mic_mute.clone());
         audio.set_ws_tx(ws_tx.clone());
-        if let Some(ref tx) = led_tx {
-            audio.set_led_tx(tx.clone());
-        }
         {
             let cfg = settings.read();
             audio.apply_power_config(&cfg.audio);
@@ -353,8 +353,6 @@ async fn main() -> anyhow::Result<()> {
         let microphone = audio.microphone();
         // The room sensor ignores what it hears while the speaker itself makes noise.
         let playback_flag = audio.playback_active_flag();
-        let mic_mute = audio.mic_mute(audio_cmd_tx.clone());
-        let is_mic_muted = audio.is_mic_muted();
         let thermal_flag = audio.thermal_flag();
 
         mgr.start(Box::new(audio));
@@ -599,6 +597,7 @@ async fn main() -> anyhow::Result<()> {
             led_sub.set_group_tx(group_cmd_tx.clone());
             led_sub.set_volume_tx(volume_tx);
             led_sub.set_voice_ring(voice_ring.clone());
+            led_sub.set_muted(mic_mute.is_muted());
             mgr.start(Box::new(led_sub));
             Some(button_rx)
         } else {
@@ -609,7 +608,7 @@ async fn main() -> anyhow::Result<()> {
         let (top, touches) = voice::Top::new();
         let parts = voice::Parts {
             microphone: microphone.clone(),
-            muted: is_mic_muted,
+            muted: mic_mute.is_muted(),
             ring: voice_ring,
             touches,
             esphome: voice::Way {
@@ -744,9 +743,8 @@ async fn main() -> anyhow::Result<()> {
                             info!("Button: voice trigger (push-to-talk)");
                             top.press();
                         }
-                        led::ButtonAction::MicToggle => {
-                            let muted = mic_mute_btn.toggle();
-                            info!("Button: mic mute = {}", muted);
+                        led::ButtonAction::Microphones { is_certain } => {
+                            mic_mute_btn.press(is_certain);
                         }
                         led::ButtonAction::WifiSetup => {
                             info!("Button: WiFi setup requested");
@@ -903,7 +901,7 @@ async fn main() -> anyhow::Result<()> {
                                 audio_tx.try_send(audio::subsystem::AudioCmd::SetDspVolume(level));
                         }
                         ClientMsg::SetMicMute(muted) => {
-                            mic_mute.set(muted);
+                            mic_mute.ask(muted);
                         }
                         // Hardware explorer: DAC register read (async with oneshot reply)
                         ClientMsg::DacRegRead { page, reg } => {

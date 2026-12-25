@@ -57,6 +57,9 @@ impl Toggle {
         dom::on_click(&toggle, move || {
             if let Some(el) = dom::get_el(&id_str) {
                 if let Some(input) = el.dyn_ref::<HtmlInputElement>() {
+                    if input.disabled() {
+                        return;
+                    }
                     let new_val = !input.checked();
                     input.set_checked(new_val);
                     on_change(new_val);

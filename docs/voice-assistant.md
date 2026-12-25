@@ -4,9 +4,9 @@ Talk to [Home Assistant](https://www.home-assistant.io/voice_control/) with this
 something, switch the lights, set a timer, or have announcements read out. The speaker is only the ear
 and the mouth. Home Assistant finds the wake word, understands what you say, and answers.
 
-> The first version of this, by [Coasterfreak212](https://github.com/Coasterfreak212), was used with a
-> real Home Assistant. It has been rebuilt since then. That is tested with the libraries Home Assistant
-> uses itself, but not yet with a real Home Assistant.
+> The first version of this is by [Coasterfreak212](https://github.com/Coasterfreak212). It has been
+> rebuilt since then, and the new one [works with their real Home Assistant](https://github.com/ScottNorton/Encore/discussions/80), too. More reports are
+> welcome.
 
 ## What It Hears, and Who Gets It
 
@@ -17,8 +17,8 @@ The speaker can't find the wake word itself, so the sound has to go to your Home
   has no login, so the settings alone aren't enough: a long press of the Bluetooth button confirms who
   may listen.
 - **You can see it.** One dim blue light in the middle stays on for as long as Home Assistant waits for the wake
-  word. While you talk to it, the whole ring moves. The speaker checks what the ring really shows: if
-  that light isn't on, no sound leaves the speaker.
+  word, whatever else the ring shows. While you talk to it, the whole ring moves. The speaker checks what
+  the ring really shows: if that light isn't on, no sound leaves the speaker.
 - **The mute button on the back** switches the microphones off, whatever Home Assistant wants. The
   ring is red then, except while it shows something else for a moment, such as the volume. Only the same
   button switches them on again, or a factory reset, after which nobody may listen any more. A restart

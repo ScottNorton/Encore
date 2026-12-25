@@ -23,6 +23,12 @@ pub enum Light {
 }
 
 impl Light {
+    /// Whether it needs the whole ring. While it only waits for the wake word, everything else is shown
+    /// as usual, except for the light in the middle.
+    pub fn fills_ring(self) -> bool {
+        !matches!(self, Light::Dark | Light::Armed)
+    }
+
     /// Harman's file for it.
     pub fn stock(self) -> Option<&'static str> {
         match self {

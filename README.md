@@ -42,9 +42,9 @@ the device works and pick up where the current work stops.
 | Spotify Connect, Bluetooth A2DP, web dashboard, LED ring, OTA updates | Working on real hardware. The new rule for pairing phones and the fixes for Bluetooth at 48 kHz still need a try with real phones |
 | Multi-speaker groups, desktop/Android app | Implemented, lightly tested |
 | WireGuard VPN | Written, but it **can't start on a speaker yet**: it insists on a firewall rule that the stock kernel doesn't support |
-| Music Assistant | Implemented. Tested with the library that Music Assistant is built on, **not yet with a real Music Assistant** |
+| Music Assistant | Implemented. The [first report](https://github.com/ScottNorton/Encore/discussions/80) from a real Music Assistant says that it works |
 | Home Assistant (MQTT) | Proof of concept: an earlier version was tested against a live Home Assistant instance with a single speaker, the current one only against a stand-in for the broker. Group entities untested |
-| Voice assistant | Implemented. Tested with the libraries that Home Assistant uses, **not yet with a real Home Assistant** |
+| Voice assistant | Implemented. The [first report](https://github.com/ScottNorton/Encore/discussions/80) from a real Home Assistant says that it works |
 | Wake word detection | Up to Home Assistant. Encore has no detector of its own |
 | Linux 6.1 kernel via kexec | Research in progress, documented in [docs/kernel-porting.md](docs/kernel-porting.md) |
 
@@ -142,7 +142,7 @@ control, a switch for group mode, and sensors in Home Assistant. See [docs/home-
 
 ### Voice Assistant (experimental)
 
-> Not yet tried with a real Home Assistant.
+> The [first report](https://github.com/ScottNorton/Encore/discussions/80) from a real Home Assistant says that it works. More are welcome.
 
 Talk to Home Assistant with the wake word you choose there, or with the button on top. It also reads
 out announcements, rings when a timer is over, and can ask you something back. The connection is

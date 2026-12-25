@@ -72,8 +72,8 @@ For a trusted green padlock in the browser, see the
 ### Prerequisites
 
 - **Rust nightly** -- version pinned in `encore/rust-toolchain.toml` (installed automatically by rustup)
-- **wasm-pack** -- `cargo install wasm-pack`
-- **Tauri CLI v2** -- `cargo install tauri-cli@^2`
+- **wasm-pack** -- `cargo install --locked wasm-pack`
+- **Tauri CLI v2** -- `cargo install --locked tauri-cli@^2`
 
 ### Desktop
 

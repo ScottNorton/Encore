@@ -42,13 +42,13 @@ apt-get install -y squashfs-tools python3 curl unzip openssl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # cargo-zigbuild for ARM cross-compilation
-cargo install cargo-zigbuild
+cargo install --locked cargo-zigbuild
 
 # wasm-pack for dashboard
-cargo install wasm-pack
+cargo install --locked wasm-pack
 
 # Tauri CLI for desktop/mobile app (optional)
-cargo install tauri-cli@^2
+cargo install --locked tauri-cli@^2
 ```
 
 The Rust toolchain version and targets are pinned in `encore/rust-toolchain.toml` — rustup will install them automatically on first build.

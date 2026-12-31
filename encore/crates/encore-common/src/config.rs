@@ -427,6 +427,10 @@ pub fn parse_client_ip(text: &str) -> Option<Ipv4Addr> {
 pub struct NetworkConfig {
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
+    /// Preferred WiFi band: "2g" or "5g". Restricts association via
+    /// wpa_supplicant `freq_list` so group peers stay on one band (mDNS
+    /// multicast does not cross bands). Unset = strongest signal wins.
+    pub wifi_band: Option<String>,
     /// Custom AP SSID override. If unset, defaults to `Invoke-XXXX` (MAC-based).
     pub ap_ssid: Option<String>,
     /// Custom AP password override. If unset, defaults to `ridiculous`.

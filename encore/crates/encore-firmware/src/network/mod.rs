@@ -1346,7 +1346,34 @@ fn connect_wifi_inner(
                         "Network: SSID '{}' found in scan on {:?} MHz",
                         ssid, all_freqs
                     );
-                    if ap_wanted {
+                    // Band preference keeps group peers on one band (mDNS
+                    // multicast does not cross bands). With the AP wanted,
+                    // intersect with non-DFS channels so the uAP can coexist.
+                    let band_freqs = match settings.read().network.wifi_band.as_deref() {
+                        Some("2g") => (2412..=2484).step_by(20).collect::<Vec<_>>(),
+                        Some("5g") => (5180..=5825).step_by(20).collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    };
+                    if !band_freqs.is_empty() {
+                        let mut allowed: Vec<u32> = band_freqs
+                            .into_iter()
+                            .filter(|f| !ap_wanted || !wpa::is_dfs_freq(*f))
+                            .collect();
+                        allowed.sort_unstable();
+                        allowed.dedup();
+                        if allowed.is_empty() {
+                            warn!(
+                                "Network: wifi_band {:?} has no non-DFS channels — connecting unconstrained",
+                                settings.read().network.wifi_band
+                            );
+                        } else {
+                            info!(
+                                "Network: wifi_band {:?} — restricting STA to {:?}",
+                                settings.read().network.wifi_band, allowed
+                            );
+                            freq_list = allowed;
+                        }
+                    } else if ap_wanted {
                         let nd = wpa::non_dfs_freqs(&results, ssid);
                         if nd.is_empty() {
                             warn!(

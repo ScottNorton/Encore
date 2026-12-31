@@ -732,6 +732,7 @@ pub struct EncoreConfig {
     pub mqtt_password: Option<String>,
     pub wifi_ssid: Option<String>,
     pub wifi_password: Option<String>,
+    pub wifi_band: Option<String>,
     pub ap_ssid: Option<String>,
     pub ap_password: Option<String>,
     /// `None` from a dashboard that doesn't know the setting: keep what is stored.
@@ -797,6 +798,7 @@ impl EncoreConfig {
             mqtt_password: cfg.homeassistant.mqtt_password.clone(),
             wifi_ssid: cfg.network.wifi_ssid.clone(),
             wifi_password: cfg.network.wifi_password.clone(),
+            wifi_band: cfg.network.wifi_band.clone(),
             ap_ssid: cfg.network.ap_ssid.clone(),
             ap_password: cfg.network.ap_password.clone(),
             allowed_hosts: Some(cfg.network.allowed_hosts.clone()),
@@ -889,6 +891,10 @@ impl EncoreConfig {
                     .wifi_password
                     .clone()
                     .or_else(|| existing.network.wifi_password.clone()),
+                wifi_band: self
+                    .wifi_band
+                    .clone()
+                    .or_else(|| existing.network.wifi_band.clone()),
                 ap_ssid: self.ap_ssid.clone(),
                 // Preserve on None, same reason as wifi_password/mqtt_password.
                 ap_password: self
@@ -2153,6 +2159,7 @@ mod tests {
             mqtt_password: Some("mqtt-pass".into()),
             wifi_ssid: Some("wifi-ssid".into()),
             wifi_password: Some("wifi-pass".into()),
+            wifi_band: Some("5g".into()),
             ap_ssid: Some("ap-ssid".into()),
             ap_password: Some("ap-pass".into()),
             allowed_hosts: Some(vec!["speaker.example.com".into()]),

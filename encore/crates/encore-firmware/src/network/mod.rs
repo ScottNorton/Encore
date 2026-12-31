@@ -1369,7 +1369,8 @@ fn connect_wifi_inner(
                         } else {
                             info!(
                                 "Network: wifi_band {:?} — restricting STA to {:?}",
-                                settings.read().network.wifi_band, allowed
+                                settings.read().network.wifi_band,
+                                allowed
                             );
                             freq_list = allowed;
                         }
